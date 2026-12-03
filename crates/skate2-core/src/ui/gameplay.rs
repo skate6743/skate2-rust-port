@@ -45,7 +45,17 @@ impl Difficulty {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 /// `skate3`: the Skate 3 player owns the local skater (Physics Settings "Skate 3").
-pub struct GameplaySettings { pub skate3: bool, pub difficulty: Difficulty, pub airtime_slow_motion: bool }
+/// `offboard_skate3`: PC port, Off-board Physics: whether the Skate 3 player owns the skater
+/// while it is off the board, when that differs from `skate3`; `None` follows `skate3`.
+pub struct GameplaySettings { pub skate3: bool, pub offboard_skate3: Option<bool>, pub difficulty: Difficulty, pub airtime_slow_motion: bool }
+impl GameplaySettings {
+    /// Whether the Skate 3 player owns the skater, on the board (`offboard` false) or off it.
+    #[must_use]
+    pub fn skate3_for(self, offboard: bool) -> bool { if offboard { self.offboard_skate3.unwrap_or(self.skate3) } else { self.skate3 } }
+    /// Whether the Skate 3 player owns the skater in either phase.
+    #[must_use]
+    pub fn any_skate3(self) -> bool { self.skate3 || self.offboard_skate3 == Some(true) }
+}
 impl GameplaySettings {
     pub fn step_difficulty(&mut self, forward: bool) { self.difficulty = self.difficulty.step(forward); }
     #[must_use]

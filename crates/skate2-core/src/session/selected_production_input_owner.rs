@@ -42,7 +42,7 @@ use std::{
 
 #[path = "skate3_input_capture.rs"]
 mod skate3_input_capture;
-pub(crate) use skate3_input_capture::IdlePad;
+pub(crate) use skate3_input_capture::{IdlePad, start_mount_pulse};
 
 type DeviceInput<C> =
     SelectedDeviceInputRuntime<JuiceRemapHandle, HostSkeletonCollisionNumeric, JuiceInputBoot<C>>;
@@ -316,9 +316,19 @@ impl<C> SelectedProductionInputOwner<C> {
         pad: &mut P,
     ) -> Result<(), ProductionInputFrameError<P::Error>> {
         self.raw_samples.fill(None);
-        self.input
-            .poll_hardware(&mut skate3_input_capture::CapturePad { platform: pad, samples: &mut self.raw_samples })
-            .map_err(ProductionInputFrameError::Device)?;
+        // PC port, Off-board Physics: a hop-on hand-over's mount pulse on the local pad.
+        if let Some(held) = skate3_input_capture::take_mount_pulse() {
+            #[expect(clippy::cast_possible_truncation, reason = "one of four pad indices")]
+            let index = self.controller as u32;
+            let mut pulse = skate3_input_capture::MountPulsePad { platform: pad, index, held };
+            self.input
+                .poll_hardware(&mut skate3_input_capture::CapturePad { platform: &mut pulse, samples: &mut self.raw_samples })
+                .map_err(ProductionInputFrameError::Device)?;
+        } else {
+            self.input
+                .poll_hardware(&mut skate3_input_capture::CapturePad { platform: pad, samples: &mut self.raw_samples })
+                .map_err(ProductionInputFrameError::Device)?;
+        }
         <DeviceInput<C> as SelectedDeviceInputEvents<P>>::cache_input(
             &mut self.input,
             SelectedInputGroup::Simulation,

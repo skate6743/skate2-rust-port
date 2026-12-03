@@ -74,6 +74,9 @@ pub(crate) struct SelectedPlayerTick {
     raw_controller: Option<crate::input_pad::XboxPadSample>,
     #[cfg(feature = "skate3-runtime")]
     allow_skate3_start: bool,
+    /// PC port, Off-board Physics: the skater's last settled phase (off the board or not) and
+    /// for how many ticks in a row it has held, which a hand-over between the two physics waits on.
+    offboard_phase: Option<(bool, u32)>,
     #[cfg(feature = "skate3-runtime")]
     skate3_has_focus: bool,
     #[cfg(feature = "skate3-runtime")]
@@ -406,6 +409,7 @@ impl SelectedPlayerTick {
             raw_controller: None,
             #[cfg(feature = "skate3-runtime")]
             allow_skate3_start: true,
+            offboard_phase: None,
             #[cfg(feature = "skate3-runtime")]
             skate3_has_focus: true,
             #[cfg(feature = "skate3-runtime")]
