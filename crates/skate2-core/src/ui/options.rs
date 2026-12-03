@@ -19,7 +19,7 @@ pub use skate2_formats::skater_profile::{
     BRIGHTNESSES, FIELD_OF_VIEWS, FrameRateCap, Msaa, PcDisplaySettings, ProfileSettings, RESOLUTION_SCALES, RESOLUTION_SCALE_STEP,
     VANILLA_BRIGHTNESS, VANILLA_FIELD_OF_VIEW,
 };
-use super::gameplay_modes::{Difficulty, PcGameplayModes, PhysicsMode, RAIN_VOLUME_STEPS, Weather};
+use super::gameplay_modes::{Difficulty, OffboardPhysics, PcGameplayModes, PhysicsMode, RAIN_VOLUME_STEPS, Weather};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
 
 /// A PC row value's text.
@@ -179,6 +179,8 @@ pub enum Row {
     OnlineSpeed,
     /// PC port addition: Physics Settings' Pre-patch Shuvit Bounce, Skate 3 1.0's KnownAir selection.
     ShuvBounce,
+    /// PC port addition: Physics Settings' Off-board Physics, the walking physics.
+    OffboardPhysics,
 }
 impl Row {
     /// `gGameOptionsItems` 0x82fdf9a8's type: `option`, `slider` or `selector`; the stick
@@ -196,7 +198,7 @@ impl Row {
             | Self::FpsCounter | Self::Fullscreen | Self::Subtitles | Self::CameraAngle | Self::GrindTransparency
             | Self::MiniMap | Self::Hud | Self::OffboardYAxis | Self::Vibration | Self::ShowLobbyChat
             | Self::ShowGhostPlayers | Self::SkateDuringTurnWait | Self::StickMultiplier | Self::PhysicsMode | Self::Difficulty
-            | Self::Weather | Self::PuddlePhysics | Self::OnlineSpeed | Self::ShuvBounce | Self::PollingRate => "selector",
+            | Self::Weather | Self::PuddlePhysics | Self::OnlineSpeed | Self::ShuvBounce | Self::OffboardPhysics | Self::PollingRate => "selector",
         }
     }
     /// `gGameOptionsItems`' title id; the PC rows carry literal text.
@@ -252,6 +254,7 @@ impl Row {
             Self::PuddlePhysics => "Puddle Physics",
             Self::OnlineSpeed => "Online Speed",
             Self::ShuvBounce => "Pre-patch Shuvit Bounce",
+            Self::OffboardPhysics => "Off-board Physics",
         }
     }
 }
@@ -286,9 +289,10 @@ const IN_GAME_LINKED: &[Row] = &[
     Row::DisplaySettings,
     Row::OnlineSettings,
 ];
-/// Physics Settings: Skate 3's difficulty and Pre-patch Shuvit Bounce only under Skate 3's physics.
-const PHYSICS_SKATE2: &[Row] = &[Row::PhysicsMode];
-const PHYSICS_SKATE3: &[Row] = &[Row::PhysicsMode, Row::Difficulty, Row::ShuvBounce];
+/// Physics Settings: Skate 3's difficulty and Pre-patch Shuvit Bounce only under Skate 3's physics;
+/// Off-board Physics under either.
+const PHYSICS_SKATE2: &[Row] = &[Row::PhysicsMode, Row::OffboardPhysics];
+const PHYSICS_SKATE3: &[Row] = &[Row::PhysicsMode, Row::OffboardPhysics, Row::Difficulty, Row::ShuvBounce];
 /// Weather Settings: the rain's volume only where there is rain to hear.
 const WEATHER_DRY: &[Row] = &[Row::Weather];
 const WEATHER_RAIN: &[Row] = &[Row::Weather, Row::RainVolume, Row::PuddlePhysics];
@@ -805,7 +809,7 @@ impl Controller {
         if input.left == input.right {
             return Action::None;
         }
-        if matches!(row, Row::PhysicsMode | Row::Difficulty | Row::Weather | Row::RainVolume | Row::PuddlePhysics | Row::OnlineSpeed | Row::ShuvBounce) {
+        if matches!(row, Row::PhysicsMode | Row::Difficulty | Row::Weather | Row::RainVolume | Row::PuddlePhysics | Row::OnlineSpeed | Row::ShuvBounce | Row::OffboardPhysics) {
             self.step_mode(row, input.right);
             return Action::None;
         }
@@ -940,6 +944,11 @@ impl Controller {
             Row::PuddlePhysics => modes.puddle_physics = !modes.puddle_physics,
             Row::OnlineSpeed => modes.online_speed = !modes.online_speed,
             Row::ShuvBounce => modes.shuv_bounce = !modes.shuv_bounce,
+            Row::OffboardPhysics => {
+                let all = OffboardPhysics::ALL;
+                let index = all.iter().position(|&value| value == modes.offboard_physics).unwrap_or(0);
+                modes.offboard_physics = all[step(index, all.len())];
+            }
             _ => {
                 let next = if forward { modes.rain_volume.saturating_add(1) } else { modes.rain_volume.saturating_sub(1) };
                 if next > RAIN_VOLUME_STEPS || next == modes.rain_volume {

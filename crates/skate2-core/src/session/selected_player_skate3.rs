@@ -130,7 +130,7 @@ impl SelectedPlayerTick {
         settings: &crate::players_backend_settings::PlayersBackendSettings,
     ) -> Result<(), String> {
         // Skate 2 physics with no Skate 3 player to hand back: nothing to do.
-        if !self.mod_settings.skate3 && self.mode_owner.is_none() {
+        if !self.mod_settings.any_skate3() && self.mode_owner.is_none() {
             return Ok(());
         }
         let skater = skaters.get(selected).ok_or("Missing selected native player")?;
@@ -142,11 +142,14 @@ impl SelectedPlayerTick {
             if self.style_preferences.is_none() { self.style_preferences=Some(store.load_skate3_style().map_err(|e|e.to_string())?); }
         }
         // PC port (user choice): Skate 3 physics plays the saved Skate 3 gestures, whichever set the
-        // Edit Skater rows last showed.
-        actor.try_set_pc_gesture_preferences(skate2_formats::skater_profile::PcGestureSettings {
+        // Edit Skater rows last showed. With Off-board Physics split, only while Skate 3 owns the
+        // skater (below), so the set does not trade places every tick.
+        if self.mod_settings.offboard_skate3.is_none() {
+            actor.try_set_pc_gesture_preferences(skate2_formats::skater_profile::PcGestureSettings {
             selected: skate2_formats::skater_profile::GestureSet::Skate3,
             ..self.gesture_preferences.unwrap()
         })?;
+        }
         let physical = actor.cached_physical_allocation().map_err(|e| e.to_string())?;
         let owner = std::sync::Arc::clone(physical.owner());
         if let Some(previous) = self.mode_owner.as_ref().filter(|previous| !std::sync::Arc::ptr_eq(previous, &owner)) {
@@ -172,20 +175,30 @@ impl SelectedPlayerTick {
         let mut mode = owner.skate3.lock().map_err(|_| "native physical mode lock")?;
         let (player_index, _, non_player_ai) = owner.actor_query.lock().map_err(|_| "native player query lock")?
             .as_ref().ok_or("native player query missing")?.try_scoring_identity().map_err(|error|error.to_string())?;
+        // PC port, Off-board Physics: with the walking physics set apart from the riding physics,
+        // the skater's settled phase picks which one owns it; otherwise the riding physics does.
+        let want_skate3 = match self.mod_settings.offboard_skate3 {
+            None => self.mod_settings.skate3,
+            Some(_) => phase_owner(self.mod_settings, &mut self.offboard_phase, &owner, mode.as_deref(), self.raw_controller)?,
+        };
         // Frontend admission defers construction.
         if mode.is_none() && !self.allow_skate3_start {
             actor.try_select_skate3_movement(false).map_err(|e| e.to_string())?;
             return Ok(());
         }
-        if !self.mod_settings.skate3 || non_player_ai {
+        if !want_skate3 || non_player_ai {
             actor.try_select_skate3_movement(false).map_err(|e| e.to_string())?;
             if let Some(player) = mode.take() {
                 player.return_to_skate2(world, actor, &owner, board, skeleton)?;
                 self.active_difficulty = None;
             }
-            if !self.mod_settings.skate3 {
-                // Back to Skate 2 physics: its own gestures, and no Skate 3 owner.
+            if !want_skate3 {
+                // Back to Skate 2 physics: its own gestures.
                 actor.try_set_pc_gesture_preferences(Default::default())?;
+            }
+            if !self.mod_settings.any_skate3() {
+                // No Skate 3 physics in either phase: no Skate 3 owner.
+                self.offboard_phase = None;
                 drop(mode);
                 self.mode_owner = None;
             }
@@ -276,6 +289,12 @@ impl SelectedPlayerTick {
             }
             self.active_difficulty = Some(difficulty);
         }
+        if self.mod_settings.offboard_skate3.is_some() {
+            actor.try_set_pc_gesture_preferences(skate2_formats::skater_profile::PcGestureSettings {
+                selected: skate2_formats::skater_profile::GestureSet::Skate3,
+                ..self.gesture_preferences.unwrap()
+            })?;
+        }
         actor.try_select_skate3_movement(true).map_err(|e| e.to_string())?;
         let camera_type = match self.camera_type { 0 => 0, 1 => 1, other => return Err(format!("Invalid native camera angle {other}")) };
         mode.as_mut().expect("loaded").set_graph_gestures(actor.try_skate3_gesture_selections()?);
@@ -290,4 +309,75 @@ impl SelectedPlayerTick {
         }
         Ok(())
     }
+}
+
+/// PC port, Off-board Physics: the ticks a phase (on or off the board) must hold, settled, before
+/// the skater is handed to that phase's physics, so a step on or off that does not stick, or a
+/// state the hand-over cannot carry, never trades physics back and forth.
+const OFFBOARD_SETTLE_TICKS: u32 = 3;
+
+/// The pad's Y, which gets the skater back on the board.
+const MOUNT_BUTTON: u16 = 0x8000;
+
+/// Whether the Skate 3 player should own the skater this tick under a split Off-board Physics.
+/// Only a settled phase hands over: riding or standing on the ground, never airborne, grinding,
+/// bailing or teleporting; bails stay with whichever physics they began in. Until then the
+/// current owner keeps it. Getting back on is the riding physics' own: Y pressed on foot hands
+/// the skater, still on foot, to the riding physics that same tick, which mounts as it always
+/// does and keeps the run's speed (a hand-over on the board would land as a standing respawn).
+fn phase_owner(
+    settings: GameplaySettings,
+    phase: &mut Option<(bool, u32)>,
+    owner: &crate::physical_player_assembly::PhysicalPlayerAssemblyOwner,
+    player: Option<&crate::skate3_native::physics::player::Skate3Player>,
+    pad: Option<crate::input_pad::XboxPadSample>,
+) -> Result<bool, String> {
+    let current = player.is_some();
+    let riding = settings.skate3_for(false);
+    let mounting = pad.is_some_and(|pad| pad.buttons & MOUNT_BUTTON != 0);
+    let observed = if let Some(player) = player {
+        let output = player.output_frame();
+        // Physical states: riding the ground 100 to 105, on foot on the ground 500 (BipedGround).
+        let settled = !output.wiping_out
+            && !output.teleported
+            && if output.offboard { output.state == 500 } else { (100..=105).contains(&output.state) };
+        settled.then_some(output.offboard)
+    } else {
+        use crate::physics::FilteredPhysicsState as Filtered;
+        let output = owner.phys_out().lock().map_err(|_| "native phase PhysOut lock")?;
+        let state = output.try_state_output().map_err(|error| format!("native phase state: {error:?}"))?;
+        let filtered = output.try_filtered_output().map_err(|error| format!("native phase filtered: {error:?}"))?;
+        // On foot on the ground: Skate 2's 500 and its Locomotion 504, never a prop push (501)
+        // or a landing on the deck (505).
+        let settled = matches!(filtered.filtered_physics_state, Filtered::Ground | Filtered::OffBoard)
+            && !filtered.is_grinding
+            && (!state.is_offboard || matches!(state.physics_state, 500 | 504));
+        settled.then_some(state.is_offboard)
+    };
+    let Some(offboard) = observed else {
+        *phase = None;
+        return Ok(current);
+    };
+    let ticks = match *phase {
+        Some((last, ticks)) if last == offboard => ticks.saturating_add(1),
+        _ => 1,
+    };
+    *phase = Some((offboard, ticks));
+    if offboard && mounting && !riding && current {
+        // Skate 2 riding takes the skater from Skate 3 on foot and mounts it itself: handed over
+        // on the board it would land as a standing respawn, pinned for its first ticks. Its
+        // hand-over teleport swallows this tick's Y, so a Y pulse on the next polls gives it a
+        // press of its own. (Skate 3 riding takes over after Skate 2's own mount instead: Skate 3
+        // takes a skater on foot as a spawn on the board and a dismount, which a pulse cannot
+        // follow reliably.)
+        *phase = None;
+        crate::selected_production_input_owner::start_mount_pulse();
+        return Ok(riding);
+    }
+    if !offboard && current != riding {
+        // On the board under the walking physics: only a mount the hand-over did not catch
+        // (the riding physics' own way back on missed). Hand it on once settled, as before.
+        return Ok(if ticks >= OFFBOARD_SETTLE_TICKS { riding } else { current });
+    }
+    Ok(if ticks >= OFFBOARD_SETTLE_TICKS { settings.skate3_for(offboard) } else { current })
 }
