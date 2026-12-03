@@ -31,6 +31,7 @@ pub mod skate_profile;
 pub mod options;
 pub mod gameplay;
 pub mod gameplay_modes;
+pub mod object_dropper;
 pub mod puddle_physics;
 pub mod music_player;
 pub mod custom_songs;

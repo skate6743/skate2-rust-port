@@ -89,6 +89,7 @@ impl<T, C> SelectedLiveSession<T, C> {
         // takes its place, for the corner the local skater's own view draws in.
         let pip_camera = self.online_turn_wait_preview().then(|| camera.clone());
         self.online_camera_submission(&mut camera);
+        self.object_dropper_camera_submission(&mut camera);
         Ok(Some(PresentationSubmission {
             camera,
             pip_camera,

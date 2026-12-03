@@ -572,6 +572,8 @@ pub struct SelectedLiveSession<T, C> {
     freeroam_replay: crate::challenge::replay::ReplaySystem,
     freeroam_replay_frame: u32,
     replay_editor: Option<replay_editor_session::ReplayEditorSession>,
+    /// PC port addition: Skate 3's world Object Dropper (setting "Object Dropper", default Off).
+    object_dropper: Option<Box<object_dropper_session::DropperSession>>,
     trick_guide: Option<trick_guide_session::TrickGuideSession>,
     trick_guide_pending: bool,
     replay_editor_pending: bool,
@@ -721,6 +723,7 @@ impl<T, C> SelectedLiveSession<T, C> {
             freeroam_replay: Default::default(),
             freeroam_replay_frame: 0,
             replay_editor: None,
+            object_dropper: None,
             trick_guide: None,
             trick_guide_pending: false,
             replay_editor_pending: false,
@@ -2137,6 +2140,8 @@ impl<T, C> SelectedLiveSession<T, C> {
         let (spectate_bumper, spectate_cycle) = input.try_spectate_cycle_input::<P>()
             .map_err(|e| SelectedLiveError::failed(Stage::PreupdateInput, e))?;
         self.online.spectate_bumper = spectate_bumper;
+        let dropper_pad = input.try_object_dropper_pad::<P>()
+            .map_err(|e| SelectedLiveError::failed(Stage::PreupdateInput, e))?;
         let hud_dpad = input.try_hud_dpad_input::<P>()
             .map_err(|e| SelectedLiveError::failed(Stage::PreupdateInput, e))?;
         if self.replay_file_pending.is_some() {
@@ -2171,6 +2176,13 @@ impl<T, C> SelectedLiveSession<T, C> {
         // StateLoading owns input through challenge/world preparation, including a paused NIS.
         let map_challenge_loading = self.career.as_ref().is_some_and(career::CareerSession::map_challenge_loading);
         let frontend_input = if map_challenge_loading { Default::default() } else { frontend_input };
+        // PC port addition (Object Dropper): an open dropper takes the pad's front-end input.
+        let dropper_input = frontend_input;
+        let (frontend_input, phone_requested, hud_dpad, spectate_cycle) = if self.object_dropper_captures() {
+            (Default::default(), false, Default::default(), false)
+        } else {
+            (frontend_input, phone_requested, hud_dpad, spectate_cycle)
+        };
         let main_challenge = self.career.as_ref().is_some_and(|career| career.main_challenge_active());
         let party_play = self.options_menu.visible() && self.party_play_mode()?;
         let options = self.audio.update_options(&mut self.options_menu, frontend_input, policy.has_focus,
@@ -2971,7 +2983,13 @@ impl<T, C> SelectedLiveSession<T, C> {
         }
         let frontend_input = if was_paused || pause.visible { Default::default() } else { frontend_input };
         let hud_dpad = if was_paused || pause.visible || hub_open || online_popup { Default::default() } else { hud_dpad };
-        let spectate_cycle = spectate_cycle && !(was_paused || pause.visible || hub_open || online_popup);
+        let blocked = was_paused || pause.visible || hub_open || online_popup;
+        // PC port addition: LB + B opens the Object Dropper offline (Spectate has it online).
+        let dropper_open = spectate_cycle && self.online.game.is_none();
+        let spectate_cycle = spectate_cycle && !blocked;
+        if policy.has_focus && !map_challenge_loading {
+            self.update_object_dropper(dropper_input, spectate_bumper, dropper_pad, dropper_open, blocked, policy.dt)?;
+        }
         if policy.has_focus && !map_challenge_loading {
             self.online_vote_input(frontend_input);
             self.online_spectate_input(frontend_input, spectate_cycle)?;
@@ -4682,7 +4700,11 @@ impl<T, C> SelectedLiveSession<T, C> {
             ));
         }
         // An online game's scene camera, or the camera of the player Online.SwitchCamera follows.
-        self.visual_snapshot(self.online_view_camera(), None)
+        let mut visual =
+            self.visual_snapshot(self.online_view_camera().or_else(|| self.object_dropper_camera()), None)?;
+        // PC port: the Object Dropper catalogue's turning preview, drawn only.
+        visual.dynamic_objects.extend(self.object_dropper_preview());
+        Ok(visual)
     }
 
     /// A frame while a NIS holds the simulation paused: the world as the
@@ -4874,6 +4896,7 @@ impl<T, C> SelectedLiveSession<T, C> {
             marker_hud: {
                 let hud = self.inner.session_marker.as_ref().expect("ready marker").hud;
                 let spectate = self.online_spectate_offered();
+                let object_dropper = self.object_dropper_offered();
                 // While the console watches another player its skater takes no input (PC port
                 // addition): LB's quick menu follows the front end's LB, its markers unusable.
                 if self.online_spectating() {
@@ -4881,10 +4904,11 @@ impl<T, C> SelectedLiveSession<T, C> {
                         bumper_held: self.online.spectate_bumper,
                         permissions: hud.permissions.map(|_| crate::ui::phonelist::MarkerPermissions::default()),
                         spectate,
+                        object_dropper,
                         ..hud
                     }
                 } else {
-                    crate::ui::phonelist::MarkerHudSnapshot { spectate, ..hud }
+                    crate::ui::phonelist::MarkerHudSnapshot { spectate, object_dropper, ..hud }
                 }
             },
             simulation_tick: self.completed_frames,
@@ -5233,6 +5257,11 @@ mod minimap;
 
 #[path = "selected_session_props.rs"]
 mod props;
+
+#[path = "selected_session_object_dropper.rs"]
+mod object_dropper_session;
+#[path = "selected_session_object_dropper_names.rs"]
+mod object_dropper_names;
 
 #[path = "selected_session_extras.rs"]
 mod extras_session;

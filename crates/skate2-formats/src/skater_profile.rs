@@ -90,6 +90,19 @@ pub enum PhysicsMode {
     Skate2 = 0,
     Skate3 = 1,
 }
+/// PC port addition: the physics the local skater walks with off the board. Same follows the
+/// riding physics (`PhysicsMode`); Skate 2 or Skate 3 hands the skater to that physics whenever
+/// it steps off the board, and back to the riding physics when it gets back on.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum OffboardPhysics {
+    #[default]
+    Same = 0,
+    Skate2 = 1,
+    Skate3 = 2,
+}
+impl OffboardPhysics {
+    pub const ALL: [Self; 3] = [Self::Same, Self::Skate2, Self::Skate3];
+}
 /// PC port addition: Skate 3's difficulty, its `physics_skater` tuning collections.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Difficulty {
@@ -137,10 +150,15 @@ pub struct PcGameplayModes {
     /// Pre-patch Shuvit Bounce: with Skate 3 physics, KnownAir selects as Skate 3 1.0 did, so
     /// getting off the board just before landing bounces instead of bailing. On unless turned off.
     pub shuv_bounce: bool,
+    /// Off-board Physics: the walking physics, Same as the riding physics unless picked.
+    pub offboard_physics: OffboardPhysics,
+    /// Object Dropper: with a linked Skate 3 data folder, Skate 3's Object Dropper (hold LB, press
+    /// B) in free skate. Off unless picked.
+    pub object_dropper: bool,
 }
 impl Default for PcGameplayModes {
     fn default() -> Self {
-        Self { physics: PhysicsMode::Skate2, difficulty: Difficulty::Normal, weather: Weather::Vanilla, rain_volume: RAIN_VOLUME_STEPS, puddle_physics: false, online_speed: false, shuv_bounce: true }
+        Self { physics: PhysicsMode::Skate2, difficulty: Difficulty::Normal, weather: Weather::Vanilla, rain_volume: RAIN_VOLUME_STEPS, puddle_physics: false, online_speed: false, shuv_bounce: true, offboard_physics: OffboardPhysics::Same, object_dropper: false }
     }
 }
 
@@ -852,7 +870,15 @@ impl SkaterProfile {
                 let online_speed = matches!(r.tuple(), Ok([1]));
                 // Pre-patch Shuvit Bounce is kept as its Off, so a save from before it reads On.
                 let shuv_bounce = !matches!(r.tuple(), Ok([1]));
-                return Ok(PcGameplayModes { physics, difficulty, weather, rain_volume, puddle_physics, online_speed, shuv_bounce });
+                // Off-board Physics came later still: a save without it, or an unknown value,
+                // reads Same.
+                let offboard_physics = match r.tuple() {
+                    Ok([value]) => OffboardPhysics::ALL.get(usize::from(*value)).copied().unwrap_or_default(),
+                    _ => OffboardPhysics::Same,
+                };
+                // Object Dropper came after it: only a set flag is on.
+                let object_dropper = matches!(r.tuple(), Ok([1]));
+                return Ok(PcGameplayModes { physics, difficulty, weather, rain_volume, puddle_physics, online_speed, shuv_bounce, offboard_physics, object_dropper });
             }
         }
         Ok(PcGameplayModes::default())
@@ -861,7 +887,8 @@ impl SkaterProfile {
         let id = name_hash("SK82_PC::GameplayModes");
         let leaf = leaf_chunk(id, 1, &[vec![modes.physics as u8], vec![modes.difficulty as u8], vec![modes.weather as u8],
             vec![modes.rain_volume.min(RAIN_VOLUME_STEPS)], vec![u8::from(modes.puddle_physics)],
-            vec![u8::from(modes.online_speed)], vec![u8::from(!modes.shuv_bounce)]]);
+            vec![u8::from(modes.online_speed)], vec![u8::from(!modes.shuv_bounce)], vec![modes.offboard_physics as u8],
+            vec![u8::from(modes.object_dropper)]]);
         for chunk in self.chunks.iter_mut().skip(1) {
             if read32(chunk, 0)? != name_hash("SK82_PC") { continue; }
             let mut children = split_chunks(&chunk[16..])?;
@@ -1271,9 +1298,10 @@ mod display_tests {
         assert!(!modes.puddle_physics);
         assert!(!modes.online_speed);
         assert!(modes.shuv_bounce);
+        assert!(!modes.object_dropper);
         assert_eq!(modes.rain_volume, 4);
         for puddle_physics in [true, false] {
-            let modes = PcGameplayModes { puddle_physics, online_speed: !puddle_physics, shuv_bounce: !puddle_physics, ..PcGameplayModes::default() };
+            let modes = PcGameplayModes { puddle_physics, online_speed: !puddle_physics, shuv_bounce: !puddle_physics, object_dropper: puddle_physics, ..PcGameplayModes::default() };
             let mut profile = SkaterProfile::new_empty();
             profile.set_gameplay_modes(modes).unwrap();
             let profile = SkaterProfile::parse(&profile.encode().unwrap()).unwrap();

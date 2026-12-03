@@ -86,7 +86,7 @@ impl SelectedRecipeFrame<'_>{
         // RequestAllUnusedHandPropsCull82d37620, after all saved locators.
         self.with_dmo_culls(living,world,cvars,painter,|objects,locators,cull| {
             for id in objects.ids() {
-                if objects.object(id).is_some_and(|o|o.locator_id==crate::living_world_grind_services::dmo_models::NULL_ASSET_ID && !o.is_set_as_hand_prop() && !o.online_static) {cull(objects,locators,id)?;}
+                if objects.object(id).is_some_and(|o|o.locator_id==crate::living_world_grind_services::dmo_models::NULL_ASSET_ID && !o.is_set_as_hand_prop() && !o.online_static && !o.dropped) {cull(objects,locators,id)?;}
             }
             Ok(())
         })

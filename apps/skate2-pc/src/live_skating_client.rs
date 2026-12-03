@@ -3549,6 +3549,33 @@ impl LiveSkatingClient {
                     }
                 }
             }
+            // SKATE2_DIAGNOSTIC_DROPPER_PRESSES=<from>-<to>:<button>[+<button>...][,...] (PC port, the
+            // Object Dropper check): buttons held over those gameplay frames, with the demo's own.
+            if let Ok(spec) = std::env::var("SKATE2_DIAGNOSTIC_DROPPER_PRESSES") {
+                for press in spec.split(',') {
+                    let Some((range, buttons)) = press.trim().split_once(':') else { continue };
+                    let Some((from, to)) = range.split_once('-') else { continue };
+                    let (Ok(from), Ok(to)) = (from.trim().parse::<u64>(), to.trim().parse::<u64>()) else { continue };
+                    if !(from..=to).contains(&self.completed_frames) {
+                        continue;
+                    }
+                    for button in buttons.split('+') {
+                        // Stick axes held full over: `lx>`/`lx<`, `ly^`/`lyv` (up, down).
+                        match button.trim().to_ascii_lowercase().as_str() {
+                            "lx>" => { sample.left_x = i16::MAX; continue; }
+                            "lx<" => { sample.left_x = -i16::MAX; continue; }
+                            "ly^" => { sample.left_y = i16::MAX; continue; }
+                            "lyv" => { sample.left_y = -i16::MAX; continue; }
+                            _ => {}
+                        }
+                        sample.buttons |= match button.trim().to_ascii_lowercase().as_str() {
+                            "up" => 0x0001, "down" => 0x0002, "left" => 0x0004, "right" => 0x0008, "start" => 0x0010,
+                            "back" => 0x0020, "lb" => 0x0100, "rb" => 0x0200, "a" => 0x1000, "b" => 0x2000, "x" => 0x4000,
+                            "y" => 0x8000, _ => 0,
+                        };
+                    }
+                }
+            }
             // SKATE2_DIAGNOSTIC_PRESSES: front-end presses at front-end ticks, over the demo's own.
             if let Some(buttons) = diagnostic_press(self.frontend_demo_ticks) {
                 sample.buttons = buttons;
@@ -3720,6 +3747,7 @@ impl LiveSkatingClient {
         view.update_online_chat(self.session.online_chat_prompt().as_ref(), self.session.online_nickname_prompt().as_ref(),
             self.session.custom_song_prompt().as_ref())?;
         view.update_online_spectator(self.session.online_spectated_name().as_deref())?;
+        view.update_object_dropper(self.session.object_dropper_hud().as_ref())?;
         let overlay = self.session.online_activity_overlay();
         let sign_up = self.session.online_activity_signup();
         if view.update_online_activities(renderer, overlay.as_ref(), sign_up.as_ref(), self.session.online_event_log_hidden())? {

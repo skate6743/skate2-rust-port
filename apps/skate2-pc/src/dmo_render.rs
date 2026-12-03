@@ -43,6 +43,17 @@ const BANK_DIRECTORY: &str = "data\\content\\world\\dmo\\DMO";
 /// The sampled channels in bind order: `i_diffuse`, `i_specular`,
 /// `i_normal`, `i_detail`, `i_environment`.
 const CHANNELS: [&str; 5] = ["diffuse", "specular", "normal", "detail", "environment"];
+/// PC port addition (setting "Object Dropper"): the neutral stand-ins (BGRA) for the channels a
+/// Skate 3 material does not bind, in [`CHANNELS`] order: mid grey, no specular, a flat normal and
+/// detail, no environment. They upload under GUIDs counting down from [`NEUTRAL_GUID`].
+const NEUTRAL_CHANNELS: [[u8; 4]; 5] = [
+    [128, 128, 128, 255],
+    [0, 0, 0, 255],
+    [128, 128, 128, 128],
+    [128, 128, 128, 128],
+    [0, 0, 0, 255],
+];
+const NEUTRAL_GUID: u64 = u64::MAX;
 
 /// The decoded bank: presentation arenas by asset ID, texture GUIDs and the
 /// materials' Vault bindings.
@@ -52,43 +63,33 @@ struct Bank {
     textures: BTreeMap<u64, (u64, usize)>,
     /// Material class/variant -> manifest and draw order.
     bindings: BTreeMap<(u64, u64), PresentationMaterialBinding>,
+    /// PC port addition (setting "Object Dropper"): the arenas read from Skate 3's bank.
+    skate3: BTreeSet<u64>,
 }
 
 impl Bank {
     fn load(mounts: &MountSet) -> RenderResult<Self> {
-        let collections =
-            CollectionMap::parse(&mounts.read_path(&format!("{BANK_MANIFEST}.xsm"))?)?;
-        let [collection] = collections.collections.as_slice() else {
-            return Err("DMO bank manifest does not hold exactly one collection".into());
-        };
-        let path = format!("{BANK_DIRECTORY}\\{}.xsf", collection.filename);
-        let bytes = mounts.read_path(&path)?;
-        let stream = StreamFile::parse(&bytes, collection.asset_count)?;
         let mut arenas = BTreeMap::new();
         let mut textures = BTreeMap::new();
-        for block in &stream.assets {
-            let payload = bytes
-                .get(block.data_range.clone())
-                .ok_or("DMO bank block lies outside its XSF")?;
-            let resources = decode_arena(payload)?;
-            let arena = Rw4Arena::parse(&resources.resources)?;
-            let owned = own_presentation_arena(&arena, &resources.resources)?;
-            for (index, texture) in owned.textures.iter().enumerate() {
-                textures.insert(texture.guid, (block.id, index));
-            }
-            arenas.insert(block.id, owned);
+        load_arenas(mounts, BANK_MANIFEST, BANK_DIRECTORY, &mut arenas, &mut textures)?;
+        let keys = material_keys(arenas.values());
+        let mut bindings = crate::load_material_attribute_bindings(mounts, &keys)?;
+        // PC port addition (setting "Object Dropper"): Skate 3's props, drawn from Skate 3's own
+        // bank beside Skate 2's. A failure leaves Skate 2's bank as it is.
+        let skate2: BTreeSet<u64> = arenas.keys().copied().collect();
+        if let Err(error) = load_skate3(mounts, &mut arenas, &mut textures, &mut bindings) {
+            eprintln!("Object Dropper: Skate 3's DMO presentation is not loaded: {error}");
         }
-        let keys = arenas
-            .values()
-            .flat_map(|arena| &arena.materials)
-            .filter_map(|material| material.effect.as_ref())
-            .filter_map(|effect| effect.attribute_class_id.zip(effect.material_variant_id))
-            .collect::<BTreeSet<_>>();
-        let bindings = crate::load_material_attribute_bindings(mounts, &keys)?;
+        let skate3 = arenas
+            .keys()
+            .copied()
+            .filter(|id| !skate2.contains(id))
+            .collect();
         Ok(Self {
             arenas,
             textures,
             bindings,
+            skate3,
         })
     }
 
@@ -96,6 +97,83 @@ impl Bank {
         let (asset, index) = self.textures.get(&guid)?;
         self.arenas.get(asset)?.textures.get(*index)
     }
+}
+
+/// One bank's presentation arenas and texture GUIDs; an asset already held keeps its first.
+fn load_arenas(
+    mounts: &MountSet,
+    manifest: &str,
+    directory: &str,
+    arenas: &mut BTreeMap<u64, PresentationArena>,
+    textures: &mut BTreeMap<u64, (u64, usize)>,
+) -> RenderResult<()> {
+    let collections = CollectionMap::parse(&mounts.read_path(&format!("{manifest}.xsm"))?)?;
+    let [collection] = collections.collections.as_slice() else {
+        return Err("DMO bank manifest does not hold exactly one collection".into());
+    };
+    let path = format!("{directory}\\{}.xsf", collection.filename);
+    let bytes = mounts.read_path(&path)?;
+    let stream = StreamFile::parse(&bytes, collection.asset_count)?;
+    for block in &stream.assets {
+        if arenas.contains_key(&block.id) {
+            continue;
+        }
+        let payload = bytes
+            .get(block.data_range.clone())
+            .ok_or("DMO bank block lies outside its XSF")?;
+        let resources = decode_arena(payload)?;
+        let arena = Rw4Arena::parse(&resources.resources)?;
+        let owned = own_presentation_arena(&arena, &resources.resources)?;
+        for (index, texture) in owned.textures.iter().enumerate() {
+            textures.entry(texture.guid).or_insert((block.id, index));
+        }
+        arenas.insert(block.id, owned);
+    }
+    Ok(())
+}
+
+/// The materials' Vault (class, variant) keys.
+fn material_keys<'a>(arenas: impl Iterator<Item = &'a PresentationArena>) -> BTreeSet<(u64, u64)> {
+    arenas
+        .flat_map(|arena| &arena.materials)
+        .filter_map(|material| material.effect.as_ref())
+        .filter_map(|effect| effect.attribute_class_id.zip(effect.material_variant_id))
+        .collect()
+}
+
+/// PC port addition (setting "Object Dropper"): Skate 3's `DMO_Global` presentation arenas
+/// (`skate3::dmo_bank`) whenever Skate 3 is linked, so the setting can be turned on mid-session;
+/// only the dropper's props draw them. Their material keys Skate 2's
+/// Vault does not bind are read from Skate 3's. Nothing is added unless all of it loads.
+fn load_skate3(
+    mounts: &MountSet,
+    arenas: &mut BTreeMap<u64, PresentationArena>,
+    textures: &mut BTreeMap<u64, (u64, usize)>,
+    bindings: &mut BTreeMap<(u64, u64), PresentationMaterialBinding>,
+) -> RenderResult<()> {
+    use skate2_core::skate3::dmo_bank;
+    let Some(data) = skate2_core::skate3::linked() else {
+        return Ok(());
+    };
+    let skate3_mounts = data.dmo_bank_mounts()?;
+    let mut more = BTreeMap::new();
+    let mut more_textures = BTreeMap::new();
+    load_arenas(&skate3_mounts, dmo_bank::MANIFEST, dmo_bank::DIRECTORY, &mut more, &mut more_textures)?;
+    more.retain(|id, _| !arenas.contains_key(id));
+    let keys: BTreeSet<_> = material_keys(more.values())
+        .into_iter()
+        .filter(|key| !bindings.contains_key(key))
+        .collect();
+    let more_bindings = crate::load_material_attribute_bindings(&data.mounts, &keys)
+        .or_else(|_| crate::load_material_attribute_bindings(mounts, &keys))?;
+    let count = more.len();
+    arenas.append(&mut more);
+    for (guid, texture) in more_textures {
+        textures.entry(guid).or_insert(texture);
+    }
+    bindings.extend(more_bindings);
+    eprintln!("Object Dropper: {count} Skate 3 DMO presentation arenas");
+    Ok(())
 }
 
 #[derive(Clone)]
@@ -267,6 +345,33 @@ impl DmoRender {
     }
 }
 
+/// PC port addition (setting "Object Dropper"): the neutral stand-in for channel `slot`
+/// ([`NEUTRAL_CHANNELS`]), uploaded once; the environment channel's is a cube of six 1x1 faces.
+fn neutral_texture(
+    renderer: &GpuRenderer,
+    uploads: &mut Uploads,
+    slot: usize,
+    name: &str,
+) -> RenderResult<u64> {
+    let guid = NEUTRAL_GUID - slot as u64;
+    if let std::collections::btree_map::Entry::Vacant(vacant) = uploads.textures.entry(guid) {
+        let mut texture = crate::render_inspection::solid_texture(name, NEUTRAL_CHANNELS[slot]);
+        if name == "environment" {
+            texture.texture_type = skate2_formats::material::TextureType::Cube;
+            let face = texture.linear_levels[0].clone();
+            texture.linear_levels = (0..6)
+                .map(|index| skate2_formats::material::LinearTextureLevel {
+                    face: index,
+                    ..face.clone()
+                })
+                .collect();
+            texture.encoded_data = texture.encoded_data.repeat(6);
+        }
+        vacant.insert(renderer.upload_native_texture(&texture)?);
+    }
+    Ok(guid)
+}
+
 /// One RModel: every mesh with its own material, and the model bounds.
 fn upload_model(
     renderer: &GpuRenderer,
@@ -359,14 +464,18 @@ fn material_binding(
             .rev()
             .find(|channel| channel.shader_input == name)
     };
+    // PC port addition (setting "Object Dropper"): Skate 3's materials bind fewer channels than
+    // Skate 2's effects sample; the absent ones read a neutral texture. Skate 2's stay errors.
+    let skate3 = bank.skate3.contains(&asset);
     let mut guids = [0_u64; 5];
-    for (guid, name) in guids.iter_mut().zip(CHANNELS) {
+    for (slot, (guid, name)) in guids.iter_mut().zip(CHANNELS).enumerate() {
         *guid = match find(name).map(|channel| &channel.value) {
             Some(PresentationMaterialValue::Raster { guid, .. }) => *guid,
-            Some(PresentationMaterialValue::ScalarConstant(_)) => {
+            Some(PresentationMaterialValue::ScalarConstant(_)) if !skate3 => {
                 return Err(format!("DMO {name} channel is a scalar").into());
             }
-            None => return Err(format!("DMO material has no {name} channel").into()),
+            None if !skate3 => return Err(format!("DMO material has no {name} channel").into()),
+            _ => neutral_texture(renderer, uploads, slot, name)?,
         };
         if !uploads.textures.contains_key(guid) {
             let native = bank
@@ -379,6 +488,7 @@ fn material_binding(
     }
     let detail_normal_uv_scale = match find("detailNormalUVScale").map(|channel| &channel.value) {
         Some(PresentationMaterialValue::ScalarConstant(lanes)) => *lanes,
+        _ if skate3 => [1.0; 4],
         _ => return Err("DMO material has no detailNormalUVScale scalar".into()),
     };
     let textures = &uploads.textures;

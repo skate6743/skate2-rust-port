@@ -42,7 +42,7 @@ use std::{
 
 #[path = "skate3_input_capture.rs"]
 mod skate3_input_capture;
-pub(crate) use skate3_input_capture::IdlePad;
+pub(crate) use skate3_input_capture::{IdlePad, start_mount_pulse};
 
 type DeviceInput<C> =
     SelectedDeviceInputRuntime<JuiceRemapHandle, HostSkeletonCollisionNumeric, JuiceInputBoot<C>>;
@@ -316,9 +316,19 @@ impl<C> SelectedProductionInputOwner<C> {
         pad: &mut P,
     ) -> Result<(), ProductionInputFrameError<P::Error>> {
         self.raw_samples.fill(None);
-        self.input
-            .poll_hardware(&mut skate3_input_capture::CapturePad { platform: pad, samples: &mut self.raw_samples })
-            .map_err(ProductionInputFrameError::Device)?;
+        // PC port, Off-board Physics: a hop-on hand-over's mount pulse on the local pad.
+        if let Some(held) = skate3_input_capture::take_mount_pulse() {
+            #[expect(clippy::cast_possible_truncation, reason = "one of four pad indices")]
+            let index = self.controller as u32;
+            let mut pulse = skate3_input_capture::MountPulsePad { platform: pad, index, held };
+            self.input
+                .poll_hardware(&mut skate3_input_capture::CapturePad { platform: &mut pulse, samples: &mut self.raw_samples })
+                .map_err(ProductionInputFrameError::Device)?;
+        } else {
+            self.input
+                .poll_hardware(&mut skate3_input_capture::CapturePad { platform: pad, samples: &mut self.raw_samples })
+                .map_err(ProductionInputFrameError::Device)?;
+        }
         <DeviceInput<C> as SelectedDeviceInputEvents<P>>::cache_input(
             &mut self.input,
             SelectedInputGroup::Simulation,
@@ -549,6 +559,24 @@ impl<C> SelectedProductionInputOwner<C> {
             .map_err(ProductionInputFrameError::FrontendMap);
         let held = value(29)? != 0.;
         Ok((held, held && value(137)? != 0.))
+    }
+
+    /// PC port (setting "Object Dropper"): the held pad states the dropper's hand reads beside the
+    /// front end's: `GP_LStickIn` (input map state 76), the left stick pressed, for L3 Reset, and
+    /// `GP_UDPad`..`GP_RDPad` (84..87), the D-pad held, for height and zoom. Skate 3's
+    /// `ElevateUp/Down` and `ZoomIn/Out` are `.held` states; the front end's D-pad only repeats.
+    pub(crate) fn try_object_dropper_pad<P: PadPlatform>(&self)
+        -> Result<crate::ui::object_dropper::DropperPad, ProductionInputFrameError<P::Error>> {
+        let pad=self.input.cache(SelectedInputGroup::Presentation).pad(self.controller)
+            .map_err(|e|ProductionInputFrameError::Device(SelectedDeviceInputError::Cache(e)))?;
+        let mut view = RetainedPadView(pad);
+        let mut held = |state: u32| -> Result<bool, ProductionInputFrameError<P::Error>> {
+            Ok(self.input.map().try_value(state, &mut view).map_err(ProductionInputFrameError::FrontendMap)? != 0.)
+        };
+        Ok(crate::ui::object_dropper::DropperPad {
+            left_stick_in: held(76)?,
+            dpad: [held(84)?, held(85)?, held(86)?, held(87)?],
+        })
     }
 
     pub(crate) fn try_can_open_frontend(&self) -> Result<bool, crate::selected_pause_manager::PauseError> {

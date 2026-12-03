@@ -67,6 +67,7 @@ mod lobby_browser_movie;
 mod online_hub_movie;
 mod online_results_movie;
 mod spectator_movie;
+mod object_dropper_movie;
 mod activity_overlay_movie;
 mod activity_signup_movie;
 pub(crate) mod online_names;
@@ -277,6 +278,8 @@ pub(crate) struct MarkerUi {
     online_event_log_open: bool,
     /// The skate.TV overlay while a free skate's Spectate watches another player (PC port addition).
     spectator: spectator_movie::SpectatorMovie,
+    /// PC port addition: the Object Dropper's panel.
+    object_dropper: object_dropper_movie::ObjectDropperMovie,
     /// `FreeskateActivityOverlayHUD` while a freeskate activity is proposed, and FE state 67's
     /// sign-up screen.
     activity_overlay: activity_overlay_movie::ActivityOverlayMovie,
@@ -466,6 +469,12 @@ impl MarkerUi {
     /// port addition).
     pub(crate) fn update_online_spectator(&mut self, name: Option<&str>) -> RenderResult<()> {
         self.spectator.update(&self.assets, name)
+    }
+    pub(crate) fn update_object_dropper(
+        &mut self,
+        hud: Option<&skate2_core::ui::object_dropper::Hud>,
+    ) -> RenderResult<()> {
+        self.object_dropper.update(&self.assets, hud)
     }
 
     /// The freeskate activity overlay while a proposal shows it, with its type's icon loaded; FE
@@ -696,6 +705,7 @@ impl MarkerUi {
         self.voting = hud_voting_movie::VotingMovie::new(assets)?;
         self.online_event_log = online_eventlog_movie::OnlineEventLogMovie::new(assets)?;
         self.spectator = spectator_movie::SpectatorMovie::new(assets)?;
+        self.object_dropper = object_dropper_movie::ObjectDropperMovie::new(assets)?;
         self.activity_overlay = activity_overlay_movie::ActivityOverlayMovie::new(assets)?;
         self.activity_signup = activity_signup_movie::ActivitySignUpMovie::default();
         self.online_event_log_hidden = false;
@@ -983,7 +993,8 @@ impl MarkerUi {
             &mut self.dimmer.sounds, &mut self.settings.letterbox.sounds, &mut self.freeskate.sounds,
             &mut self.throwdown_message.sounds, &mut self.abd.sounds,
             &mut self.countdown.sounds, &mut self.sponsor_overlay.sounds, &mut self.slappys.sounds,
-            &mut self.replay_footage.sounds,&mut self.trick_guide_letterbox.sounds] {
+            &mut self.replay_footage.sounds,&mut self.trick_guide_letterbox.sounds,
+            &mut self.object_dropper.letterbox.sounds] {
             sounds.append(list);
         }
         if let Some(main) = self.main.as_mut() {
@@ -1030,6 +1041,7 @@ impl MarkerUi {
         let voting = hud_voting_movie::VotingMovie::new(&assets)?;
         let online_event_log = online_eventlog_movie::OnlineEventLogMovie::new(&assets)?;
         let spectator = spectator_movie::SpectatorMovie::new(&assets)?;
+        let object_dropper = object_dropper_movie::ObjectDropperMovie::new(&assets)?;
         let activity_overlay = activity_overlay_movie::ActivityOverlayMovie::new(&assets)?;
         let online_custom = online_match_movie::OnlineMatchMovie::new(&assets, online_match_movie::CUSTOM)?;
         let online_freeskate = online_match_movie::OnlineMatchMovie::new(&assets, online_match_movie::FREESKATE)?;
@@ -1113,6 +1125,7 @@ impl MarkerUi {
             online_event_log,
             online_event_log_open: false,
             spectator,
+            object_dropper,
             activity_overlay,
             activity_signup: activity_signup_movie::ActivitySignUpMovie::default(),
             online_event_log_hidden: false,
@@ -1306,10 +1319,11 @@ impl MarkerUi {
             }
         }
         // An online game's B Spectate takes the options row the career's Contacts has (PC port
-        // addition).
+        // addition); offline, B Object Dropper does, or a row of its own below Contacts.
+        let b_row = facts.spectate || facts.object_dropper;
         let context = HudContext {
             can_show_marker: facts.permissions.is_some(),
-            can_show_options: self.can_show_phone_options || facts.spectate,
+            can_show_options: self.can_show_phone_options || b_row,
             marker: facts.permissions,
         };
         let mut commands = Vec::new();
@@ -1335,7 +1349,9 @@ impl MarkerUi {
             );
         }
         // The Spectate row comes or goes while the menu is up: the menu takes its layout anew.
-        if self.hud.active() && facts.spectate != self.previous.spectate {
+        if self.hud.active()
+            && (facts.spectate != self.previous.spectate || facts.object_dropper != self.previous.object_dropper)
+        {
             commands.push(HudCommand::SetScreenState(if context.can_show_options {
                 ScreenState::MaximizedWithOptions
             } else {
@@ -1359,7 +1375,7 @@ impl MarkerUi {
         for command in commands {
             match command {
                 HudCommand::SetScreenState(state) => {
-                    self.set_state(state, facts.permissions.unwrap_or_default(), facts.spectate && !self.can_show_phone_options)?
+                    self.set_state(state, facts.permissions.unwrap_or_default(), b_row_of(&facts, self.can_show_phone_options))?
                 }
                 HudCommand::CentralHudForceOutro=>self.central.force_outro(&self.assets)?,
                 // Frontend audio is retained by its respective movie owner.
@@ -2037,6 +2053,7 @@ impl MarkerUi {
                 self.online_event_log.tick(&self.assets)?;
             }
             self.spectator.tick(&self.assets)?;
+            self.object_dropper.tick(&self.assets)?;
             self.activity_overlay.tick(&self.assets)?;
             self.activity_signup.tick(&self.assets)?;
             self.subtitle.root.tick(&self.assets)?;
@@ -2193,6 +2210,8 @@ impl MarkerUi {
         // (39) and movie player's (28) states hide the HUD outright, as FrontEndState_NIS and the
         // NIS HUD flag do.
         // PhoneList FE state74 has mShowHUD=Hide (82fdf348).
+        // PC port: the open Object Dropper hides it too.
+        self.object_dropper.open() ||
         self.contacts.open() || self.pause_state.visible || self.signup_poster.open || self.unlock_overlay.open || self.sponsor_overlay.open
             || self.slappys.open()
             || self.throwdown_results.open || self.end_challenge.open || self.end_small.open || self.failed.open || self.online_results.open
@@ -2318,6 +2337,12 @@ impl MarkerUi {
         // PhoneList template13 (82fdb428) is type2/g3dFocusLeft, just like
         // StartHub. The authored menu and its intro/outro retain their APT matrices.
         flatten_projected(&self.assets, &self.contacts.root, hud_matrix, Colour::default(),
+            renderer.dimensions(), &mut batches, false, None)?;
+        // PC port: the Object Dropper's letterbox (flat, as Options' letterbox) and its phone
+        // list (projected as the phone above).
+        flatten_projected(&self.assets, &self.object_dropper.letterbox.clip, IDENTITY, Colour::default(),
+            renderer.dimensions(), &mut batches, true, None)?;
+        flatten_projected(&self.assets, &self.object_dropper.phone, hud_matrix, Colour::default(),
             renderer.dimensions(), &mut batches, false, None)?;
         // PartyPlayChangeGame's template entry (0x82fdb768) is placement 0.
         if let Some(root) = &self.change_game.root {
@@ -2497,7 +2522,7 @@ impl MarkerUi {
         &mut self,
         state: ScreenState,
         permissions: MarkerPermissions,
-        spectate: bool,
+        b_row: BRow,
     ) -> RenderResult<()> {
         let minimized = self.data.minimized_menu(self.alert_facts);
         let quick = self.root.named(&["mcQuickMenu"])?;
@@ -2514,9 +2539,9 @@ impl MarkerUi {
                         "main2"
                     },
                 )?;
-                self.refresh(permissions, spectate)?;
+                self.refresh(permissions, b_row)?;
             }
-            ScreenState::RefreshMarkerPermissions => self.refresh(permissions, spectate)?,
+            ScreenState::RefreshMarkerPermissions => self.refresh(permissions, b_row)?,
             ScreenState::TrySetMarker => quick
                 .named(&["mQuickOpen", "mTextHelp1"])?
                 .goto(&self.assets, "pulse")?,
@@ -2524,13 +2549,23 @@ impl MarkerUi {
         }
         Ok(())
     }
-    /// The quick menu's rows; with `spectate`, the options row is an online game's B Spectate
-    /// (PC port addition): its text, and its button (the unnamed one at depth 28 of `main`) B in
-    /// place of the placement's own.
-    fn refresh(&mut self, p: MarkerPermissions, spectate: bool) -> RenderResult<()> {
+    /// The quick menu's rows. PC port addition: a B row (an online game's Spectate, or the
+    /// Object Dropper) takes the options row, its text and its button (the unnamed one at depth
+    /// 28 of `main`) B in place of the placement's own; or, below a shown options row, a copy of
+    /// that row one row lower.
+    fn refresh(&mut self, p: MarkerPermissions, b_row: BRow) -> RenderResult<()> {
         /// `main`'s button beside the options row.
         const OPTIONS_BUTTON_DEPTH: i32 = 28;
+        /// The added row's text and button, above every authored depth.
+        const EXTRA_TEXT_DEPTH: i32 = 0x7000;
+        const EXTRA_BUTTON_DEPTH: i32 = 0x7001;
         let menu = self.root.named(&["mcQuickMenu", "mQuickOpen"])?;
+        menu.children.remove(&EXTRA_TEXT_DEPTH);
+        menu.children.remove(&EXTRA_BUTTON_DEPTH);
+        let spectate = match b_row {
+            BRow::InOptions(label) => Some(label),
+            BRow::None | BRow::Below(_) => None,
+        };
         for (help, allowed, label) in [
             ("mTextHelp0", p.use_allowed, "ID_PHONELIST_GOTO_MARKER"),
             ("mTextHelp1", p.set_allowed, "ID_PHONELIST_PLACE_MARKER"),
@@ -2540,14 +2575,14 @@ impl MarkerUi {
             if help != "mTextHelp2" {
                 text.goto(&self.assets, if allowed { "enabled" } else { "disabled" })?;
             }
-            text.named(&["labelText"])?.text = Some(if help == "mTextHelp2" && spectate {
-                "Spectate".encode_utf16().collect()
+            text.named(&["labelText"])?.text = Some(if let Some(label) = spectate.filter(|_| help == "mTextHelp2") {
+                label.encode_utf16().collect()
             } else {
                 self.assets.strings[label].clone()
             });
         }
         if let Some(button) = menu.children.get_mut(&OPTIONS_BUTTON_DEPTH) {
-            let image = if spectate { Some("B".to_owned()) } else { button.clip.properties.get("mButtonImage").cloned() };
+            let image = if spectate.is_some() { Some("B".to_owned()) } else { button.clip.properties.get("mButtonImage").cloned() };
             if let Some(image) = image {
                 button.clip.named(&["mButtonRender"])?.properties.insert("_test".into(), image);
             }
@@ -2556,8 +2591,46 @@ impl MarkerUi {
             menu.named(&["mcTextHeader", name])?.text =
                 Some(self.assets.strings["ID_PHONELIST_TITLE"].clone());
         }
+        if let BRow::Below(label) = b_row {
+            let row = |name: &str| {
+                menu.children.values().find(|c| c.entry.name.as_deref().is_some_and(|n| n.eq_ignore_ascii_case(name))).cloned()
+            };
+            if let (Some(above), Some(mut text), Some(mut button)) =
+                (row("mTextHelp1"), row("mTextHelp2"), menu.children.get(&OPTIONS_BUTTON_DEPTH).cloned())
+            {
+                let step = text.entry.matrix.ty - above.entry.matrix.ty;
+                text.entry.name = None;
+                text.entry.matrix.ty += step;
+                text.clip.named(&["mText", "labelText"])?.text = Some(label.encode_utf16().collect());
+                button.entry.matrix.ty += step;
+                button.clip.named(&["mButtonRender"])?.properties.insert("_test".into(), "B".to_owned());
+                menu.children.insert(EXTRA_TEXT_DEPTH, text);
+                menu.children.insert(EXTRA_BUTTON_DEPTH, button);
+            }
+        }
         Ok(())
     }
+}
+
+/// PC port addition: where LB's quick menu shows its B row, if it has one.
+#[derive(Clone, Copy, Debug)]
+enum BRow {
+    None,
+    /// In the options row's place (no Contacts row to show).
+    InOptions(&'static str),
+    /// A row of its own below the options row.
+    Below(&'static str),
+}
+
+fn b_row_of(facts: &skate2_core::ui::phonelist::MarkerHudSnapshot, options_shown: bool) -> BRow {
+    let label = if facts.spectate {
+        "Spectate"
+    } else if facts.object_dropper {
+        "Object Dropper"
+    } else {
+        return BRow::None;
+    };
+    if options_shown { BRow::Below(label) } else { BRow::InOptions(label) }
 }
 
 /// `hudphonelist.UpdateMinimizedMenu`: the quick menu plays `minimized` under

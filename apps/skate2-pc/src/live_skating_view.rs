@@ -155,6 +155,15 @@ impl LiveSkatingView {
     pub(crate) fn update_online_spectator(&mut self, name: Option<&str>) -> RenderResult<()> {
         self.marker_ui.as_mut().ok_or("frontend UI absent")?.update_online_spectator(name)
     }
+    pub(crate) fn update_object_dropper(
+        &mut self,
+        hud: Option<&skate2_core::ui::object_dropper::Hud>,
+    ) -> RenderResult<()> {
+        self.marker_ui
+            .as_mut()
+            .ok_or("frontend UI absent")?
+            .update_object_dropper(hud)
+    }
     pub(crate) fn update_online_activities(
         &mut self,
         renderer: &GpuRenderer,

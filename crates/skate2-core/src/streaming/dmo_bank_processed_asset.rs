@@ -188,6 +188,33 @@ impl DmoBankProcessedArenaAsset {
         }
     }
 
+    /// PC port addition (setting "Object Dropper"): one arena of Skate 3's DMO bank
+    /// (`DMO_Global`), processed as [`DmoBankProcessedArenaAssetBuilder`] processes the main bank's
+    /// but without the main bank's fingerprint, which only Skate 2's bank matches.
+    ///
+    /// # Errors
+    ///
+    /// The arena does not project, plan or yield its Assembly templates.
+    pub(crate) fn try_from_decoded(
+        decoded: crate::decoded_arena_asset::DecodedArenaAsset,
+    ) -> Result<Self, DmoBankProcessedArenaBuildError> {
+        let collision = SimulationCollisionAsset::from_decoded(decoded)
+            .map_err(DmoBankProcessedArenaBuildError::Projection)?;
+        let plan = Arc::new(
+            SimulationNormalArenaPlan::from_collision_asset(collision)
+                .map_err(DmoBankProcessedArenaBuildError::Plan)?,
+        );
+        let serialised_assemblies = SerialisedAssemblyTemplate::all_in_plan(&plan).map_err(
+            |source| DmoBankProcessedArenaBuildError::SerialisedAssembly {
+                reason: source.to_string(),
+            },
+        )?;
+        Ok(Self {
+            plan,
+            serialised_assemblies,
+        })
+    }
+
     #[must_use]
     pub fn plan(&self) -> &SimulationNormalArenaPlan {
         &self.plan
