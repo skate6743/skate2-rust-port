@@ -2140,7 +2140,7 @@ impl<T, C> SelectedLiveSession<T, C> {
         let (spectate_bumper, spectate_cycle) = input.try_spectate_cycle_input::<P>()
             .map_err(|e| SelectedLiveError::failed(Stage::PreupdateInput, e))?;
         self.online.spectate_bumper = spectate_bumper;
-        let dropper_l3 = input.try_object_dropper_l3::<P>()
+        let dropper_pad = input.try_object_dropper_pad::<P>()
             .map_err(|e| SelectedLiveError::failed(Stage::PreupdateInput, e))?;
         let hud_dpad = input.try_hud_dpad_input::<P>()
             .map_err(|e| SelectedLiveError::failed(Stage::PreupdateInput, e))?;
@@ -2988,7 +2988,7 @@ impl<T, C> SelectedLiveSession<T, C> {
         let dropper_open = spectate_cycle && self.online.game.is_none();
         let spectate_cycle = spectate_cycle && !blocked;
         if policy.has_focus && !map_challenge_loading {
-            self.update_object_dropper(dropper_input, spectate_bumper, dropper_l3, dropper_open, blocked, policy.dt)?;
+            self.update_object_dropper(dropper_input, spectate_bumper, dropper_pad, dropper_open, blocked, policy.dt)?;
         }
         if policy.has_focus && !map_challenge_loading {
             self.online_vote_input(frontend_input);
@@ -4896,6 +4896,7 @@ impl<T, C> SelectedLiveSession<T, C> {
             marker_hud: {
                 let hud = self.inner.session_marker.as_ref().expect("ready marker").hud;
                 let spectate = self.online_spectate_offered();
+                let object_dropper = self.object_dropper_offered();
                 // While the console watches another player its skater takes no input (PC port
                 // addition): LB's quick menu follows the front end's LB, its markers unusable.
                 if self.online_spectating() {
@@ -4903,10 +4904,11 @@ impl<T, C> SelectedLiveSession<T, C> {
                         bumper_held: self.online.spectate_bumper,
                         permissions: hud.permissions.map(|_| crate::ui::phonelist::MarkerPermissions::default()),
                         spectate,
+                        object_dropper,
                         ..hud
                     }
                 } else {
-                    crate::ui::phonelist::MarkerHudSnapshot { spectate, ..hud }
+                    crate::ui::phonelist::MarkerHudSnapshot { spectate, object_dropper, ..hud }
                 }
             },
             simulation_tick: self.completed_frames,

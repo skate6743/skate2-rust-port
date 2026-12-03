@@ -3560,6 +3560,14 @@ impl LiveSkatingClient {
                         continue;
                     }
                     for button in buttons.split('+') {
+                        // Stick axes held full over: `lx>`/`lx<`, `ly^`/`lyv` (up, down).
+                        match button.trim().to_ascii_lowercase().as_str() {
+                            "lx>" => { sample.left_x = i16::MAX; continue; }
+                            "lx<" => { sample.left_x = -i16::MAX; continue; }
+                            "ly^" => { sample.left_y = i16::MAX; continue; }
+                            "lyv" => { sample.left_y = -i16::MAX; continue; }
+                            _ => {}
+                        }
                         sample.buttons |= match button.trim().to_ascii_lowercase().as_str() {
                             "up" => 0x0001, "down" => 0x0002, "left" => 0x0004, "right" => 0x0008, "start" => 0x0010,
                             "back" => 0x0020, "lb" => 0x0100, "rb" => 0x0200, "a" => 0x1000, "b" => 0x2000, "x" => 0x4000,

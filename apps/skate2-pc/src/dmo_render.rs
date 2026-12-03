@@ -142,7 +142,8 @@ fn material_keys<'a>(arenas: impl Iterator<Item = &'a PresentationArena>) -> BTr
 }
 
 /// PC port addition (setting "Object Dropper"): Skate 3's `DMO_Global` presentation arenas
-/// (`skate3::dmo_bank`) when the setting is on and Skate 3 is linked. Their material keys Skate 2's
+/// (`skate3::dmo_bank`) whenever Skate 3 is linked, so the setting can be turned on mid-session;
+/// only the dropper's props draw them. Their material keys Skate 2's
 /// Vault does not bind are read from Skate 3's. Nothing is added unless all of it loads.
 fn load_skate3(
     mounts: &MountSet,
@@ -151,9 +152,6 @@ fn load_skate3(
     bindings: &mut BTreeMap<(u64, u64), PresentationMaterialBinding>,
 ) -> RenderResult<()> {
     use skate2_core::skate3::dmo_bank;
-    if !skate2_core::ui::gameplay_modes::object_dropper() {
-        return Ok(());
-    }
     let Some(data) = skate2_core::skate3::linked() else {
         return Ok(());
     };

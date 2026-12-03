@@ -52,14 +52,20 @@ mod tuning {
     pub(super) const START_PITCH: f32 = 40.0;
     /// `editor_camera` pitch limits, degrees either side of the start (hypothesis: relative).
     pub(super) const PITCH_RANGE: f32 = 20.0;
-    pub(super) const ANCHOR_RADIUS: f32 = 9.0;
-    pub(super) const ANCHOR_HEIGHT: f32 = 7.0;
+    /// How far the cursor may go from the skater, metres. Skate 3's `editor_cursor` keeps it
+    /// within 9 m across and 7 m up or down (`sub_828883D8`); PC port (user feedback): wider, so
+    /// a prop can be carried across a spot.
+    pub(super) const ANCHOR_RADIUS: f32 = 40.0;
+    pub(super) const ANCHOR_HEIGHT: f32 = 15.0;
+    /// PC port (user feedback): the orbit camera's distance from the cursor as the dropper opens,
+    /// metres (the probe that sets Skate 3's start is not ported).
+    pub(super) const START_DISTANCE: f32 = 14.0;
     /// Field of view, degrees (an `editor_camera` value; medium).
     pub(super) const FOV: f32 = 60.0;
     /// Highlight reach around the cursor, metres (hypothesis: Skate 3 tests the cursor volume).
     pub(super) const PICK_RADIUS: f32 = 1.5;
     /// PC port: how far ahead of the skater the cursor starts, metres.
-    pub(super) const START_AHEAD: f32 = 3.0;
+    pub(super) const START_AHEAD: f32 = 5.0;
     /// PC port (labelled): the catalogue's turning preview of the highlighted item, standing in
     /// for Skate 3's preview. Its distance ahead of the camera, metres.
     pub(super) const PREVIEW_DISTANCE: f32 = 3.0;
@@ -159,7 +165,7 @@ impl DropperSession {
             anchor: [0.0; 3],
             yaw: 0.0,
             pitch: tuning::START_PITCH.to_radians(),
-            distance: tuning::MIN_DISTANCE * 2.0,
+            distance: tuning::START_DISTANCE,
             elevate_ramp: tuning::ELEVATE_RAMP_START,
             held: None,
             held_yaw: 0.0,
@@ -200,8 +206,10 @@ impl DropperSession {
     }
 
     /// `sub_8288C310` (analog move) and `sub_8288CE40` (camera), once a frame in `FreeCam` and
-    /// Manipulate. The stick is cubed as input.cfg's curve does.
-    fn update_hand(&mut self, input: &PauseMenuInput, rotating: bool) {
+    /// Manipulate. The stick is cubed as input.cfg's curve does; `dpad` is the D-pad held (up,
+    /// down, left, right), which Skate 3's `ElevateUp/Down` and `ZoomIn/Out` read.
+    fn update_hand(&mut self, input: &PauseMenuInput, dpad: [bool; 4], rotating: bool) {
+        let [dpad_up, dpad_down, dpad_left, dpad_right] = dpad;
         let options = self.screen.options;
         let t = ((self.distance - tuning::MIN_DISTANCE)
             / (tuning::MAX_DISTANCE - tuning::MIN_DISTANCE))
@@ -212,12 +220,24 @@ impl DropperSession {
         if rotating {
             self.held_yaw += tuning::ROTATE_SPEED * stick[0];
         } else {
+            // Forward is the camera's heading across the ground, (sin, cos) of its yaw; the
+            // screen's right is heading x up, (-cos, sin): the producer projection's negative X
+            // scale shows the camera matrix's first row on the left.
             let (sin, cos) = self.yaw.sin_cos();
             let speed = tuning::PLANAR_SPEED * scale;
-            self.cursor[0] += speed * (cos * stick[0] + sin * stick[1]);
-            self.cursor[2] += speed * (-sin * stick[0] + cos * stick[1]);
+            let before = self.cursor;
+            self.cursor[0] += speed * (-cos * stick[0] + sin * stick[1]);
+            self.cursor[2] += speed * (sin * stick[0] + cos * stick[1]);
+            if stick != [0.0, 0.0] {
+                let moved = [self.cursor[0] - before[0], self.cursor[2] - before[2]];
+                trace(format_args!(
+                    "hand: stick {stick:?} moves screen-right {:.3}, forward {:.3}",
+                    moved[0] * -cos + moved[1] * sin,
+                    moved[0] * sin + moved[1] * cos,
+                ));
+            }
         }
-        let elevate = f32::from(i8::from(input.dpad_up) - i8::from(input.dpad_down));
+        let elevate = f32::from(i8::from(dpad_up) - i8::from(dpad_down));
         if elevate == 0.0 {
             self.elevate_ramp = tuning::ELEVATE_RAMP_START;
         } else {
@@ -248,7 +268,7 @@ impl DropperSession {
             self.pitch = (self.pitch - tuning::PITCH_SPEED * options.pitch_sign() * ry)
                 .clamp(start - range, start + range);
         }
-        let zoom = f32::from(i8::from(input.dpad_left) - i8::from(input.dpad_right));
+        let zoom = f32::from(i8::from(dpad_left) - i8::from(dpad_right));
         self.distance = (self.distance + tuning::ZOOM_SPEED * zoom)
             .clamp(tuning::MIN_DISTANCE, tuning::MAX_DISTANCE);
     }
@@ -550,6 +570,18 @@ impl<T, C> SelectedLiveSession<T, C> {
             .is_some_and(|d| !matches!(d.screen.mode, Mode::Closed | Mode::Waiting { .. }))
     }
 
+    /// LB's quick menu shows the B Object Dropper row: the setting is on with Skate 3 linked,
+    /// offline, out of the main menu, and the dropper is closed.
+    pub(super) fn object_dropper_offered(&self) -> bool {
+        crate::ui::gameplay_modes::object_dropper()
+            && self.online.game.is_none()
+            && self.main_menu.is_none()
+            && self
+                .object_dropper
+                .as_ref()
+                .is_none_or(|d| matches!(d.screen.mode, Mode::Closed))
+    }
+
     /// The dropper's camera, for the visual snapshot.
     pub(super) fn object_dropper_camera(&self) -> Option<crate::nis::manager::NisCamera> {
         let dropper = self
@@ -611,15 +643,11 @@ impl<T, C> SelectedLiveSession<T, C> {
         clippy::too_many_lines,
         reason = "one per-frame dropper step, kept in Skate 3 order"
     )]
-    #[expect(
-        clippy::fn_params_excessive_bools,
-        reason = "the pad states and gates the session samples for the dropper this frame"
-    )]
     pub(super) fn update_object_dropper(
         &mut self,
         input: PauseMenuInput,
         lb_held: bool,
-        left_stick_in: bool,
+        pad: crate::ui::object_dropper::DropperPad,
         open: bool,
         blocked: bool,
         dt: f32,
@@ -769,12 +797,12 @@ impl<T, C> SelectedLiveSession<T, C> {
             }
         } else if self.object_dropper_captures() && !blocked {
             let dropper = self.object_dropper.as_mut().expect("created above");
-            let l3 = left_stick_in && !dropper.l3_was_held;
-            dropper.l3_was_held = left_stick_in;
+            let l3 = pad.left_stick_in && !dropper.l3_was_held;
+            dropper.l3_was_held = pad.left_stick_in;
             let rotating =
                 matches!(dropper.screen.mode, Mode::Manipulate { .. }) && input.triggers[1] > 0.5;
             if matches!(dropper.screen.mode, Mode::FreeCam | Mode::Manipulate { .. }) {
-                dropper.update_hand(&input, rotating);
+                dropper.update_hand(&input, pad.dpad, rotating);
             }
             let screen_input = Input {
                 lb_held,

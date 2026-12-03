@@ -242,6 +242,15 @@ impl Under {
     }
 }
 
+/// PC port (setting "Object Dropper"): the held pad states the hand reads each frame, which the
+/// front-end sample does not carry: the left stick pressed and the D-pad held (up, down, left,
+/// right).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct DropperPad {
+    pub left_stick_in: bool,
+    pub dpad: [bool; 4],
+}
+
 /// One frame's buttons, edges unless named `_held`, read from the drained PRES sample.
 #[derive(Clone, Copy, Debug, Default)]
 #[expect(clippy::struct_excessive_bools, reason = "one flag per pad button")]

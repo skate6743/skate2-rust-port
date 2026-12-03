@@ -561,14 +561,22 @@ impl<C> SelectedProductionInputOwner<C> {
         Ok((held, held && value(137)? != 0.))
     }
 
-    /// PC port (setting "Object Dropper"): `GP_LStickIn` (input map state 76), the left stick
-    /// pressed, for the dropper's L3 Reset.
-    pub(crate) fn try_object_dropper_l3<P: PadPlatform>(&self)
-        -> Result<bool, ProductionInputFrameError<P::Error>> {
+    /// PC port (setting "Object Dropper"): the held pad states the dropper's hand reads beside the
+    /// front end's: `GP_LStickIn` (input map state 76), the left stick pressed, for L3 Reset, and
+    /// `GP_UDPad`..`GP_RDPad` (84..87), the D-pad held, for height and zoom. Skate 3's
+    /// `ElevateUp/Down` and `ZoomIn/Out` are `.held` states; the front end's D-pad only repeats.
+    pub(crate) fn try_object_dropper_pad<P: PadPlatform>(&self)
+        -> Result<crate::ui::object_dropper::DropperPad, ProductionInputFrameError<P::Error>> {
         let pad=self.input.cache(SelectedInputGroup::Presentation).pad(self.controller)
             .map_err(|e|ProductionInputFrameError::Device(SelectedDeviceInputError::Cache(e)))?;
-        Ok(self.input.map().try_value(76,&mut RetainedPadView(pad))
-            .map_err(ProductionInputFrameError::FrontendMap)? != 0.)
+        let mut view = RetainedPadView(pad);
+        let mut held = |state: u32| -> Result<bool, ProductionInputFrameError<P::Error>> {
+            Ok(self.input.map().try_value(state, &mut view).map_err(ProductionInputFrameError::FrontendMap)? != 0.)
+        };
+        Ok(crate::ui::object_dropper::DropperPad {
+            left_stick_in: held(76)?,
+            dpad: [held(84)?, held(85)?, held(86)?, held(87)?],
+        })
     }
 
     pub(crate) fn try_can_open_frontend(&self) -> Result<bool, crate::selected_pause_manager::PauseError> {

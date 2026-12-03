@@ -343,12 +343,10 @@ fn census_inputs(
     })
 }
 
-/// PC port addition (setting "Object Dropper"): Skate 3's DMO bank when the setting is on and
-/// Skate 3 is linked; a bank that does not load is reported and left out.
+/// PC port addition (setting "Object Dropper"): Skate 3's DMO bank whenever Skate 3 is linked,
+/// so the setting can be turned on mid-session; only the dropper reads it. A bank that does not
+/// load is reported and left out.
 fn skate3_dmo_bank() -> Option<Vec<Arc<DmoBankProcessedArenaAsset>>> {
-    if !crate::ui::gameplay_modes::object_dropper() {
-        return None;
-    }
     match crate::skate3::linked()?.dmo_bank() {
         Ok(assets) => Some(assets),
         Err(error) => {
@@ -518,7 +516,7 @@ impl SelectedLivingWorldDmo {
             .ok_or(SelectedLivingWorldDmoError::BankPending)?;
         let mut bindings = bank_source_bindings(assets, ARENA_REGION_BASE, ARENA_REGION_SIZE)?;
         // PC port addition (setting "Object Dropper"): Skate 3's props, bound beside the main
-        // bank's (the source routes are configured once). Off, or without Skate 3, nothing loads.
+        // bank's (the source routes are configured once). Without Skate 3 nothing loads.
         let skate3 = skate3_dmo_bank();
         if let Some(skate3) = &skate3 {
             match bank_source_bindings(skate3, SKATE3_REGION_BASE, SKATE3_REGION_SIZE) {
