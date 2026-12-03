@@ -581,6 +581,9 @@ pub(crate) struct DynamicObject {
     /// A static body `Dmo::SimManager::SpawnStatic` (0x825eb0a0) placed in an online game, which
     /// `Dmo::PresManager`'s `DmoPresentationEntity` draws without the living world's fade.
     pub(crate) online_static: bool,
+    /// PC port addition (Object Dropper): placed by the dropper this session. Never culled by
+    /// distance, and not one of the hand props `RequestAllUnusedHandPropsCull` clears.
+    pub(crate) dropped: bool,
 }
 
 impl DynamicObject {
@@ -1926,6 +1929,7 @@ impl<W: DmoWorld> DmoFrame<'_, W> {
             ),
             grind_splines: self.spline_ids.register_grinds(&model.grind_splines),
             online_static: false,
+            dropped: false,
         };
         self.objects.spawn_unfinished=Some(object);
         self.objects
@@ -1954,6 +1958,35 @@ impl<W: DmoWorld> DmoFrame<'_, W> {
         if track {
             self.try_add_priority_tracking(entity_id)?;
         }
+        Ok(Some(entity_id))
+    }
+
+    /// PC port addition (Object Dropper, Skate 3 `sub_82883828`'s spawn through the living-world
+    /// entity factory): a dynamic object of `model_id` at `transform`, with no locator, so it
+    /// has physics as a world DMO does (user decision). Refused (`None`) when the model is not
+    /// resident or the world already holds `limit` dynamic objects (Skate 3's 47).
+    pub(crate) fn try_spawn_dropped(
+        &mut self,
+        model_id: u64,
+        transform: &[f32; 16],
+        limit: usize,
+    ) -> FrameResult<Option<u32>, W> {
+        if self.objects.count() >= limit || self.objects.spawn_unfinished.is_some() {
+            return Ok(None);
+        }
+        let Some(model) = self.models.dropper_model(model_id).map(Arc::clone) else {
+            return Ok(None);
+        };
+        let Some(entity_id) = self.try_spawn(NULL_ASSET_ID, &model, transform)? else {
+            return Ok(None);
+        };
+        if let Some(object) = self.objects.object_mut(entity_id) {
+            object.allow_cull = false;
+            object.dropped = true;
+        }
+        self.world
+            .try_check_spawned_against_skaters(&mut *self.objects, entity_id)
+            .map_err(DmoCensusError::World)?;
         Ok(Some(entity_id))
     }
 
@@ -2018,6 +2051,7 @@ impl<W: DmoWorld> DmoFrame<'_, W> {
             grab_splines: BTreeMap::new(),
             grind_splines: self.spline_ids.register_grinds(&model.grind_splines),
             online_static: true,
+            dropped: false,
         };
         self.objects.spawn_unfinished = Some(object);
         self.objects

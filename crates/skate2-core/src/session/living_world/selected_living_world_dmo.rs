@@ -71,6 +71,10 @@ const SIMULATION_IMAGE_DRIVES: u32 = 540;
 /// descriptor alignments from `ARENA_REGION_BASE + n * ARENA_REGION_SIZE`.
 const ARENA_REGION_BASE: u32 = 0x2000_0000;
 const ARENA_REGION_SIZE: u32 = 0x0100_0000;
+/// PC port addition (setting "Object Dropper"): Skate 3's DMO bank arenas take smaller regions
+/// after the main bank's 125 (`0x9d00_0000` on), so its 129 fit under 4 GiB.
+const SKATE3_REGION_BASE: u32 = 0x9e00_0000;
+const SKATE3_REGION_SIZE: u32 = 0x0040_0000;
 
 #[derive(Debug)]
 pub(crate) enum SelectedLivingWorldDmoError {
@@ -339,9 +343,64 @@ fn census_inputs(
     })
 }
 
+/// PC port addition (setting "Object Dropper"): Skate 3's DMO bank when the setting is on and
+/// Skate 3 is linked; a bank that does not load is reported and left out.
+fn skate3_dmo_bank() -> Option<Vec<Arc<DmoBankProcessedArenaAsset>>> {
+    if !crate::ui::gameplay_modes::object_dropper() {
+        return None;
+    }
+    match crate::skate3::linked()?.dmo_bank() {
+        Ok(assets) => Some(assets),
+        Err(error) => {
+            eprintln!("Object Dropper: Skate 3's DMO bank is not loaded: {error}");
+            None
+        }
+    }
+}
+
+/// PC port addition (setting "Object Dropper"): a model for each kind-11 instance of Skate 3's
+/// bank Skate 2 does not hold. A model whose Create fails is skipped, never failing the session.
+fn register_skate3_models(
+    models: &mut crate::living_world_grind_services::dmo_models::DmoModelMan,
+    assets: &[Arc<DmoBankProcessedArenaAsset>],
+    vault: &Arc<AttributeRuntimeVault>,
+    cvars: DmoModelCvars,
+) {
+    let (mut added, mut skipped) = (0_usize, 0_usize);
+    for asset in assets {
+        for (operation_index, operation) in asset.plan().operations().iter().enumerate() {
+            if !matches!(operation, SimulationNormalOperation::DmoInstance { .. }) {
+                continue;
+            }
+            let source = DmoModelSource {
+                asset,
+                operation_index,
+            };
+            match models.try_add_skate3_model(vault, &source, cvars, &mut HostReckoningNumeric) {
+                Ok(true) => added += 1,
+                Ok(false) => {}
+                Err(error) => {
+                    skipped += 1;
+                    if std::env::var_os("SKATE2_TRACE_OBJECT_DROPPER").is_some() {
+                        eprintln!("Object Dropper: Skate 3 model skipped: {error}");
+                    }
+                }
+            }
+        }
+    }
+    if !crate::diagnostics::is_quiet() {
+        eprintln!(
+            "Object Dropper: {added} Skate 3 DMO models from {} arenas, {skipped} skipped",
+            assets.len()
+        );
+    }
+}
+
 /// One host address binding per bank arena, in collection order.
 fn bank_source_bindings(
     assets: &[Arc<DmoBankProcessedArenaAsset>],
+    region_base: u32,
+    region_size: u32,
 ) -> Result<
     Vec<(
         Arc<SimulationNormalArenaPlan>,
@@ -353,11 +412,11 @@ fn bank_source_bindings(
     for (ordinal, asset) in assets.iter().enumerate() {
         let region = u32::try_from(ordinal)
             .ok()
-            .and_then(|ordinal| ordinal.checked_mul(ARENA_REGION_SIZE))
-            .and_then(|offset| offset.checked_add(ARENA_REGION_BASE))
+            .and_then(|ordinal| ordinal.checked_mul(region_size))
+            .and_then(|offset| offset.checked_add(region_base))
             .ok_or(SelectedLivingWorldDmoError::ArenaRegion { asset: ordinal })?;
         let region_end = region
-            .checked_add(ARENA_REGION_SIZE)
+            .checked_add(region_size)
             .ok_or(SelectedLivingWorldDmoError::ArenaRegion { asset: ordinal })?;
         let plan = asset.plan_owner();
         let descriptors = plan
@@ -457,7 +516,18 @@ impl SelectedLivingWorldDmo {
         let assets = bank
             .assets()
             .ok_or(SelectedLivingWorldDmoError::BankPending)?;
-        let bindings = bank_source_bindings(assets)?;
+        let mut bindings = bank_source_bindings(assets, ARENA_REGION_BASE, ARENA_REGION_SIZE)?;
+        // PC port addition (setting "Object Dropper"): Skate 3's props, bound beside the main
+        // bank's (the source routes are configured once). Off, or without Skate 3, nothing loads.
+        let skate3 = skate3_dmo_bank();
+        if let Some(skate3) = &skate3 {
+            match bank_source_bindings(skate3, SKATE3_REGION_BASE, SKATE3_REGION_SIZE) {
+                Ok(more) => bindings.extend(more),
+                Err(error) => {
+                    eprintln!("Object Dropper: Skate 3's DMO bank is not bound: {error}");
+                }
+            }
+        }
         let image = SimulationXenonAddressImage::try_new(
             SIMULATION_IMAGE_BASE,
             SIMULATION_IMAGE_BODIES,
@@ -505,6 +575,9 @@ impl SelectedLivingWorldDmo {
                     Err(error) => return Err(SelectedLivingWorldDmoError::Model(error)),
                 }
             }
+        }
+        if let Some(skate3) = &skate3 {
+            register_skate3_models(&mut living_world.dmo_models, skate3, vault, model_cvars);
         }
         if !crate::diagnostics::is_quiet() {
             eprintln!(
@@ -657,6 +730,52 @@ impl SelectedLivingWorldDmo {
         Self::try_with_frame(world, &vault, actor, cvars, Some(recipes), |frame| {
             for &id in objects {
                 if frame.objects.object(id).is_some_and(|object| object.online_static) {
+                    frame.try_request_explicit_cull(id).map_err(SelectedLivingWorldDmoError::Census)?;
+                }
+            }
+            frame.try_process_cull_map().map_err(SelectedLivingWorldDmoError::Census)
+        })
+    }
+
+    /// PC port addition (Object Dropper): one dropped prop of `model_id` at `transform`
+    /// (`DmoFrame::try_spawn_dropped`); `None` when refused.
+    #[expect(clippy::too_many_arguments, reason = "the frame's owners, as the online spawn takes")]
+    pub(crate) fn try_spawn_dropped(
+        &mut self,
+        world: &mut PhysicalAssemblyWorld,
+        actor: &ActorConstruction,
+        cvars: &InputCvarReferences,
+        recipes: &crate::selected_living_world_recipes::SelectedRecipeFrame<'_>,
+        model_id: u64,
+        transform: &[f32; 16],
+        limit: usize,
+    ) -> Result<Option<u32>, SelectedLivingWorldDmoError> {
+        let Some(vault) = self.registered_vault().map(Arc::clone) else {
+            return Ok(None);
+        };
+        Self::try_with_frame(world, &vault, actor, cvars, Some(recipes), |frame| {
+            frame
+                .try_spawn_dropped(model_id, transform, limit)
+                .map_err(SelectedLivingWorldDmoError::Census)
+        })
+    }
+
+    /// PC port addition (Object Dropper): the dropped props `objects` go at once, through
+    /// their explicit culls.
+    pub(crate) fn try_remove_dropped(
+        &mut self,
+        world: &mut PhysicalAssemblyWorld,
+        actor: &ActorConstruction,
+        cvars: &InputCvarReferences,
+        recipes: &crate::selected_living_world_recipes::SelectedRecipeFrame<'_>,
+        objects: &[u32],
+    ) -> Result<(), SelectedLivingWorldDmoError> {
+        let Some(vault) = self.registered_vault().map(Arc::clone) else {
+            return Ok(());
+        };
+        Self::try_with_frame(world, &vault, actor, cvars, Some(recipes), |frame| {
+            for &id in objects {
+                if frame.objects.object(id).is_some_and(|object| object.dropped) {
                     frame.try_request_explicit_cull(id).map_err(SelectedLivingWorldDmoError::Census)?;
                 }
             }

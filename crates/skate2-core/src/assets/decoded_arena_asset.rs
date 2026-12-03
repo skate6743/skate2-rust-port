@@ -42,6 +42,41 @@ impl StreamArenaAssetMetadata for crate::world_stream_catalog::AssetRegistration
     }
 }
 
+impl StreamArenaAssetMetadata for skate2_formats::stream::AssetMapEntry {
+    fn asset_id(&self) -> u64 {
+        self.id
+    }
+
+    fn asset_type(&self) -> u32 {
+        self.asset_type
+    }
+
+    fn resource_descriptors(&self) -> [BaseResourceDescriptor; 5] {
+        self.resources
+    }
+}
+
+/// PC port addition (setting "Object Dropper"): one compressed arena read straight from a
+/// collection file and its XST entry, decoded as the streamer's format-2 path decodes it. Used for
+/// Skate 3's DMO bank, which the session does not stream.
+///
+/// # Errors
+///
+/// The arena does not decode or parse as [`build_arena`] requires.
+pub(crate) fn decode_stream_arena(
+    entry: &skate2_formats::stream::AssetMapEntry,
+    payload: &[u8],
+) -> Result<DecodedArenaAsset, DecodedArenaAssetError> {
+    build_arena(
+        entry.id,
+        entry,
+        payload,
+        u32::try_from(payload.len()).unwrap_or(u32::MAX),
+        CollectionStreamFormat(2),
+        CollectionAssetBuildMode::CompressedArena,
+    )
+}
+
 /// One generic materialized arena, still awaiting stream-kind-specific
 /// registration and runtime ownership.
 #[derive(Clone, Debug, Eq, PartialEq)]

@@ -67,6 +67,7 @@ mod lobby_browser_movie;
 mod online_hub_movie;
 mod online_results_movie;
 mod spectator_movie;
+mod object_dropper_movie;
 mod activity_overlay_movie;
 mod activity_signup_movie;
 pub(crate) mod online_names;
@@ -277,6 +278,8 @@ pub(crate) struct MarkerUi {
     online_event_log_open: bool,
     /// The skate.TV overlay while a free skate's Spectate watches another player (PC port addition).
     spectator: spectator_movie::SpectatorMovie,
+    /// PC port addition: the Object Dropper's panel.
+    object_dropper: object_dropper_movie::ObjectDropperMovie,
     /// `FreeskateActivityOverlayHUD` while a freeskate activity is proposed, and FE state 67's
     /// sign-up screen.
     activity_overlay: activity_overlay_movie::ActivityOverlayMovie,
@@ -466,6 +469,12 @@ impl MarkerUi {
     /// port addition).
     pub(crate) fn update_online_spectator(&mut self, name: Option<&str>) -> RenderResult<()> {
         self.spectator.update(&self.assets, name)
+    }
+    pub(crate) fn update_object_dropper(
+        &mut self,
+        hud: Option<&skate2_core::ui::object_dropper::Hud>,
+    ) -> RenderResult<()> {
+        self.object_dropper.update(&self.assets, hud)
     }
 
     /// The freeskate activity overlay while a proposal shows it, with its type's icon loaded; FE
@@ -696,6 +705,7 @@ impl MarkerUi {
         self.voting = hud_voting_movie::VotingMovie::new(assets)?;
         self.online_event_log = online_eventlog_movie::OnlineEventLogMovie::new(assets)?;
         self.spectator = spectator_movie::SpectatorMovie::new(assets)?;
+        self.object_dropper = object_dropper_movie::ObjectDropperMovie::new(assets)?;
         self.activity_overlay = activity_overlay_movie::ActivityOverlayMovie::new(assets)?;
         self.activity_signup = activity_signup_movie::ActivitySignUpMovie::default();
         self.online_event_log_hidden = false;
@@ -983,7 +993,8 @@ impl MarkerUi {
             &mut self.dimmer.sounds, &mut self.settings.letterbox.sounds, &mut self.freeskate.sounds,
             &mut self.throwdown_message.sounds, &mut self.abd.sounds,
             &mut self.countdown.sounds, &mut self.sponsor_overlay.sounds, &mut self.slappys.sounds,
-            &mut self.replay_footage.sounds,&mut self.trick_guide_letterbox.sounds] {
+            &mut self.replay_footage.sounds,&mut self.trick_guide_letterbox.sounds,
+            &mut self.object_dropper.letterbox.sounds] {
             sounds.append(list);
         }
         if let Some(main) = self.main.as_mut() {
@@ -1030,6 +1041,7 @@ impl MarkerUi {
         let voting = hud_voting_movie::VotingMovie::new(&assets)?;
         let online_event_log = online_eventlog_movie::OnlineEventLogMovie::new(&assets)?;
         let spectator = spectator_movie::SpectatorMovie::new(&assets)?;
+        let object_dropper = object_dropper_movie::ObjectDropperMovie::new(&assets)?;
         let activity_overlay = activity_overlay_movie::ActivityOverlayMovie::new(&assets)?;
         let online_custom = online_match_movie::OnlineMatchMovie::new(&assets, online_match_movie::CUSTOM)?;
         let online_freeskate = online_match_movie::OnlineMatchMovie::new(&assets, online_match_movie::FREESKATE)?;
@@ -1113,6 +1125,7 @@ impl MarkerUi {
             online_event_log,
             online_event_log_open: false,
             spectator,
+            object_dropper,
             activity_overlay,
             activity_signup: activity_signup_movie::ActivitySignUpMovie::default(),
             online_event_log_hidden: false,
@@ -2037,6 +2050,7 @@ impl MarkerUi {
                 self.online_event_log.tick(&self.assets)?;
             }
             self.spectator.tick(&self.assets)?;
+            self.object_dropper.tick(&self.assets)?;
             self.activity_overlay.tick(&self.assets)?;
             self.activity_signup.tick(&self.assets)?;
             self.subtitle.root.tick(&self.assets)?;
@@ -2193,6 +2207,8 @@ impl MarkerUi {
         // (39) and movie player's (28) states hide the HUD outright, as FrontEndState_NIS and the
         // NIS HUD flag do.
         // PhoneList FE state74 has mShowHUD=Hide (82fdf348).
+        // PC port: the open Object Dropper hides it too.
+        self.object_dropper.open() ||
         self.contacts.open() || self.pause_state.visible || self.signup_poster.open || self.unlock_overlay.open || self.sponsor_overlay.open
             || self.slappys.open()
             || self.throwdown_results.open || self.end_challenge.open || self.end_small.open || self.failed.open || self.online_results.open
@@ -2318,6 +2334,12 @@ impl MarkerUi {
         // PhoneList template13 (82fdb428) is type2/g3dFocusLeft, just like
         // StartHub. The authored menu and its intro/outro retain their APT matrices.
         flatten_projected(&self.assets, &self.contacts.root, hud_matrix, Colour::default(),
+            renderer.dimensions(), &mut batches, false, None)?;
+        // PC port: the Object Dropper's letterbox (flat, as Options' letterbox) and its phone
+        // list (projected as the phone above).
+        flatten_projected(&self.assets, &self.object_dropper.letterbox.clip, IDENTITY, Colour::default(),
+            renderer.dimensions(), &mut batches, true, None)?;
+        flatten_projected(&self.assets, &self.object_dropper.phone, hud_matrix, Colour::default(),
             renderer.dimensions(), &mut batches, false, None)?;
         // PartyPlayChangeGame's template entry (0x82fdb768) is placement 0.
         if let Some(root) = &self.change_game.root {

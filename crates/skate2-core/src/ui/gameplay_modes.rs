@@ -15,6 +15,7 @@ static MODES: AtomicU32 = AtomicU32::new(pack(PcGameplayModes {
     online_speed: false,
     shuv_bounce: false,
     offboard_physics: OffboardPhysics::Same,
+    object_dropper: false,
 }));
 /// Online Speed, beside the packed word (whose bits are all in use).
 static ONLINE_SPEED: AtomicBool = AtomicBool::new(false);
@@ -23,6 +24,8 @@ static ONLINE_SPEED: AtomicBool = AtomicBool::new(false);
 static SHUV_BOUNCE: AtomicBool = AtomicBool::new(false);
 /// Off-board Physics, beside the packed word: `OffboardPhysics` as its byte.
 static OFFBOARD_PHYSICS: AtomicU8 = AtomicU8::new(OffboardPhysics::Same as u8);
+/// Object Dropper, beside the packed word.
+static OBJECT_DROPPER: AtomicBool = AtomicBool::new(false);
 
 const fn pack(modes: PcGameplayModes) -> u32 {
     modes.physics as u32 | (modes.difficulty as u32) << 8 | (modes.weather as u32) << 16 | (modes.rain_volume as u32) << 24
@@ -44,11 +47,15 @@ pub fn publish(mut modes: PcGameplayModes) {
     if let Some(offboard) = diagnostic_offboard_physics() {
         modes.offboard_physics = offboard;
     }
+    if let Some(dropper) = diagnostic_object_dropper() {
+        modes.object_dropper = dropper;
+    }
     if cfg!(not(test)) {
         MODES.store(pack(modes), Ordering::Relaxed);
         ONLINE_SPEED.store(modes.online_speed, Ordering::Relaxed);
         SHUV_BOUNCE.store(modes.shuv_bounce, Ordering::Relaxed);
         OFFBOARD_PHYSICS.store(modes.offboard_physics as u8, Ordering::Relaxed);
+        OBJECT_DROPPER.store(modes.object_dropper, Ordering::Relaxed);
     }
 }
 
@@ -108,6 +115,17 @@ fn diagnostic_offboard_physics() -> Option<OffboardPhysics> {
     })
 }
 
+/// `SKATE2_DIAGNOSTIC_OBJECT_DROPPER=on|off`: Object Dropper from boot, whatever the profile
+/// holds.
+fn diagnostic_object_dropper() -> Option<bool> {
+    static PICK: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    *PICK.get_or_init(|| match std::env::var("SKATE2_DIAGNOSTIC_OBJECT_DROPPER").ok()?.trim().to_ascii_lowercase().as_str() {
+        "on" => Some(true),
+        "off" => Some(false),
+        _ => None,
+    })
+}
+
 /// With each completed simulation tick: a live diagnostic weather pick reaching its tick.
 pub fn diagnostic_tick(tick: u32) {
     if let Some((weather, at)) = diagnostic_weather()
@@ -140,6 +158,7 @@ pub fn current() -> PcGameplayModes {
             .get(usize::from(OFFBOARD_PHYSICS.load(Ordering::Relaxed)))
             .copied()
             .unwrap_or_default(),
+        object_dropper: OBJECT_DROPPER.load(Ordering::Relaxed),
     }
 }
 
@@ -162,6 +181,12 @@ pub fn offboard_physics() -> PhysicsMode {
         OffboardPhysics::Skate3 if crate::skate3::is_linked() => PhysicsMode::Skate3,
         OffboardPhysics::Skate3 => PhysicsMode::Skate2,
     }
+}
+
+/// PC port addition: Skate 3's Object Dropper is picked and a Skate 3 data folder is linked.
+#[must_use]
+pub fn object_dropper() -> bool {
+    OBJECT_DROPPER.load(Ordering::Relaxed) && crate::skate3::is_linked()
 }
 
 /// Skate 3's difficulty, which applies with Skate 3's physics.
@@ -271,7 +296,7 @@ mod tests {
 
     #[test]
     fn modes_pack_and_unpack() {
-        let modes = PcGameplayModes { physics: PhysicsMode::Skate3, difficulty: Difficulty::Motorized, weather: Weather::Storm, rain_volume: 4, puddle_physics: true, online_speed: true, shuv_bounce: true, offboard_physics: OffboardPhysics::Skate3 };
+        let modes = PcGameplayModes { physics: PhysicsMode::Skate3, difficulty: Difficulty::Motorized, weather: Weather::Storm, rain_volume: 4, puddle_physics: true, online_speed: true, shuv_bounce: true, offboard_physics: OffboardPhysics::Skate3, object_dropper: true };
         let word = pack(modes);
         assert_eq!(word & 0xff, 1);
         assert_eq!(word >> 8 & 0xff, 3);

@@ -57,6 +57,14 @@ pub mod tattoo_transfer;
 #[path = "skate3_tattoos.rs"]
 pub mod tattoos;
 
+/// PC port addition: Skate 3's dropper catalogue, the names of the props shared with Skate 2.
+#[path = "skate3_object_catalogue.rs"]
+pub mod object_catalogue;
+
+/// PC port addition: Skate 3's dropper props, from Skate 3's DMO bank.
+#[path = "skate3_dmo_bank.rs"]
+pub mod dmo_bank;
+
 /// One of Port Carverton's districts the link adds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DistrictSpec {

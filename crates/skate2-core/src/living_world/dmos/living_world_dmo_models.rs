@@ -291,6 +291,9 @@ pub(crate) struct DmoModelMan {
     initial_model_update: bool,
     /// The Inventory's shared `kLWModelCullingTable` resource.
     culling_table: Option<Arc<BitTable>>,
+    /// PC port addition (setting "Object Dropper"): Skate 3's props, held apart from `models` so
+    /// they never take the 256 slots Skate 2's own models share, and only the dropper reads them.
+    skate3_models: BTreeMap<u64, Arc<LwDynamicObjectModel>>,
 }
 
 impl DmoModelMan {
@@ -302,7 +305,69 @@ impl DmoModelMan {
             models_updated: false,
             initial_model_update: true,
             culling_table: None,
+            skate3_models: BTreeMap::new(),
         }
+    }
+
+    /// PC port addition (Object Dropper): the model the dropper spawns, Skate 2's own first, else
+    /// one of Skate 3's.
+    pub(crate) fn dropper_model(&self, model_id: u64) -> Option<&Arc<LwDynamicObjectModel>> {
+        self.model(model_id)
+            .or_else(|| self.skate3_models.get(&model_id))
+    }
+
+    /// PC port addition (Object Dropper's Skate 3 tab): Skate 3's models not shared with Skate 2,
+    /// in key order.
+    pub(crate) fn skate3_models(&self) -> impl Iterator<Item = &Arc<LwDynamicObjectModel>> {
+        self.skate3_models.values()
+    }
+
+    /// PC port addition (setting "Object Dropper"): one kind-11 instance of Skate 3's DMO bank,
+    /// created as [`Self::try_add_dmo_model`] creates Skate 2's (with Skate 2's Vault, so a
+    /// characteristic Skate 2 lacks falls back to its default). A model Skate 2 already holds is
+    /// skipped. `Ok(false)`: no model was added.
+    ///
+    /// # Errors
+    ///
+    /// The instance's Create fails; the caller skips the model.
+    pub(crate) fn try_add_skate3_model(
+        &mut self,
+        vault: &Arc<AttributeRuntimeVault>,
+        source: &DmoModelSource<'_>,
+        cvars: DmoModelCvars,
+        numeric: &mut HostReckoningNumeric,
+    ) -> Result<bool, DmoModelError> {
+        let SimulationNormalOperation::DmoInstance { asset_id, .. } = source
+            .asset
+            .plan()
+            .operations()
+            .get(source.operation_index)
+            .copied()
+            .ok_or(DmoModelError::MissingInstance {
+                operation_index: source.operation_index,
+            })?
+        else {
+            return Err(DmoModelError::MissingInstance {
+                operation_index: source.operation_index,
+            });
+        };
+        let record = instance_record(source)?;
+        let model_id = if cvars.enable_bank_id_lookup {
+            read_u64(&record, INSTANCE_LOCAL_GUID_OFFSET)
+        } else {
+            asset_id
+        };
+        if self.models.contains_key(&model_id) || self.skate3_models.contains_key(&model_id) {
+            return Ok(false);
+        }
+        let table = self.culling_table_resource()?;
+        let Some(model) =
+            try_create_model(vault, source, &record, asset_id, model_id, table, numeric)?
+        else {
+            return Ok(false);
+        };
+        self.skate3_models.insert(model_id, Arc::new(model));
+        Ok(true)
     }
 
     /// GetModel82ce7970 presence check, before a caller selects its category.
@@ -316,6 +381,15 @@ impl DmoModelMan {
             Some(LwModel::DynamicObject(model)) => Some(model),
             _ => None,
         }
+    }
+
+    /// PC port addition (Object Dropper's catalogue): every dynamic-object model held, in key
+    /// order.
+    pub(crate) fn dynamic_object_models(&self) -> impl Iterator<Item = &Arc<LwDynamicObjectModel>> {
+        self.models.values().filter_map(|model| match model {
+            LwModel::DynamicObject(model) => Some(model),
+            LwModel::Character(_) => None,
+        })
     }
 
     pub(crate) fn character_model(

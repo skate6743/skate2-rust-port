@@ -561,6 +561,16 @@ impl<C> SelectedProductionInputOwner<C> {
         Ok((held, held && value(137)? != 0.))
     }
 
+    /// PC port (setting "Object Dropper"): `GP_LStickIn` (input map state 76), the left stick
+    /// pressed, for the dropper's L3 Reset.
+    pub(crate) fn try_object_dropper_l3<P: PadPlatform>(&self)
+        -> Result<bool, ProductionInputFrameError<P::Error>> {
+        let pad=self.input.cache(SelectedInputGroup::Presentation).pad(self.controller)
+            .map_err(|e|ProductionInputFrameError::Device(SelectedDeviceInputError::Cache(e)))?;
+        Ok(self.input.map().try_value(76,&mut RetainedPadView(pad))
+            .map_err(ProductionInputFrameError::FrontendMap)? != 0.)
+    }
+
     pub(crate) fn try_can_open_frontend(&self) -> Result<bool, crate::selected_pause_manager::PauseError> {
         self.pause.try_can_open_frontend()
     }

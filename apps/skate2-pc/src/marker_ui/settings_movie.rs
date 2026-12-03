@@ -463,6 +463,7 @@ fn options_row(assets: &Assets, state: &Snapshot, row: Row) -> RenderResult<Edit
             Row::PuddlePhysics => on_off(state.modes.puddle_physics),
             Row::OnlineSpeed => on_off(state.modes.online_speed),
             Row::ShuvBounce => on_off(state.modes.shuv_bounce),
+            Row::ObjectDropper => on_off(state.modes.object_dropper),
             Row::OffboardPhysics => state.modes.offboard_physics.label(),
             Row::Msaa => match state.values.msaa {
                 skate2_core::ui::options::Msaa::Off => "ID_COMMON_OFF",

@@ -181,6 +181,8 @@ pub enum Row {
     ShuvBounce,
     /// PC port addition: Physics Settings' Off-board Physics, the walking physics.
     OffboardPhysics,
+    /// PC port addition: Physics Settings' Object Dropper, Skate 3's (hold LB, press B), off unless picked.
+    ObjectDropper,
 }
 impl Row {
     /// `gGameOptionsItems` 0x82fdf9a8's type: `option`, `slider` or `selector`; the stick
@@ -198,7 +200,7 @@ impl Row {
             | Self::FpsCounter | Self::Fullscreen | Self::Subtitles | Self::CameraAngle | Self::GrindTransparency
             | Self::MiniMap | Self::Hud | Self::OffboardYAxis | Self::Vibration | Self::ShowLobbyChat
             | Self::ShowGhostPlayers | Self::SkateDuringTurnWait | Self::StickMultiplier | Self::PhysicsMode | Self::Difficulty
-            | Self::Weather | Self::PuddlePhysics | Self::OnlineSpeed | Self::ShuvBounce | Self::OffboardPhysics | Self::PollingRate => "selector",
+            | Self::Weather | Self::PuddlePhysics | Self::OnlineSpeed | Self::ShuvBounce | Self::OffboardPhysics | Self::ObjectDropper | Self::PollingRate => "selector",
         }
     }
     /// `gGameOptionsItems`' title id; the PC rows carry literal text.
@@ -255,6 +257,7 @@ impl Row {
             Self::OnlineSpeed => "Online Speed",
             Self::ShuvBounce => "Pre-patch Shuvit Bounce",
             Self::OffboardPhysics => "Off-board Physics",
+            Self::ObjectDropper => "Object Dropper",
         }
     }
 }
@@ -290,9 +293,10 @@ const IN_GAME_LINKED: &[Row] = &[
     Row::OnlineSettings,
 ];
 /// Physics Settings: Skate 3's difficulty and Pre-patch Shuvit Bounce only under Skate 3's physics;
-/// Off-board Physics under either.
-const PHYSICS_SKATE2: &[Row] = &[Row::PhysicsMode, Row::OffboardPhysics];
-const PHYSICS_SKATE3: &[Row] = &[Row::PhysicsMode, Row::OffboardPhysics, Row::Difficulty, Row::ShuvBounce];
+/// Off-board Physics and Object Dropper under either.
+const PHYSICS_SKATE2: &[Row] = &[Row::PhysicsMode, Row::OffboardPhysics, Row::ObjectDropper];
+const PHYSICS_SKATE3: &[Row] =
+    &[Row::PhysicsMode, Row::OffboardPhysics, Row::Difficulty, Row::ShuvBounce, Row::ObjectDropper];
 /// Weather Settings: the rain's volume only where there is rain to hear.
 const WEATHER_DRY: &[Row] = &[Row::Weather];
 const WEATHER_RAIN: &[Row] = &[Row::Weather, Row::RainVolume, Row::PuddlePhysics];
@@ -809,7 +813,7 @@ impl Controller {
         if input.left == input.right {
             return Action::None;
         }
-        if matches!(row, Row::PhysicsMode | Row::Difficulty | Row::Weather | Row::RainVolume | Row::PuddlePhysics | Row::OnlineSpeed | Row::ShuvBounce | Row::OffboardPhysics) {
+        if matches!(row, Row::PhysicsMode | Row::Difficulty | Row::Weather | Row::RainVolume | Row::PuddlePhysics | Row::OnlineSpeed | Row::ShuvBounce | Row::OffboardPhysics | Row::ObjectDropper) {
             self.step_mode(row, input.right);
             return Action::None;
         }
@@ -944,6 +948,7 @@ impl Controller {
             Row::PuddlePhysics => modes.puddle_physics = !modes.puddle_physics,
             Row::OnlineSpeed => modes.online_speed = !modes.online_speed,
             Row::ShuvBounce => modes.shuv_bounce = !modes.shuv_bounce,
+            Row::ObjectDropper => modes.object_dropper = !modes.object_dropper,
             Row::OffboardPhysics => {
                 let all = OffboardPhysics::ALL;
                 let index = all.iter().position(|&value| value == modes.offboard_physics).unwrap_or(0);
