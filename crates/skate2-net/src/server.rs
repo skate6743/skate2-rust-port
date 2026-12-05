@@ -5,6 +5,9 @@
 //!
 //! [`ServerCore`] is the logic over datagrams; [`run`] puts it on a socket.
 
+mod items;
+
+use crate::ce_items::{self, ItemRef};
 use crate::crypto::{Build, Handshake, KEY_BYTES, PROOF_BYTES, Session};
 use crate::frames::{AckState, FrameReceiver, encode_for};
 use crate::moderation::{self, BanList, PanelKey};
@@ -23,6 +26,8 @@ use std::net::{IpAddr, SocketAddr, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+pub use items::DEFAULT_ITEM_CACHE_MB;
 
 /// What a message asks that only the game host peer may: start the challenge, make the game
 /// private or public, kick a player, hand the game to another player, set a challenge option, end
@@ -130,13 +135,19 @@ impl Bucket {
 
     /// Takes a token, refilled at the rate since the last take; `false` when none is left.
     fn take(&mut self, rate: Rate, now: Instant) -> bool {
+        self.take_many(rate, now, 1.0)
+    }
+
+    /// Takes `amount` tokens at once (the custom items' bytes); `false`, taking none, when fewer
+    /// are left.
+    fn take_many(&mut self, rate: Rate, now: Instant, amount: f32) -> bool {
         let elapsed = now.saturating_duration_since(self.at).as_secs_f32();
         self.tokens = elapsed.mul_add(rate.per_second, self.tokens).min(rate.burst);
         self.at = now;
-        if self.tokens < 1.0 {
+        if self.tokens < amount {
             return false;
         }
-        self.tokens -= 1.0;
+        self.tokens -= amount;
         true
     }
 }
@@ -185,6 +196,9 @@ struct Connection {
     messages: Bucket,
     play_now: Bucket,
     lobby_list: Bucket,
+    /// The custom items extension's state, for a connection whose connect asked for it and
+    /// whose accept granted it (PC port addition); `None` for every other, a Skate 2 game's.
+    items: Option<items::ItemConnection>,
 }
 
 #[derive(Debug)]
@@ -209,6 +223,9 @@ struct Member {
     chat_sent: VecDeque<Instant>,
     /// A run of its frames failed to decode and was logged; later ones are only dropped.
     bad_frames_logged: bool,
+    /// The custom items it announced (PC port addition), and when the server took them.
+    items: Option<Vec<ItemRef>>,
+    items_at: Option<Instant>,
 }
 
 #[derive(Debug)]
@@ -433,6 +450,8 @@ pub struct ServerCore {
     ip_bans: BanList,
     /// When the ban lists' files were last looked at for changes.
     bans_checked: Option<Instant>,
+    /// The custom items extension's cache and uploads (PC port addition).
+    items: items::ItemStore,
 }
 
 impl ServerCore {
@@ -454,6 +473,7 @@ impl ServerCore {
             matchmaking_shadowbans: BanList::default(),
             ip_bans: BanList::default(),
             bans_checked: None,
+            items: items::ItemStore::new(DEFAULT_ITEM_CACHE_MB),
         }
     }
 
@@ -506,7 +526,10 @@ impl ServerCore {
             kind::CONNECT => {
                 let (Ok(nonce), Ok(key)) = (reader.u64(), transport::read_key(&mut reader)) else { return };
                 let Ok(proof) = reader.raw(PROOF_BYTES) else { return };
-                self.connect(addr, nonce, &key, proof, now);
+                // What follows the proof is the custom items extension, or nothing a Skate 2 game
+                // or an older client sends.
+                let rest = reader.raw(reader.remaining()).unwrap_or_default();
+                self.connect(addr, nonce, &key, proof, ce_items::read_extension(rest), now);
             }
             kind::DATA => {
                 let Ok(id) = reader.u32() else { return };
@@ -532,7 +555,7 @@ impl ServerCore {
         }
     }
 
-    fn connect(&mut self, addr: SocketAddr, nonce: u64, key: &[u8; KEY_BYTES], proof: &[u8], now: Instant) {
+    fn connect(&mut self, addr: SocketAddr, nonce: u64, key: &[u8; KEY_BYTES], proof: &[u8], features: Option<u32>, now: Instant) {
         // A client of another build cannot prove itself: it has to update.
         if !self.build.verify_connect(nonce, key, proof) {
             self.outgoing.push((addr, transport::reject_datagram(nonce, refuse::BUILD)));
@@ -561,7 +584,13 @@ impl ServerCore {
         let id = next_id(&mut self.next_connection, |id| self.connections.contains_key(&id));
         let Some(session) = Session::server(self.build, &handshake, key, nonce, id) else { return };
         let server_key = handshake.public();
-        let accept = transport::accept_datagram(nonce, id, &server_key, &self.build.accept_proof(nonce, id, key, &server_key));
+        let mut accept = transport::accept_datagram(nonce, id, &server_key, &self.build.accept_proof(nonce, id, key, &server_key));
+        let grant = self.item_grant(features);
+        if let Some(grant) = grant {
+            let mut writer = crate::codec::Writer::new();
+            grant.write(&mut writer);
+            accept.extend_from_slice(writer.as_slice());
+        }
         self.connections.insert(
             id,
             Connection {
@@ -575,6 +604,7 @@ impl ServerCore {
                 messages: Bucket::full(MESSAGE_RATE, now),
                 play_now: Bucket::full(PLAY_NOW_RATE, now),
                 lobby_list: Bucket::full(LOBBY_LIST_RATE, now),
+                items: grant.map(|_| items::ItemConnection::new(now)),
             },
         );
         self.by_addr.insert(addr, id);
@@ -592,6 +622,12 @@ impl ServerCore {
             } else {
                 return;
             };
+            // A connection granted the extension may send its item messages; on any other an item
+            // tag does not decode, like any message the game never sends.
+            if connection.items.is_some() && ce_items::is_item_message(&bytes) {
+                self.item_message(id, &bytes, reliable, now);
+                continue;
+            }
             match ClientMessage::decode(&bytes) {
                 Ok(message) => self.handle(id, message, reliable, now),
                 // The game sends nothing it cannot decode, reliable or not.
@@ -985,6 +1021,8 @@ impl ServerCore {
             in_world: false,
             chat_sent: VecDeque::new(),
             bad_frames_logged: false,
+            items: None,
+            items_at: None,
         });
         let joined = ServerMessage::GameJoined {
             game: game_id,
@@ -997,6 +1035,7 @@ impl ServerCore {
         };
         let recipes: Vec<(u64, Arc<Vec<u8>>)> =
             game.members.iter().filter_map(|member| Some((member.user_id, Arc::clone(member.recipe.as_ref()?)))).collect();
+        let manifests: Vec<(u64, Vec<ItemRef>)> = game.members.iter().filter_map(|member| Some((member.user_id, member.items.clone()?))).collect();
         // The options the host set reach the joiner before any challenge it could load.
         let options: Vec<ServerMessage> = [
             game.infinite_rounds.then_some(ServerMessage::ChallengeOption { option: option::INFINITE_ROUNDS, value: 1 }),
@@ -1026,6 +1065,8 @@ impl ServerCore {
         for (owner, data) in recipes {
             self.send(id, &ServerMessage::Recipe { user_id: owner, data: data.to_vec() });
         }
+        // The custom items of the members that have them, for a joiner that has the extension.
+        self.send_manifests(id, manifests);
         if let Some(pending) = pending {
             self.send(id, &pending);
         }
@@ -1034,6 +1075,7 @@ impl ServerCore {
     }
 
     fn leave_game(&mut self, id: u32, reason: u8, now: Instant) {
+        self.items_leave(id);
         let Some(user_id) = self.user_id(id) else { return };
         let Some(game_id) = self.game_of(id) else { return };
         if let Some(user) = self.connections.get_mut(&id).and_then(|c| c.user.as_mut()) {
@@ -1851,6 +1893,7 @@ impl ServerCore {
             self.send(id, &ServerMessage::Kicked { reason });
             self.leave_game(id, reason, now);
         }
+        self.update_items(now);
         for connection in self.connections.values_mut() {
             for datagram in connection.endpoint.poll(now) {
                 self.outgoing.push((connection.addr, datagram));
@@ -2173,6 +2216,29 @@ pub struct ServerConfig {
     pub bind: SocketAddr,
     /// The build the server is; clients of others are refused.
     pub build: Build,
+    /// The custom items cache in MiB (`--item-cache-mb`, PC port addition); 0 turns the extension
+    /// off. [`DEFAULT_ITEM_CACHE_MB`] by default.
+    pub item_cache_mb: u64,
+}
+
+/// The value of `--item-cache-mb <N>` (or `--item-cache-mb=<N>`) among a command line's arguments:
+/// [`DEFAULT_ITEM_CACHE_MB`] without it (PC port addition).
+///
+/// # Errors
+/// The option has no value or a value that is not a whole number of MiB.
+pub fn parse_item_cache_mb(arguments: &[String]) -> Result<u64, String> {
+    let mut value = None;
+    for (index, argument) in arguments.iter().enumerate() {
+        if argument == "--item-cache-mb" {
+            value = Some(arguments.get(index + 1).map(String::as_str));
+        } else if let Some(attached) = argument.strip_prefix("--item-cache-mb=") {
+            value = Some(Some(attached));
+        }
+    }
+    match value {
+        None => Ok(DEFAULT_ITEM_CACHE_MB),
+        Some(text) => text.and_then(|text| text.parse().ok()).ok_or_else(|| "--item-cache-mb takes a whole number of MiB (0 turns custom items off)".to_owned()),
+    }
 }
 
 /// Runs the server until the process ends.
@@ -2199,6 +2265,12 @@ pub fn run(config: &ServerConfig) -> std::io::Result<()> {
         format!("word list {path}: {} words", words.len())
     });
     core.set_words(words);
+    core.set_item_cache_mb(config.item_cache_mb);
+    console.line(&if config.item_cache_mb == 0 {
+        "custom items for Skate 3 Community Edition clients: off".to_owned()
+    } else {
+        format!("custom items for Skate 3 Community Edition clients: cache of {} MiB", config.item_cache_mb)
+    });
     let folder = moderation::folder();
     let mut chat_shadowbans = BanList::from_file(folder.join(moderation::CHAT_SHADOWBANS_FILE));
     let mut matchmaking_shadowbans = BanList::from_file(folder.join(moderation::MATCHMAKING_SHADOWBANS_FILE));

@@ -155,6 +155,9 @@ pub mod leave {
     /// waited on it; [`KICKED_FOR_INACTIVITY`] is a challenge's participant's
     /// ([`super::INACTIVITY`]).
     pub const KICKED_FOR_IDLE: u8 = 11;
+    /// Misused the custom items extension (PC port addition, `docs/online/ce-items.md`): an item
+    /// message on the unreliable channel, or an upload chunk out of order or past its item's size.
+    pub const KICKED_FOR_ITEMS: u8 = 12;
 }
 
 /// Why the server refused a client.

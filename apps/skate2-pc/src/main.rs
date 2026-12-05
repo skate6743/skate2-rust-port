@@ -301,8 +301,16 @@ fn main() -> ExitCode {
             eprintln!("--server takes ip:port, ip or :port");
             return ExitCode::FAILURE;
         };
+        let arguments: Vec<String> = env::args().collect();
+        let item_cache_mb = match skate2_net::server::parse_item_cache_mb(&arguments) {
+            Ok(megabytes) => megabytes,
+            Err(error) => {
+                eprintln!("{error}");
+                return ExitCode::FAILURE;
+            }
+        };
         game_update::announce_newer_release();
-        return match skate2_net::server::run(&skate2_net::server::ServerConfig { bind, build }) {
+        return match skate2_net::server::run(&skate2_net::server::ServerConfig { bind, build, item_cache_mb }) {
             Ok(()) => ExitCode::SUCCESS,
             Err(error) => {
                 eprintln!("dedicated server failed: {error}");
