@@ -2436,3 +2436,5 @@ fn an_accepted_activity_waits_a_little_for_a_member_on_its_way_in() {
     assert_eq!(participants.len(), 2);
     assert!(proposals(&net.messages(late)).iter().any(|&(kind, ..)| kind == proposal::MISSED), "the joiner missed it");
 }
+
+mod items;
