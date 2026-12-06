@@ -79,23 +79,78 @@ pub struct OnlineChallenge {
     /// console. The script's `NumRounds` then reads as no number of rounds reaches, so no round
     /// is its last (`World::field_override`).
     pub infinite_rounds: bool,
+    /// PC port (user request): a Spot Battle (`skate2_ots_online`), whose script takes its host's
+    /// End Challenge at its next turn (`ChallengeSystem::end_by_host`).
+    pub host_endable: bool,
     /// PC port (user request): the host's Round Lock, as the 1-Up loaded with it on every console:
     /// the round start (from 1) every round begins at, or 0 for the 1-Up's own turn through them
     /// (`Online.RoundLock`, `script_fixes::SKATE3_ONE_UP_SETUP_ROUND`).
     pub round_lock: u32,
     /// PC port: the host ended such a battle, taken at the same tick on every console
-    /// (`ChallengeSystem::end_infinite_rounds`). `NumRounds` then reads 0, and the next turn the
-    /// script would start ends the battle as its last round's end does.
+    /// (`ChallengeSystem::end_by_host`). `NumRounds` then reads 0, and the next turn the script
+    /// would start ends the battle as its last round's end does.
     pub host_ended: bool,
-    /// PC port (user request): a player waits to join this Spot Battle. The `countdown` that
-    /// would start the next turn starts none: the battle's state goes to `carry`, for the server
-    /// to restart the battle from, and the battle holds there (`parked`).
+    /// PC port (user request): a player waits to join this Spot Battle or Skate 3 1-Up. The
+    /// battle's next turn, or the 1-Up's next run, starts none: the challenge's state goes to
+    /// `carry`, for the server to restart the challenge from, and the challenge holds there
+    /// (`parked`).
     pub carry_wanted: bool,
-    pub carry: Option<SpotBattleCarry>,
+    pub carry: Option<ChallengeCarry>,
     pub parked: bool,
-    /// The state a battle restarted for a joiner starts from, by its own table's indices: its
-    /// `setup` skips the flythrough and its `reset` ends with this state in place.
-    pub restore: Option<SpotBattleCarry>,
+    /// The state a challenge restarted for a joiner starts from, by its own table's indices: a
+    /// battle's `setup` skips the flythrough and its `reset` ends with this state in place; a
+    /// 1-Up skips its intro and its first `setup_round` ends with it in place.
+    pub restore: Option<ChallengeCarry>,
+}
+
+/// PC port (user request): the state a challenge restarted for a player who joins it in play
+/// starts from.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ChallengeCarry {
+    SpotBattle(SpotBattleCarry),
+    OneUp(OneUpCarry),
+}
+
+/// PC port (user request): a Skate 3 1-Up's state where its next run is about to be set up
+/// (`setup_run`), by challenge player index (`Competitor[i].ID`, `i - 1`): what a 1-Up
+/// restarted for a player who joins it in play carries over
+/// (`docs/evidence/one-up-joining-2026-12-06.md`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct OneUpCarry {
+    /// `CurrentStartIndex` and `CurrentWaitIndex`, from 1.
+    pub start: i32,
+    pub wait: i32,
+    /// `RoundRestarted`: the round was restarted after its leader left, and the rounds after it
+    /// begin where it began.
+    pub restarted: bool,
+    /// Every `Competitor` row.
+    pub players: Vec<OneUpPlayer>,
+    /// `NonEliminatedPlayers`, in its order.
+    pub alive: Vec<i32>,
+    /// `PlayersInRound` from the player whose run is next (`RoundOrderIndex`) on, in its order:
+    /// the runs come round in that order.
+    pub in_round: Vec<i32>,
+    /// `RoundLeaderPlayerIndex` and `RoundBestScore` where the round has a leader
+    /// (`RoundHasLeader`).
+    pub leader: Option<(i32, i32)>,
+    /// The round's leader has left the 1-Up since: the round starts again.
+    pub leader_left: bool,
+    /// The players of the restarted 1-Up who were not in the one before it, in table order.
+    pub joined: Vec<i32>,
+}
+
+/// A 1-Up player's `Competitor` row.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct OneUpPlayer {
+    pub player: i32,
+    /// `NumLetters`.
+    pub letters: i32,
+    /// `Eliminated`, also for a player who left (`Disconnected`).
+    pub eliminated: bool,
+    /// `BestScore`.
+    pub best: i32,
+    /// `AttemptedChallenge`.
+    pub attempted: bool,
 }
 
 /// `Simulation::GetLocalPlayerID` (`0x8289e458`): the network game's local player, else

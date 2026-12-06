@@ -13,8 +13,9 @@
 //! `NextValueCalc` and `PrevValueCalc` step it: over disabled items, wrapping.
 //!
 //! PC port additions (user request): Host Options' Challenge Options (18) in a challenge game,
-//! with the settings of the game's challenge type (a Spot Battle's Infinite Rounds), and the
-//! host's End Challenge at the top of its menu while a battle without a last round plays.
+//! with the settings of the game's challenge type (a Spot Battle's Infinite Rounds), the host's
+//! End Challenge at the top of its menu while a battle without a last round plays, and the
+//! game's lobby code at the bottom of the host's menu, which shows the code and does nothing.
 
 use super::FeSoundRequest;
 use super::pause_menu::PauseMenuInput;
@@ -123,13 +124,17 @@ pub struct Lobby {
     pub spot_battle: bool,
     /// The host's Infinite Rounds: a Spot Battle started with it on has no last round.
     pub infinite_rounds: bool,
-    /// Such a battle is in play and its host has not ended it: End Challenge is offered.
-    pub endless_in_play: bool,
+    /// A challenge is in play, of any type, and its host has not ended it: End Challenge is
+    /// offered to the host.
+    pub end_offered: bool,
     /// The round starts the game's 1-Up goes through, one a round, whose Challenge Options hold
     /// Round Lock (PC port addition); 0 for any other game.
     pub one_up_rounds: u32,
     /// The host's Round Lock: the round start every round begins at, from 1; 0 without one.
     pub round_lock: u32,
+    /// The game's lobby code as the server told the host (PC port addition); `None` for a
+    /// player who is not the host.
+    pub code: Option<u32>,
 }
 
 /// The player menu's item in place of View Gamercard (PC port addition).
@@ -155,6 +160,12 @@ pub const INFINITE_ROUNDS_ON: &str = "Infinite Rounds: On";
 pub const END_CHALLENGE: &str = "End Challenge";
 /// The host's player menu item that hands the game to the player (PC port addition).
 pub const MAKE_HOST: &str = "Make Host";
+
+/// The host's last item (PC port addition): the game's lobby code, which friends join it with.
+#[must_use]
+pub fn lobby_code_title(code: u32) -> String {
+    format!("Code: {code:06}")
+}
 
 /// What an item does when selected.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -183,6 +194,8 @@ enum Target {
     RoundLock,
     /// The host's End Challenge (PC port addition).
     EndChallenge,
+    /// The host's lobby code (PC port addition): shown, not acted on.
+    LobbyCode,
     KickPlayer,
     PublicFreeskate,
     CustomFreeskate,
@@ -515,8 +528,8 @@ impl Controller {
             target: Target::Menu(HOST_OPTIONS),
         };
         let mut root = Menu { title: Some(Title::Literal(lobby.nickname.clone())), items: Vec::new(), selected: 0 };
-        // PC port: the host's End Challenge, at the top while a battle without a last round plays.
-        if lobby.host && lobby.endless_in_play {
+        // PC port: the host's End Challenge, at the top while a challenge plays.
+        if lobby.host && lobby.end_offered {
             root.items.push(Item { title: Title::Literal(END_CHALLENGE.to_owned()), enabled: true, target: Target::EndChallenge });
         }
         root.items.push(friends);
@@ -527,6 +540,10 @@ impl Controller {
             root.items.push(player_list);
             if !lobby.ranked {
                 root.items.push(host_options);
+            }
+            // PC port: the game's lobby code, last.
+            if let Some(code) = lobby.code.filter(|_| !lobby.ranked) {
+                root.items.push(Item { title: Title::Literal(lobby_code_title(code)), enabled: true, target: Target::LobbyCode });
             }
         } else {
             if !lobby.ranked {
@@ -911,7 +928,7 @@ impl Controller {
                 Action::None
             }
             Target::Activity(key) => Action::ActivitySignUp(key),
-            Target::SendFriendInvite | Target::NotPorted => Action::None,
+            Target::SendFriendInvite | Target::LobbyCode | Target::NotPorted => Action::None,
         }
     }
 }
@@ -961,6 +978,28 @@ mod tests {
         );
         assert_eq!(root.items.iter().map(|(_, enabled)| *enabled).collect::<Vec<_>>(), vec![false, true, false, true, true]);
         assert_eq!(root.selected, 1);
+    }
+
+    #[test]
+    fn the_host_sees_the_lobby_code_last_and_pressing_it_does_nothing() {
+        let coded = Lobby { code: Some(48_213), ..lobby(true, 1) };
+        let mut hub = Controller::open(coded.clone());
+        hub.ready = true;
+        let root = hub.snapshot().stack[0].clone();
+        assert_eq!(root.items.last(), Some(&(Title::Literal("Code: 048213".into()), true)));
+        for _ in 0..root.items.len() {
+            if hub.snapshot().stack[0].selected == root.items.len() - 1 {
+                break;
+            }
+            hub.update(press(|input| input.down = true));
+        }
+        assert_eq!(hub.snapshot().stack[0].selected, root.items.len() - 1);
+        assert_eq!(hub.update(press(|input| input.select = true)), Action::None);
+        assert_eq!(hub.snapshot().stack.len(), 1, "no menu opens");
+        let client = Controller::open(Lobby { code: None, ..lobby(false, 1) });
+        assert!(!titles(&client.snapshot().stack[0]).iter().any(|title| matches!(title, Title::Literal(text) if text.starts_with("Code:"))));
+        let ranked = Controller::open(Lobby { ranked: true, ..coded });
+        assert!(!titles(&ranked.snapshot().stack[0]).iter().any(|title| matches!(title, Title::Literal(text) if text.starts_with("Code:"))));
     }
 
     #[test]
@@ -1264,7 +1303,7 @@ mod tests {
         assert_eq!(snapshot.stack[2].items, vec![(Title::Literal(INFINITE_ROUNDS_ON.into()), true)]);
         assert_eq!(hub.update(press(|input| input.select = true)), Action::SetInfiniteRounds(false));
         // A battle in play keeps the rounds it loaded with.
-        hub.refresh(Lobby { infinite_rounds: true, lobby_mode: false, challenge_in_progress: true, endless_in_play: true, ..spot_battle(true) });
+        hub.refresh(Lobby { infinite_rounds: true, lobby_mode: false, challenge_in_progress: true, end_offered: true, ..spot_battle(true) });
         let snapshot = hub.snapshot();
         assert_eq!(snapshot.stack[2].items, vec![(Title::Literal(INFINITE_ROUNDS_ON.into()), false)]);
         assert_eq!(hub.update(press(|input| input.select = true)), Action::None);
@@ -1328,11 +1367,11 @@ mod tests {
     }
 
     #[test]
-    fn end_challenge_tops_the_host_s_menu_of_an_endless_battle_and_asks_first() {
-        let playing = |host: bool| Lobby { infinite_rounds: true, lobby_mode: false, challenge_in_progress: true, endless_in_play: true, ..spot_battle(host) };
+    fn end_challenge_tops_the_host_s_menu_of_a_challenge_in_play_and_asks_first() {
+        let playing = |host: bool| Lobby { lobby_mode: false, challenge_in_progress: true, end_offered: true, ..spot_battle(host) };
         let guest = Controller::open(playing(false)).snapshot();
         assert!(guest.stack[0].items.iter().all(|(title, _)| *title != Title::Literal(END_CHALLENGE.into())), "the host's alone");
-        let lobby_skate = Controller::open(Lobby { infinite_rounds: true, ..spot_battle(true) }).snapshot();
+        let lobby_skate = Controller::open(spot_battle(true)).snapshot();
         assert!(lobby_skate.stack[0].items.iter().all(|(title, _)| *title != Title::Literal(END_CHALLENGE.into())), "no battle plays");
         let mut hub = Controller::open(playing(true));
         hub.ready = true;
@@ -1347,7 +1386,7 @@ mod tests {
         hub.update(press(|input| input.up = true));
         assert_eq!(hub.update(press(|input| input.select = true)), Action::EndChallenge);
         // Ended: the item goes, and the selection moves to an item still there.
-        hub.refresh(Lobby { endless_in_play: false, ..playing(true) });
+        hub.refresh(Lobby { end_offered: false, ..playing(true) });
         assert!(hub.snapshot().stack[0].items.iter().all(|(title, _)| *title != Title::Literal(END_CHALLENGE.into())));
     }
 

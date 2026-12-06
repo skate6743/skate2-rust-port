@@ -3,17 +3,17 @@
 //! general826ab510, local media826a5ec0/826a0c80/826a0e38. Signed in to the dedicated server,
 //! Freeskate and Unranked lead to the online matchmaking screens. The port adds Edit Nickname
 //! above the native rows, for the nickname `online-config.json` signs in with, and the Lobby
-//! Browser below them, and leaves out Ranked, the ranked leaderboard and the Skate profile, which
+//! Browser and Join By Code (a game by its lobby code) below them, and leaves out Ranked, the ranked leaderboard and the Skate profile, which
 //! need ranking and profile services the port's server does not run.
 use super::{pause_menu::PauseMenuInput,replay_editor::{Footage,FootageItem,Popup}};
-pub const ONLINE_LABELS:[&str;6]=["#Edit Nickname","ID_ONLINEOPTIONS_FREEKSKATE","ID_ONLINEOPTIONS_SKATEREELBROWSER",
-    "ID_ONLINE_HUB_CREATEASPOT_BROWSER","ID_ONLINEOPTIONS_UNRANKEDONLINE","#Lobby Browser"];
+pub const ONLINE_LABELS:[&str;7]=["#Edit Nickname","ID_ONLINEOPTIONS_FREEKSKATE","ID_ONLINEOPTIONS_SKATEREELBROWSER",
+    "ID_ONLINE_HUB_CREATEASPOT_BROWSER","ID_ONLINEOPTIONS_UNRANKEDONLINE","#Lobby Browser","#Join By Code"];
 pub const DESCRIPTIONS:[&str;5]=["ID_SKATE_REEL_MY_FOOTAGE_DESC","ID_SKATE_REEL_COMMUNITY_DESC",
     "ID_SKATE_REEL_FRIEND_SHARED_DESC","ID_SKATE_REEL_RECENTLY_SAVED_DESC","ID_SKATE_REEL_RECENTLY_UPLOADED_DESC"];
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub enum Page {Online,General,Footage,Photo(u32),Replay}
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
-pub enum Action {None,Back,Browse(bool),Delete(bool,u32),Load(u32),Photo(u32),CreateASpot,EditNickname}
+pub enum Action {None,Back,Browse(bool),Delete(bool,u32),Load(u32),Photo(u32),CreateASpot,EditNickname,JoinByCode}
 /// What the Online options start online: `GoToCustomFreeSkate` (FE state 68) and
 /// `OnlineOptionPopupCallback` 8266a6c0's quick match (`StartUnrankedCustomMatch(Challenge_None,
 /// quick)`) and custom match (`GoToUnrankedCustomMatch`, FE state 69), and the Lobby Browser.
@@ -22,7 +22,7 @@ pub enum OnlineAction {Freeskate,QuickMatch,CustomMatch,LobbyBrowser}
 #[derive(Clone,Debug,PartialEq,Eq)]
 pub struct Snapshot {pub page:Page,pub selected:usize,pub footage:Option<Footage>,pub popup:Option<Popup>,pub rating:bool,pub stars:u8,
     /// OnMenuGetItemEnabled826436b0 of each Online options row.
-    pub enabled:[bool;6]}
+    pub enabled:[bool;7]}
 #[derive(Clone,Copy)]
 enum Dialog {Options(bool,u32),Delete(bool,u32),Notice,Match,Matching}
 pub struct Controller {
@@ -42,8 +42,8 @@ impl Controller {
         enabled:std::array::from_fn(|row|self.enabled(row))}}
     /// OnMenuGetItemEnabled826436b0 on the rows the port keeps, a row down for Edit Nickname
     /// (always on): Skate.Reel and Create-a-Spot always; Freeskate and Unranked only when
-    /// connected, as the Lobby Browser.
-    fn enabled(&self,row:usize)->bool {matches!(row,0|2|3)||(self.signed_in&&matches!(row,1|4|5))}
+    /// connected, as the Lobby Browser and Join By Code.
+    fn enabled(&self,row:usize)->bool {matches!(row,0|2|3)||(self.signed_in&&matches!(row,1|4|5|6))}
     /// The online screen the Online options asked for.
     pub fn take_online_action(&mut self)->Option<OnlineAction> {self.online.take()}
     /// A failed sign-in or matchmaking: its notice over the Online options.
@@ -52,6 +52,8 @@ impl Controller {
     /// `OnlineBackEnd::OpenLoadingPopup` (0x825665e8) while a quick match searches: popup 38,
     /// `ID_ONLINE_MATCHING_SKATERS` with no options, not cancellable.
     pub fn matching(&mut self) {self.popup(Dialog::Matching,"ID_EANATION","ID_ONLINE_MATCHING_SKATERS",&[],false);}
+    /// Join By Code's search, under the same popup: the game with the code, or a notice.
+    pub fn joining_by_code(&mut self) {self.popup(Dialog::Matching,"ID_EANATION","#Joining the lobby...",&[],false);}
     pub fn take_sounds(&mut self)->Vec<&'static str> {std::mem::take(&mut self.sounds)}
     /// The sounds of a screen over the Online options.
     pub fn extend_sounds(&mut self,sounds:Vec<&'static str>) {self.sounds.extend(sounds);}
@@ -133,6 +135,7 @@ impl Controller {
                         4=>self.popup(Dialog::Match,"ID_ONLINEOPTIONS_UNRANKEDONLINE","ID_ONLINEOPTIONS_CHOOSE_MATCH",
                             &["ID_ONLINEOPTIONS_QUICK_MATCH","ID_ONLINEOPTIONS_CUSTOM_MATCH"],true),
                         5=>self.online=Some(OnlineAction::LobbyBrowser),
+                        6=>return Action::JoinByCode,
                         _=>{}
                     }}
             }

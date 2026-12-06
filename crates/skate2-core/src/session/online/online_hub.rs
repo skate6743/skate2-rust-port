@@ -71,7 +71,7 @@ impl<T, C> SelectedLiveSession<T, C> {
             proposal: self.online_proposal_pending(),
             spot_battle: game.attributes.challenge_type == challenge::OWN_THE_SPOT,
             infinite_rounds: game.infinite_rounds,
-            endless_in_play: game.endless_in_play(),
+            end_offered: game.end_offered(),
             // PC port: a 1-Up's round starts (a linked Skate 3 data folder's 1-Up, which runs
             // Skate 3's graph), and the host's Round Lock among them.
             one_up_rounds: if game.attributes.challenge_type == challenge::ONE_UP {
@@ -80,14 +80,21 @@ impl<T, C> SelectedLiveSession<T, C> {
                 0
             },
             round_lock: game.round_lock,
+            code: game.lobby_code.filter(|_| game.host() == Some(local)),
         })
     }
 
     /// PC port addition: whether End Challenge is offered, as the hub's root menu offers it (the
-    /// host's, while a Spot Battle under Infinite Rounds plays). The StartHub lists it too.
+    /// host's, while a challenge of any type plays). The StartHub lists it too.
     pub(in super::super) fn online_end_challenge_offered(&self) -> bool {
         let Some(game) = self.online.game.as_ref() else { return false };
-        self.online.user_id.is_some_and(|local| game.host() == Some(local)) && game.endless_in_play()
+        self.online.user_id.is_some_and(|local| game.host() == Some(local)) && game.end_offered()
+    }
+
+    /// PC port addition: whether the StartHub offers Enter Challenge, topmost: the local player
+    /// left a Spot Battle that still plays and waits in its pre-game lobby.
+    pub(in super::super) fn online_enter_challenge_offered(&self) -> bool {
+        self.online.game.as_ref().is_some_and(|game| game.enter_offered()) && self.online.round.is_none()
     }
 
     /// `PickCurrentState` 0x82688470 out of an online game: in a single player or free skate game

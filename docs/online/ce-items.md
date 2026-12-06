@@ -102,6 +102,12 @@ Server to client:
 - **Sending.** Each connection has a queue of items to send; `update` sends the next chunks while the connection's reliable
   fragments in flight (`Endpoint::unacknowledged`) are under 128 and its item send bucket (2 MiB a second, 2 MiB burst) allows,
   so the game's own messages never wait behind much item data.
+- **Limits on what is sent.** An item is queued for a member only while the connections of the
+  member's address have been sent less than 512 MiB of items in their hour and the server less
+  than 40 GiB in its day, the item's whole size counted when it is queued; otherwise the member
+  gets `ItemUnavailable`. Each window starts with the first item sent after the last one ended.
+  The day's limit bounds what the extension adds to the host's transfer: at most 1,200 GiB in a
+  30-day month. The server logs once when a day's limit is reached.
 - **Cache.** Complete, checked items by hash, least recently used dropped first beyond the configured size (default 256 MiB;
   `--item-cache-mb`). A cached item is sent only to a member of a game where another member's manifest lists it, so the server is no
   file host.

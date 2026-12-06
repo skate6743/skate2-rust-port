@@ -8,11 +8,11 @@ use skate2_core::ui::skate_reel::{Page,Snapshot,ONLINE_LABELS,DESCRIPTIONS};
 pub(super) const ONLINE:usize=97;
 pub(super) const GENERAL:usize=98;
 pub(super) const PHOTO:usize=99;
-/// main_onlineoptions' board (shape 2, 512 high in its own units) in `shape_bands`, 78 units
-/// shorter: two row pitches (`dummy0`'s 31.4 at `mMenu`'s 1.1875, over the board's 0.95), one for
-/// the seventh native row the port's six leave out, one so that the space under the last row is
-/// nearer the space over the first. The cut is where the board above and below it match.
-const BOARD_BANDS:[[f32;4];2]=[[0.,208.,0.,208.],[286.,512.,208.,434.]];
+/// main_onlineoptions' board (shape 2, 512 high in its own units) in `shape_bands`, a row pitch
+/// shorter (`dummy0`'s 31.4 at `mMenu`'s 1.1875, over the board's 0.95: 39.25 units), so that the
+/// space under the port's seventh row is nearer the space over the first. The cut is where the
+/// board above and below it match.
+const BOARD_BANDS:[[f32;4];2]=[[0.,208.,0.,208.],[247.25,512.,208.,472.75]];
 const TITLES:[&str;5]=["ID_SKATE_REEL_MY_FOOTAGE","ID_SKATE_REEL_COMMUNITY",
     "ID_SKATE_REEL_FRIEND_SHARED","ID_SKATE_REEL_RECENTLY_SAVED","ID_SKATE_REEL_RECENTLY_UPLOADED"];
 pub(super) const IMAGES:[&str;3]=["fe\\source\\images\\skatereel\\recentFriend",

@@ -388,7 +388,7 @@ fn execute_scripted_handler(lua: &mut Lua<World>, world: &mut World, graph: usiz
     if !world.attached.contains(&handler) {
         attach(lua, world, handler);
     }
-    if spot_battle_join(lua, world, graph, handler, args) {
+    if spot_battle_join(lua, world, graph, handler, args) || one_up_join(lua, world, graph, handler, args) || instant_countdown(lua, world, graph, handler, args) {
         return;
     }
     let name = if skate3_handler(lua, world, graph, handler) {
@@ -420,6 +420,7 @@ fn execute_scripted_handler(lua: &mut Lua<World>, world: &mut World, graph: usiz
 /// A battle that starts from a carried state (`OnlineChallenge::restore`) runs `setup` without
 /// its flythrough and ends `reset` with that state in place (`script_fixes::JOIN_SOURCE`).
 fn spot_battle_join(lua: &mut Lua<World>, world: &mut World, graph: usize, handler: u64, args: &[Value]) -> bool {
+    use super::players::ChallengeCarry;
     use super::script_fixes::{JOIN_SOURCE, SPOT_BATTLE_COUNTDOWN_ENTER, SPOT_BATTLE_RESET_ENTER, SPOT_BATTLE_SETUP_ENTER};
     let Some(online) = world.online.as_ref() else { return false };
     let [data, message, vars] = args else { return false };
@@ -428,13 +429,13 @@ fn spot_battle_join(lua: &mut Lua<World>, world: &mut World, graph: usize, handl
         SPOT_BATTLE_COUNTDOWN_ENTER if online.carry_wanted && !online.host_ended => {
             let Some(carry) = capture_spot_battle(lua, vars) else { return false };
             if let Some(online) = world.online.as_mut() {
-                online.carry = Some(carry);
+                online.carry = Some(ChallengeCarry::SpotBattle(carry));
                 online.carry_wanted = false;
                 online.parked = true;
             }
             true
         }
-        SPOT_BATTLE_SETUP_ENTER | SPOT_BATTLE_RESET_ENTER if online.restore.is_some() => {
+        SPOT_BATTLE_SETUP_ENTER | SPOT_BATTLE_RESET_ENTER if matches!(online.restore, Some(ChallengeCarry::SpotBattle(_))) => {
             let chunk = hash64("PC port: spot_battle_join");
             if world.attached.insert(chunk) {
                 let loaded = lua.load_source(JOIN_SOURCE.as_bytes(), "spot_battle_join").and_then(|main| lua.call(world, &main, &[]).map(|_| ()));
@@ -448,7 +449,7 @@ fn spot_battle_join(lua: &mut Lua<World>, world: &mut World, graph: usize, handl
                 lua.call(world, &setup, &[shipped, data.clone(), message.clone(), vars.clone()]).map(|_| ())
             } else {
                 lua.call(world, &shipped, args).and_then(|_| {
-                    let Some(carry) = world.online.as_mut().and_then(|online| online.restore.take()) else { return Ok(()) };
+                    let Some(ChallengeCarry::SpotBattle(carry)) = world.online.as_mut().and_then(|online| online.restore.take()) else { return Ok(()) };
                     let table = carry_table(lua, &carry);
                     let reference = lua.reference(table.clone());
                     let restore = lua.get_global("pc_spot_battle_restore");
@@ -466,6 +467,190 @@ fn spot_battle_join(lua: &mut Lua<World>, world: &mut World, graph: usize, handl
         }
         _ => false,
     }
+}
+
+/// PC port (user request): a Skate 3 1-Up takes in a player who joins it in play, by starting
+/// again from its state where its next run was about to be set up
+/// (`docs/evidence/one-up-joining-2026-12-06.md`). True where the handler's call was made, or
+/// left out, here.
+///
+/// While a player waits (`OnlineChallenge::carry_wanted`), the `setup_run` `stateenter` that
+/// would set the next run up sets none: the 1-Up's state goes to `OnlineChallenge::carry` and
+/// the 1-Up holds in `setup_run` (`parked`) until the server loads it again.
+///
+/// A 1-Up that starts from a carried state (`OnlineChallenge::restore`) goes from
+/// `nis_overview` to `setup_challenge` without its intro presentation, and its first
+/// `setup_round` ends with that state in place (`script_fixes::ONE_UP_JOIN_SOURCE`).
+fn one_up_join(lua: &mut Lua<World>, world: &mut World, graph: usize, handler: u64, args: &[Value]) -> bool {
+    use super::players::ChallengeCarry;
+    use super::script_fixes::{ONE_UP_JOIN_SOURCE, SKATE3_ONE_UP_NIS_OVERVIEW, SKATE3_ONE_UP_SETUP_ROUND, SKATE3_ONE_UP_SETUP_RUN};
+    let Some(online) = world.online.as_ref() else { return false };
+    let [data, message, vars] = args else { return false };
+    let restoring = matches!(online.restore, Some(ChallengeCarry::OneUp(_)));
+    let called = match handler {
+        SKATE3_ONE_UP_SETUP_RUN if online.parked => return true,
+        SKATE3_ONE_UP_SETUP_RUN if online.carry_wanted && !online.host_ended => {
+            let players = usize::try_from(online.players).unwrap_or(0);
+            let Some(carry) = capture_one_up(lua, vars).filter(|carry| carry.players.len() == players) else { return false };
+            if let Some(online) = world.online.as_mut() {
+                online.carry = Some(ChallengeCarry::OneUp(carry));
+                online.carry_wanted = false;
+                online.parked = true;
+            }
+            return true;
+        }
+        SKATE3_ONE_UP_NIS_OVERVIEW if restoring => {
+            let change_state = lua.get_global("ChangeState");
+            lua.call(world, &change_state, &[Value::string("setup_challenge")]).map(|_| ())
+        }
+        SKATE3_ONE_UP_SETUP_ROUND if restoring => {
+            let chunk = hash64("PC port: one_up_join");
+            if world.attached.insert(chunk) {
+                let loaded = lua.load_source(ONE_UP_JOIN_SOURCE.as_bytes(), "one_up_join").and_then(|main| lua.call(world, &main, &[]).map(|_| ()));
+                if let Err(e) = loaded {
+                    world.output(Output::ScriptError { context: "attach one_up_join".to_owned(), error: e.to_string() });
+                }
+            }
+            let setup_round = if fixed_handler(lua, world, handler) { lua.get_global(&format!("h_fix_{handler:016X}")) } else { lua.get_global(&format!("h_{handler:016X}")) };
+            let Some(ChallengeCarry::OneUp(carry)) = world.online.as_mut().and_then(|online| online.restore.take()) else { return false };
+            let table = one_up_table(lua, &carry);
+            let reference = lua.reference(table.clone());
+            let function = lua.get_global("pc_one_up_setup_round");
+            let called = lua.call(world, &function, &[setup_round, data.clone(), message.clone(), vars.clone(), table]).map(|_| ());
+            lua.unreference(reference);
+            called
+        }
+        _ => return false,
+    };
+    if let Err(e) = called {
+        let context = format!("{}/{}", world.activities.activities[graph].name, handler_name(&world.db, handler));
+        eprintln!("career script error in {context}: {e}");
+        world.output(Output::ScriptError { context, error: e.to_string() });
+    }
+    true
+}
+
+/// The 1-Up's state as its script's vars hold it as `setup_run` begins: every player's letters
+/// and best score, the players still in the 1-Up and in the round from the next run's player
+/// on, and the round's leader. `None` where the vars are not a 1-Up's between two runs, or are
+/// a team 1-Up's.
+#[expect(clippy::cast_possible_truncation, reason = "the script's numbers are small whole ones and scores")]
+fn capture_one_up(lua: &Lua<World>, vars: &Value) -> Option<super::players::OneUpCarry> {
+    use super::players::{OneUpCarry, OneUpPlayer};
+    let Value::Table(vars) = vars else { return None };
+    let vars = lua.table(*vars);
+    let number = |value: Value| if let Value::Number(n) = value { Some(n) } else { None };
+    let set = |value: Value| matches!(value, Value::Boolean(true));
+    if set(vars.get_str("TeamsEnabled")) || set(vars.get_str("ChallengeOver")) || set(vars.get_str("RoundOver")) {
+        return None;
+    }
+    // The script's players are its `Competitor` rows, from 1; a player's index is its row's less
+    // one (`Competitor[i].ID`).
+    let list = |name: &str| -> Option<Vec<i32>> {
+        let Value::Table(list) = vars.get_str(name) else { return None };
+        let list = lua.table(list);
+        (1..=list.len()).map(|position| number(list.get_int(position)).map(|row| row as i32 - 1)).collect()
+    };
+    let count = number(vars.get_str("NumCompetitors"))? as usize;
+    let Value::Table(rows) = vars.get_str("Competitor") else { return None };
+    let mut carry = OneUpCarry {
+        start: number(vars.get_str("CurrentStartIndex"))? as i32,
+        wait: number(vars.get_str("CurrentWaitIndex"))? as i32,
+        restarted: set(vars.get_str("RoundRestarted")),
+        alive: list("NonEliminatedPlayers")?,
+        ..OneUpCarry::default()
+    };
+    for index in 1..=count {
+        let Value::Table(row) = lua.table(rows).get_int(index) else { return None };
+        let row = lua.table(row);
+        carry.players.push(OneUpPlayer {
+            player: index as i32 - 1,
+            letters: number(row.get_str("NumLetters"))? as i32,
+            eliminated: set(row.get_str("Eliminated")) || set(row.get_str("Disconnected")),
+            best: number(row.get_str("BestScore")).unwrap_or(0.0) as i32,
+            attempted: set(row.get_str("AttemptedChallenge")),
+        });
+    }
+    let in_round = list("PlayersInRound")?;
+    let next = number(vars.get_str("RoundOrderIndex"))? as usize;
+    if next == 0 || next > in_round.len() {
+        return None;
+    }
+    carry.in_round = in_round[next - 1..].iter().chain(&in_round[..next - 1]).copied().collect();
+    if set(vars.get_str("RoundHasLeader")) {
+        let leader = number(vars.get_str("RoundLeaderPlayerIndex"))? as i32 - 1;
+        carry.leader = Some((leader, number(vars.get_str("RoundBestScore"))? as i32));
+    }
+    let player = |index: &i32| usize::try_from(*index).is_ok_and(|index| index < count);
+    (carry.alive.iter().all(player) && carry.in_round.iter().all(player) && carry.leader.is_none_or(|(leader, _)| player(&leader))).then_some(carry)
+}
+
+/// A carried 1-Up state as `pc_one_up_restore` reads it: the script's own players, from 1.
+#[expect(clippy::cast_precision_loss, reason = "players, letters and scores as the script's numbers")]
+fn one_up_table(lua: &mut Lua<World>, carry: &super::players::OneUpCarry) -> Value {
+    let root = lua.create_table();
+    let reference = lua.reference(Value::Table(root));
+    let row = |index: i32| usize::try_from(index + 1).unwrap_or(0);
+    let number = |n: i32| Value::Number(n as f32);
+    lua.table_mut(root).set_str("Start", number(carry.start));
+    lua.table_mut(root).set_str("Wait", number(carry.wait));
+    lua.table_mut(root).set_str("Restarted", Value::Boolean(carry.restarted));
+    let players = lua.create_table();
+    lua.table_mut(root).set_str("Players", Value::Table(players));
+    for player in &carry.players {
+        let entry = lua.create_table();
+        lua.table_mut(players).set_int(row(player.player), Value::Table(entry));
+        let entry = lua.table_mut(entry);
+        entry.set_str("Letters", number(player.letters));
+        entry.set_str("Eliminated", Value::Boolean(player.eliminated));
+        entry.set_str("Best", number(player.best));
+        entry.set_str("Attempted", Value::Boolean(player.attempted));
+    }
+    for (name, list) in [("Alive", &carry.alive), ("InRound", &carry.in_round), ("Joined", &carry.joined)] {
+        let table = lua.create_table();
+        lua.table_mut(root).set_str(name, Value::Table(table));
+        for (position, &index) in list.iter().enumerate() {
+            lua.table_mut(table).set_int(position + 1, number(index + 1));
+        }
+    }
+    if let Some((leader, score)) = carry.leader {
+        lua.table_mut(root).set_str("Leader", number(leader + 1));
+        lua.table_mut(root).set_str("LeaderScore", number(score));
+    }
+    lua.table_mut(root).set_str("LeaderLeft", Value::Boolean(carry.leader_left));
+    lua.unreference(reference);
+    Value::Table(root)
+}
+
+/// PC port (user request): the first turn of the Spot Battle that Party Play's Instant Restart
+/// restarted (`World::instant_countdown`) starts with no Press A dialog and a two-second
+/// countdown (`script_fixes::INSTANT_SOURCE`). True where the handler's call was made here.
+fn instant_countdown(lua: &mut Lua<World>, world: &mut World, graph: usize, handler: u64, args: &[Value]) -> bool {
+    use super::script_fixes::{INSTANT_SOURCE, SPOT_BATTLE_COUNTDOWN_TELEPORTED, SPOT_BATTLE_HUD_COMPLETE};
+    if handler != SPOT_BATTLE_COUNTDOWN_TELEPORTED || world.instant_countdown != Some(graph) {
+        return false;
+    }
+    let [data, message, vars] = args else { return false };
+    world.instant_countdown = None;
+    if !world.attached.contains(&SPOT_BATTLE_HUD_COMPLETE) {
+        attach(lua, world, SPOT_BATTLE_HUD_COMPLETE);
+    }
+    let chunk = hash64("PC port: instant_countdown");
+    if world.attached.insert(chunk) {
+        let loaded = lua.load_source(INSTANT_SOURCE.as_bytes(), "instant_countdown").and_then(|main| lua.call(world, &main, &[]).map(|_| ()));
+        if let Err(e) = loaded {
+            world.output(Output::ScriptError { context: "attach instant_countdown".to_owned(), error: e.to_string() });
+        }
+    }
+    let teleported = lua.get_global(&format!("h_{handler:016X}"));
+    let hud_complete = lua.get_global(&format!("h_{SPOT_BATTLE_HUD_COMPLETE:016X}"));
+    let function = lua.get_global("pc_instant_countdown");
+    if let Err(e) = lua.call(world, &function, &[teleported, hud_complete, data.clone(), message.clone(), vars.clone()]) {
+        let context = format!("{}/{}", world.activities.activities[graph].name, handler_name(&world.db, handler));
+        eprintln!("career script error in {context}: {e}");
+        world.output(Output::ScriptError { context, error: e.to_string() });
+    }
+    true
 }
 
 /// The battle's state as its script's vars hold it at a turn's end: the players still in it, in

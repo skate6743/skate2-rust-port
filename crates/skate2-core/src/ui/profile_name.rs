@@ -7,6 +7,8 @@ use skate2_net::protocol::{nickname_character, valid_nickname};
 pub const NICKNAME_NOT_PERMITTED: &str = "Nickname not permitted.";
 /// What the nickname prompt says of a saved nickname longer than the prompt types.
 pub const NICKNAME_TOO_LONG: &str = "Nicknames hold at most 16 characters.";
+/// What Join By Code's prompt says of a code short of its digits.
+pub const LOBBY_CODE_SHORT: &str = "Enter all 6 digits of the lobby code.";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Prompt {
@@ -20,10 +22,12 @@ pub struct Prompt {
     /// The online nickname's rules (`valid_nickname`) instead of the profile name's printable
     /// characters.
     nickname: bool,
+    /// Digits alone, all `limit` of them (Join By Code's lobby code).
+    digits: bool,
 }
 impl Default for Prompt {
     fn default() -> Self {
-        Self { text: String::new(), cursor: 0, error: None, accepted: false, limit: 10, cancellable: false, cancelled: false, nickname: false }
+        Self { text: String::new(), cursor: 0, error: None, accepted: false, limit: 10, cancellable: false, cancelled: false, nickname: false, digits: false }
     }
 }
 impl Prompt {
@@ -50,6 +54,15 @@ impl Prompt {
         }
         prompt
     }
+    /// Join By Code (PC port addition): a lobby code's six digits; Escape closes it.
+    pub fn lobby_code() -> Self {
+        Self { limit: skate2_net::protocol::lobby_code::DIGITS, cancellable: true, digits: true, ..Self::default() }
+    }
+    /// The lobby code the accepted text reads as, if it is one.
+    #[must_use]
+    pub fn lobby_code_of(text: &str) -> Option<u32> {
+        text.parse().ok().filter(|&code| skate2_net::protocol::lobby_code::valid(code))
+    }
     /// PC music player: an artist or title for Add Song, holding `text` to edit; Escape closes it.
     pub fn song(text: &str) -> Self {
         let mut prompt = Self { limit: super::custom_songs::NAME_LIMIT, cancellable: true, ..Self::default() };
@@ -64,8 +77,8 @@ impl Prompt {
             // Same printable host keyboard alphabet as the Extras textbox; a nickname takes
             // only the characters the server permits.
             TextInput::Insert(value) => {
-                let nickname = self.nickname;
-                for c in value.chars().filter(|&c| if nickname { nickname_character(c) } else { c.is_ascii_graphic() || c == ' ' }) {
+                let (nickname, digits) = (self.nickname, self.digits);
+                for c in value.chars().filter(|&c| if digits { c.is_ascii_digit() } else if nickname { nickname_character(c) } else { c.is_ascii_graphic() || c == ' ' }) {
                     if self.text.len() == self.limit { break; }
                     self.text.insert(self.cursor, c);
                     self.cursor += 1;
@@ -81,7 +94,8 @@ impl Prompt {
             TextInput::Home => self.cursor = 0,
             TextInput::End => self.cursor = self.text.len(),
             TextInput::Accept => {
-                if self.text.trim().is_empty() { self.error = Some("Enter a name to continue.".into()); }
+                if self.digits && self.text.len() != self.limit { self.error = Some(LOBBY_CODE_SHORT.into()); }
+                else if self.text.trim().is_empty() { self.error = Some("Enter a name to continue.".into()); }
                 else if self.nickname && !valid_nickname(self.text.trim()) { self.error = Some(NICKNAME_NOT_PERMITTED.into()); }
                 else { self.accepted = true; }
             }
@@ -100,7 +114,7 @@ impl Prompt {
 
 #[cfg(test)]
 mod tests {
-    use super::{NICKNAME_NOT_PERMITTED, NICKNAME_TOO_LONG, Prompt, TextInput};
+    use super::{LOBBY_CODE_SHORT, NICKNAME_NOT_PERMITTED, NICKNAME_TOO_LONG, Prompt, TextInput};
     use skate2_net::protocol::{NICKNAME_CHARACTERS, valid_nickname};
 
     #[test]
@@ -116,6 +130,23 @@ mod tests {
         let marks = Prompt::nickname_with("Rob!.Mc'Gill-99_ (x)");
         assert_eq!(marks.text, "RobMc'Gill-99_ x");
         assert!(valid_nickname(&marks.text));
+    }
+
+    #[test]
+    fn the_lobby_code_prompt_takes_six_digits_alone() {
+        let mut prompt = Prompt::lobby_code();
+        prompt.input(TextInput::Insert("4a8 2-91".into()));
+        assert_eq!(prompt.text, "48291");
+        prompt.input(TextInput::Accept);
+        assert_eq!((prompt.take_accepted(), prompt.error.as_deref()), (None, Some(LOBBY_CODE_SHORT)));
+        prompt.input(TextInput::Insert("37".into()));
+        assert_eq!(prompt.text, "482913", "a seventh digit is not typed");
+        prompt.input(TextInput::Accept);
+        assert_eq!(prompt.take_accepted().as_deref(), Some("482913"));
+        assert_eq!(Prompt::lobby_code_of("482913"), Some(482_913));
+        assert_eq!(Prompt::lobby_code_of("012345"), None, "no lobby code starts with 0");
+        prompt.input(TextInput::Cancel);
+        assert!(prompt.take_cancelled());
     }
 
     #[test]

@@ -9,7 +9,8 @@ A player who joins a Spot Battle in play plays it from its next turn. The battle
 its scores and its turn order; the joiner goes last in the round it joins, with no score. A
 battle on round 2 has the joiner on round 2. The same holds for a member whose skater was not
 yet in the game's world when the battle started. A member who left the battle (Leave Challenge,
-or taken out of it) waits for its end as before. Other challenge types are as they were.
+or taken out of it) waits for its end as before, unless it uses Enter Challenge (since
+2026-12-05, `docs/evidence/spot-battle-enter-challenge-2026-12-05.md`). Other challenge types are as they were.
 
 ## Why the battle starts again
 

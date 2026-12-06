@@ -17,6 +17,8 @@ A PC port addition, by request. It is no part of the original game.
   `Are you sure you want to end the challenge?`, Yes or No, opening on No. Yes ends the battle
   as its last round's end does: "challenge complete", the highlight reel, the leaderboard and
   the results. Every member's log says `The host has ended the challenge.`
+- Since 2026-12-05 End Challenge is offered in every challenge type, Infinite Rounds or not
+  (`docs/evidence/end-challenge-any-type-2026-12-05.md`).
 - Since 2026-11-23 the host's Start menu lists **End Challenge** too, as its first row and the
   row it opens on, above Game Settings (and above Save Replay for a host waiting in the pre-game
   lobby), under the same condition as the online hub's item. Its confirmation is the Start
@@ -88,7 +90,8 @@ server of different protocols refuse each other, and the game then asks for its 
 ## Limits
 
 - A participant who used Leave Challenge waits in the pre-game lobby until the host ends the
-  battle.
+  battle, or, since 2026-12-05, until it uses Enter Challenge
+  (`docs/evidence/spot-battle-enter-challenge-2026-12-05.md`).
 - The option stays with the game when its challenge type changes, and applies again when the
   game is a Spot Battle again.
 

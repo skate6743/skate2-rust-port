@@ -1,7 +1,8 @@
 //! The server's part of the custom items extension (PC port addition; `docs/online/ce-items.md`):
 //! the manifests of the members that have it, the item cache, the uploads in progress and the
-//! paced sending of items to the members that asked. A connection that was not granted the
-//! extension has no state here and is never sent an item message.
+//! paced sending of items to the members that asked, within the item bytes the connections of one
+//! address may be sent in an hour and the server may send in a day. A connection that was not
+//! granted the extension has no state here and is never sent an item message.
 
 use super::{Bucket, MESSAGE_RATE, Rate, RECIPE_SPACING, ServerCore};
 use crate::ce_items::{
@@ -10,6 +11,7 @@ use crate::ce_items::{
 use crate::protocol::leave;
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, VecDeque};
+use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -28,6 +30,16 @@ const SEND_WINDOW: usize = 128;
 const UPLOAD_TIMEOUT: Duration = Duration::from_secs(20);
 /// The uploads one member may owe at once.
 const MAX_UPLOADS_PER_OWNER: usize = 4;
+/// The item bytes the connections of one address may be sent in an hour.
+const ADDRESS_BYTES: u64 = 512 * 1024 * 1024;
+const ADDRESS_WINDOW: Duration = Duration::from_secs(60 * 60);
+/// The item bytes the server may send in a day, every connection's together: the most the
+/// extension adds to the host's transfer.
+const SERVER_BYTES: u64 = 40 * 1024 * 1024 * 1024;
+const SERVER_WINDOW: Duration = Duration::from_secs(24 * 60 * 60);
+/// The addresses counted at once; past it the addresses whose hour ended are forgotten, then
+/// every address.
+const ADDRESSES: usize = 4096;
 
 /// What a connection granted the extension keeps.
 #[derive(Debug)]
@@ -80,7 +92,42 @@ struct Upload {
     waiters: Vec<u32>,
 }
 
-/// The cache and the uploads in progress.
+/// Item bytes sent in a window of time, which starts with the first item sent after the last
+/// window ended.
+#[derive(Debug)]
+struct Window {
+    start: Instant,
+    sent: u64,
+}
+
+impl Window {
+    const fn new(now: Instant) -> Self {
+        Self { start: now, sent: 0 }
+    }
+
+    fn ended(&self, length: Duration, now: Instant) -> bool {
+        now.saturating_duration_since(self.start) >= length
+    }
+
+    /// The bytes of `limit` left, in a new window once this one ended.
+    fn left(&mut self, limit: u64, length: Duration, now: Instant) -> u64 {
+        if self.ended(length, now) {
+            *self = Self::new(now);
+        }
+        limit.saturating_sub(self.sent)
+    }
+}
+
+/// Which limit kept an item from being sent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Spent {
+    /// The connections of the address were sent their hour's item bytes.
+    Address,
+    /// The server sent its day's item bytes; `first` for the day's first item refused.
+    Server { first: bool },
+}
+
+/// The cache, the uploads in progress and the item bytes sent.
 #[derive(Debug)]
 pub(super) struct ItemStore {
     /// The cache's most bytes; 0 means the extension is off.
@@ -89,11 +136,34 @@ pub(super) struct ItemStore {
     cached_bytes: usize,
     clock: u64,
     uploads: HashMap<Hash, Upload>,
+    /// What the connections of one address may be sent in a window, and the windows.
+    address_bytes: u64,
+    address_window: Duration,
+    addresses: HashMap<IpAddr, Window>,
+    /// What the server may send in a window, and the window, from the first item sent.
+    server_bytes: u64,
+    server_window: Duration,
+    server: Option<Window>,
+    /// The server's window ran out and the log said so.
+    server_spent: bool,
 }
 
 impl ItemStore {
     pub(super) fn new(cache_mb: u64) -> Self {
-        let mut store = Self { cap: 0, cache: HashMap::new(), cached_bytes: 0, clock: 0, uploads: HashMap::new() };
+        let mut store = Self {
+            cap: 0,
+            cache: HashMap::new(),
+            cached_bytes: 0,
+            clock: 0,
+            uploads: HashMap::new(),
+            address_bytes: ADDRESS_BYTES,
+            address_window: ADDRESS_WINDOW,
+            addresses: HashMap::new(),
+            server_bytes: SERVER_BYTES,
+            server_window: SERVER_WINDOW,
+            server: None,
+            server_spent: false,
+        };
         store.set_cap(usize::try_from(cache_mb.saturating_mul(1024 * 1024)).unwrap_or(usize::MAX));
         store
     }
@@ -145,6 +215,34 @@ impl ItemStore {
     pub(super) const fn cached_bytes(&self) -> usize {
         self.cached_bytes
     }
+
+    /// Counts `bytes` of an item sent to `address` when both the address's window and the
+    /// server's have them left; otherwise counts nothing and says which limit kept it.
+    fn allow(&mut self, address: IpAddr, bytes: u64, now: Instant) -> Result<(), Spent> {
+        let (server_bytes, server_window) = (self.server_bytes, self.server_window);
+        let server = self.server.get_or_insert_with(|| Window::new(now));
+        if server.ended(server_window, now) {
+            self.server_spent = false;
+        }
+        if server.left(server_bytes, server_window, now) < bytes {
+            let first = !std::mem::replace(&mut self.server_spent, true);
+            return Err(Spent::Server { first });
+        }
+        if !self.addresses.contains_key(&address) && self.addresses.len() >= ADDRESSES {
+            let length = self.address_window;
+            self.addresses.retain(|_, window| !window.ended(length, now));
+            if self.addresses.len() >= ADDRESSES {
+                self.addresses.clear();
+            }
+        }
+        let window = self.addresses.entry(address).or_insert_with(|| Window::new(now));
+        if window.left(self.address_bytes, self.address_window, now) < bytes {
+            return Err(Spent::Address);
+        }
+        window.sent += bytes;
+        server.sent += bytes;
+        Ok(())
+    }
 }
 
 fn hash_prefix(hash: &Hash) -> String {
@@ -171,6 +269,14 @@ impl ServerCore {
     #[cfg(test)]
     pub(crate) fn set_item_cache_bytes(&mut self, bytes: usize) {
         self.items.set_cap(bytes);
+    }
+
+    /// Sets the item bytes an address may be sent in its window and the server may send in its
+    /// own (the tests' small limits and short windows).
+    #[cfg(test)]
+    pub(crate) fn set_item_allowance(&mut self, address: (u64, Duration), server: (u64, Duration)) {
+        (self.items.address_bytes, self.items.address_window) = address;
+        (self.items.server_bytes, self.items.server_window) = server;
     }
 
     /// Whether the server grants the extension.
@@ -277,7 +383,7 @@ impl ServerCore {
             return;
         }
         if let Some(data) = self.items.take(&hash) {
-            self.queue_item(id, hash, data);
+            self.queue_item(id, hash, data, now);
             return;
         }
         if let Some(upload) = self.items.uploads.get_mut(&hash) {
@@ -301,9 +407,27 @@ impl ServerCore {
         self.send_item(owner, &ItemServerMessage::Upload { hash });
     }
 
-    fn queue_item(&mut self, id: u32, hash: Hash, data: Arc<Vec<u8>>) {
-        if let Some(items) = self.connections.get_mut(&id).and_then(|connection| connection.items.as_mut()) {
-            items.queue.push_back(SendJob { hash, data, offset: 0 });
+    /// Queues an item for a connection when its address's hour and the server's day still have
+    /// the item's bytes, all of them counted now; otherwise the connection hears it is
+    /// unavailable.
+    fn queue_item(&mut self, id: u32, hash: Hash, data: Arc<Vec<u8>>, now: Instant) {
+        let Some(address) = self.address(id).filter(|_| self.item_capable(id)) else { return };
+        match self.items.allow(address, data.len() as u64, now) {
+            Ok(()) => {
+                if let Some(items) = self.connections.get_mut(&id).and_then(|connection| connection.items.as_mut()) {
+                    items.queue.push_back(SendJob { hash, data, offset: 0 });
+                }
+            }
+            Err(spent) => {
+                if spent == (Spent::Server { first: true }) {
+                    (self.log)(&format!(
+                        "custom items: the server sent the {} GiB it may send in {} h; no item goes out until that count starts again",
+                        self.items.server_bytes >> 30,
+                        self.items.server_window.as_secs() / 3600
+                    ));
+                }
+                self.send_item(id, &ItemServerMessage::Unavailable { hash });
+            }
         }
     }
 
@@ -332,13 +456,13 @@ impl ServerCore {
         upload.data.extend_from_slice(data);
         upload.last = now;
         if upload.data.len() == upload.size as usize {
-            self.finish_upload(hash);
+            self.finish_upload(hash, now);
         }
     }
 
     /// A whole upload: kept and sent to its waiters if it is the announced bytes and a valid
     /// item, else refused and its owner marked.
-    fn finish_upload(&mut self, hash: Hash) {
+    fn finish_upload(&mut self, hash: Hash, now: Instant) {
         let Some(upload) = self.items.uploads.remove(&hash) else { return };
         let digest: Hash = Sha256::digest(&upload.data).into();
         let verdict = if digest == hash { check_item(&upload.data).map_err(|error| error.0) } else { Err("its SHA-256 is not the announced one") };
@@ -349,7 +473,7 @@ impl ServerCore {
                 let data = Arc::new(upload.data);
                 self.items.insert(hash, Arc::clone(&data));
                 for waiter in upload.waiters {
-                    self.queue_item(waiter, hash, Arc::clone(&data));
+                    self.queue_item(waiter, hash, Arc::clone(&data), now);
                 }
             }
             Err(why) => {

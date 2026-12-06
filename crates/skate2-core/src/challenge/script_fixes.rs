@@ -14,6 +14,11 @@ pub(crate) const SPOT_BATTLE_COUNTDOWN_ENTER: u64 = 0x5170_0D28_7965_7162;
 /// sets the battle's first round up.
 pub(crate) const SPOT_BATTLE_SETUP_ENTER: u64 = 0x8ABF_7CB1_DBB6_F3C4;
 pub(crate) const SPOT_BATTLE_RESET_ENTER: u64 = 0x7706_5C3F_6237_701A;
+/// Its `countdown` `teleporttransitionfinished`, which offline opens the turn player's Press A
+/// dialog (`FrontEnd.OpenPressADialog`), and the `hudcomplete` that dialog's A sends, which
+/// starts the turn's three seconds (`ChallengeTimer.AddHUDCountdownTimer(3.0)`).
+pub(crate) const SPOT_BATTLE_COUNTDOWN_TELEPORTED: u64 = 0xA256_36CB_BBD3_3D97;
+pub(crate) const SPOT_BATTLE_HUD_COMPLETE: u64 = 0x7E01_9FE0_081D_BE72;
 /// Skate 2's Death Race (`r_2_2_dr_ur_02_ol`) `run_heat` trigger entry, which Skate 3's race
 /// graph (`race_shared`) keeps under the same key.
 pub(crate) const DEATH_RACE_TRIGGER_ENTER: u64 = 0x23FF_AF72_EBB4_C8F0;
@@ -130,9 +135,9 @@ function h_skate3_23FFAF72EBB4C8F0(self, message, vars)
 end
 "#;
 
-/// PC port (user request): the host ended a Spot Battle that runs under Infinite Rounds
-/// (`ChallengeSystem::end_infinite_rounds` calls it with the graph's state at the same tick on
-/// every console).
+/// PC port (user request): the host ended a Spot Battle, under Infinite Rounds or not
+/// (`ChallengeSystem::end_by_host` calls it with the graph's state at the same tick on every
+/// console).
 ///
 /// The battle ends where its script ends it, at the `countdown` that would start the next turn
 /// (`CurrentRound` past `NumRounds`, which reads 0 from here). So the turn in play ends first, as
@@ -239,6 +244,171 @@ function pc_spot_battle_restore(self, vars, carry)
 end
 "#;
 
+/// PC port (user request): a Skate 3 1-Up restarted for a player who joins it in play goes on
+/// from the state the 1-Up before it had where its next run was about to be set up
+/// (`runtime::one_up_join`).
+///
+/// `pc_one_up_setup_round` runs the restarted 1-Up's first `setup_round` (through `setupRound`,
+/// the port's wrapper where one is in place) without the state change it asks for, puts the
+/// carried state in place (`pc_one_up_restore`), then goes on to `setup_run`, or to `end_round`
+/// where fewer than two players are left in the 1-Up.
+///
+/// `pc_one_up_restore`: every carried player's letters, elimination, best score and attempt,
+/// the start and wait of the round, the players still in the 1-Up and in the round, the round's
+/// leader and best score, and the next run's player first in the round (`RoundOrderIndex` 1).
+/// A player who joined gets as many letters as the player with the most of the players still in
+/// the 1-Up, so joining late is no advantage, and has a run in the round it joins before the
+/// round comes back to its leader (`carry.InRound` lists it there). A player who left the 1-Up
+/// (`Disconnected`) is left out. Where the leader has left, or fewer than two players of the
+/// round are left, the round starts again at its start with its next run's player first, as the
+/// original starts a round again whose leader left.
+pub(crate) const ONE_UP_JOIN_SOURCE: &str = r#"
+function pc_one_up_setup_round(setupRound, self, message, vars, carry)
+    local changeState = ChangeState
+    ChangeState = function(state)
+    end
+    local ok, problem = pcall(setupRound, self, message, vars)
+    ChangeState = changeState
+    if not ok then
+        error(problem)
+    end
+    pc_one_up_restore(self, vars, carry)
+    if vars.ChallengeOver then
+        ChangeState("end_round")
+    else
+        ChangeState("setup_run")
+    end
+end
+
+function pc_one_up_restore(self, vars, carry)
+    local function present(player)
+        local competitor = vars.Competitor[player]
+        return competitor ~= nil and not competitor.Disconnected
+    end
+    local joined = {}
+    for _, player in ipairs(carry.Joined) do
+        joined[player] = true
+    end
+    local worst = 0
+    for player = 1, vars.NumCompetitors do
+        local row = carry.Players[player]
+        if row ~= nil and not joined[player] and present(player) and not row.Eliminated and row.Letters > worst then
+            worst = row.Letters
+        end
+    end
+    for player = 1, vars.NumCompetitors do
+        local competitor = vars.Competitor[player]
+        local row = carry.Players[player]
+        if present(player) then
+            if joined[player] or row == nil then
+                competitor.NumLetters = worst
+                competitor.Eliminated = false
+                competitor.BestScore = 0
+                competitor.AttemptedChallenge = false
+            else
+                competitor.NumLetters = row.Letters
+                competitor.Eliminated = row.Eliminated
+                competitor.BestScore = row.Best
+                competitor.AttemptedChallenge = row.Attempted
+            end
+        end
+    end
+    local function playing(player)
+        return present(player) and not vars.Competitor[player].Eliminated
+    end
+    local alive = {}
+    for _, player in ipairs(carry.Alive) do
+        if playing(player) then
+            table.insert(alive, player)
+        end
+    end
+    local inRound = {}
+    local leader = nil
+    for _, player in ipairs(carry.InRound) do
+        if playing(player) then
+            table.insert(inRound, player)
+            if player == carry.Leader then
+                leader = player
+            end
+        end
+    end
+    if carry.LeaderLeft or (carry.Leader ~= nil and leader == nil) or table.getn(inRound) < 2 then
+        local first = inRound[1]
+        inRound = {}
+        leader = nil
+        local start = 1
+        for position, player in ipairs(alive) do
+            if player == first then
+                start = position
+            end
+        end
+        for position = start, table.getn(alive) do
+            table.insert(inRound, alive[position])
+        end
+        for position = 1, start - 1 do
+            table.insert(inRound, alive[position])
+        end
+    end
+    if carry.Start >= 1 and carry.Start <= self.StartLocationRotation.Count then
+        vars.CurrentStartIndex = carry.Start
+    end
+    if carry.Wait >= 1 and carry.Wait <= self.WaitLocationRotation.Count then
+        vars.CurrentWaitIndex = carry.Wait
+    end
+    vars.RoundRestarted = carry.Restarted == true
+    vars.NonEliminatedPlayers = alive
+    vars.PlayersInRound = inRound
+    vars.RoundOrderIndex = 1
+    vars.RoundStartPlayerIndex = inRound[1] or -1
+    if leader ~= nil then
+        vars.RoundHasLeader = true
+        vars.RoundLeaderPlayerIndex = leader
+        vars.RoundBestScore = carry.LeaderScore
+    else
+        vars.RoundHasLeader = false
+        vars.RoundLeaderPlayerIndex = -1
+        vars.RoundBestScore = 0
+    end
+    vars.RoundOver = false
+    vars.ChallengeOver = table.getn(alive) < 2 or table.getn(inRound) < 2
+    vars.CalculateScores(self, vars)
+    vars.UpdateLeaderboardHUD(self, vars)
+end
+"#;
+
+/// PC port (user request): the first turn of a Spot Battle that Party Play's Instant Restart
+/// restarted (`ChallengeSystem::instant_restart`).
+///
+/// `pc_instant_countdown` runs the battle's `countdown` `teleporttransitionfinished` without the
+/// Press A dialog it opens offline, then at once the `hudcomplete` that dialog's A would send,
+/// whose countdown takes two seconds in place of three: the HUD counts 2, 1.
+pub(crate) const INSTANT_SOURCE: &str = r#"
+function pc_instant_countdown(teleported, hudComplete, self, message, vars)
+    local openPressADialog = FrontEnd.OpenPressADialog
+    local opened = false
+    FrontEnd.OpenPressADialog = function(playerTurn, round)
+        opened = true
+    end
+    local ok, problem = pcall(teleported, self, message, vars)
+    FrontEnd.OpenPressADialog = openPressADialog
+    if not ok then
+        error(problem)
+    end
+    if not opened then
+        return
+    end
+    local addTimer = ChallengeTimer.AddHUDCountdownTimer
+    ChallengeTimer.AddHUDCountdownTimer = function(seconds)
+        return addTimer(2.0)
+    end
+    ok, problem = pcall(hudComplete, self, message, vars)
+    ChallengeTimer.AddHUDCountdownTimer = addTimer
+    if not ok then
+        error(problem)
+    end
+end
+"#;
+
 /// S.K.A.T.E.'s and 1-Up's `check_players` `stateenter`, which every challenge of the type
 /// shares, each with its `global` `playerdisconnected`.
 pub(crate) const SKATE_CHECK_PLAYERS: u64 = 0x330B_4986_37FF_1BE1;
@@ -252,6 +422,11 @@ pub(crate) const SKATE3_ONE_UP_END_RUN_TIMER: u64 = 0x8279_8540_E62D_81B7;
 /// Skate 3's own 1-Up graph's `setup_round` `stateenter` (its `3A771A0DE883277C`), under the key
 /// a linked Skate 3 data folder's graph joins with (`skate3/1up/3a771a0de883277c`).
 pub(crate) const SKATE3_ONE_UP_SETUP_ROUND: u64 = 0xC00A_2C12_93F4_FB42;
+/// Its `setup_run` `stateenter` (`CDDBC4FEB37B7AB5`, `skate3/1up/cddbc4feb37b7ab5`), which sets
+/// the next run up, and its `nis_overview` `stateenter` (`05E32F9BB8DEF2DD`,
+/// `skate3/1up/05e32f9bb8def2dd`), which starts the intro presentation.
+pub(crate) const SKATE3_ONE_UP_SETUP_RUN: u64 = 0x7FC4_355E_B976_5223;
+pub(crate) const SKATE3_ONE_UP_NIS_OVERVIEW: u64 = 0xF846_03C3_9214_FCEC;
 
 /// PC port: the handlers every game runs through `h_fix_<key>` of [`FIXES_SOURCE`], each with
 /// the other shipped handler its wrapper calls (itself where it calls no other).
@@ -557,11 +732,161 @@ mod tests {
         assert_eq!(state, "round 1 played 0 order 1 2 3 ranks 1 2 3 scores 0/1 0/2 0/3 vote -1 by -1 new round |");
     }
 
+    /// A restarted 1-Up's first `setup_round` over stand-ins: four players (the fourth gone
+    /// where `gone`), the 1-Up as `setup_challenge` leaves it, a `setup_round` that turns to the
+    /// next start and copies the players still in it to the round, then the carried state. The
+    /// state it asked for and its vars.
+    fn one_up_restored(carry: &str, gone: bool) -> (Option<String>, String) {
+        use super::super::lua::{Lua, Value};
+        let mut lua = Lua::<()>::new();
+        let stubs = format!(
+            "function ChangeState(state) changed = state end
+             function h_round(self, message, vars)
+                 vars.CurrentStartIndex = vars.CurrentStartIndex + 1
+                 vars.CurrentWaitIndex = vars.CurrentWaitIndex + 1
+                 vars.PlayersInRound = {{}}
+                 for i = 1, table.getn(vars.NonEliminatedPlayers) do vars.PlayersInRound[i] = vars.NonEliminatedPlayers[i] end
+                 vars.RoundOrderIndex = 1
+                 vars.RoundHasLeader = false
+                 vars.RoundBestScore = 0
+                 ChangeState('setup_run')
+             end
+             local function competitor(id, gone)
+                 return {{ ID = id, NumLetters = gone and 3 or 0, Eliminated = gone, Disconnected = gone, BestScore = 0, AttemptedChallenge = false }}
+             end
+             data = {{ Name = '1up', StartLocationRotation = {{ Count = 3 }}, WaitLocationRotation = {{ Count = 3 }} }}
+             vars = {{ NumCompetitors = 4, Competitor = {{ competitor(0, false), competitor(1, false), competitor(2, false), competitor(3, {gone}) }},
+                      NonEliminatedPlayers = {{ 1, 2, 3 }}, CurrentStartIndex = 0, CurrentWaitIndex = 0, RoundRestarted = false,
+                      CalculateScores = function(self, vars) vars.Scored = true end,
+                      UpdateLeaderboardHUD = function(self, vars) vars.Shown = true end }}
+             if not {gone} then table.insert(vars.NonEliminatedPlayers, 4) end
+             carry = {{ {carry} }}"
+        );
+        let setup = lua.load_source(stubs.as_bytes(), "stubs").expect("stubs compile");
+        lua.call(&mut (), &setup, &[]).expect("stubs run");
+        let main = lua.load_source(ONE_UP_JOIN_SOURCE.as_bytes(), "one_up_join").expect("the join compiles");
+        lua.call(&mut (), &main, &[]).expect("the join defines itself");
+        let (data, vars, carry) = (lua.get_global("data"), lua.get_global("vars"), lua.get_global("carry"));
+        let message = Value::Table(lua.create_table());
+        let (wrapper, handler) = (lua.get_global("pc_one_up_setup_round"), lua.get_global("h_round"));
+        lua.call(&mut (), &wrapper, &[handler, data, message, vars, carry]).expect("setup_round runs");
+        let changed = match lua.get_global("changed") {
+            Value::Nil => None,
+            state => Some(lua.display(&state)),
+        };
+        let summary = lua
+            .load_source(
+                b"local v = vars
+                  local function list(t) local text = '' for i = 1, table.getn(t) do text = text .. ' ' .. t[i] end return text end
+                  local text = 'start ' .. v.CurrentStartIndex .. ' wait ' .. v.CurrentWaitIndex .. ' letters'
+                  for i = 1, v.NumCompetitors do
+                      local c = v.Competitor[i]
+                      text = text .. ' ' .. c.NumLetters .. (c.Eliminated and 'x' or '') .. (c.BestScore > 0 and ('/' .. c.BestScore) or '')
+                  end
+                  text = text .. ' | alive' .. list(v.NonEliminatedPlayers) .. ' | round' .. list(v.PlayersInRound) .. ' next ' .. v.RoundOrderIndex
+                  if v.RoundHasLeader then text = text .. ' | leader ' .. v.RoundLeaderPlayerIndex .. ' on ' .. v.RoundBestScore else text = text .. ' | no leader' end
+                  if v.ChallengeOver then text = text .. ' | over' end
+                  if v.RoundRestarted then text = text .. ' | restarted' end
+                  if not (v.Scored and v.Shown) then text = text .. ' | board not updated' end
+                  summary = text",
+                "summary",
+            )
+            .expect("the summary compiles");
+        lua.call(&mut (), &summary, &[]).expect("the summary runs");
+        (changed, lua.display(&lua.get_global("summary")).trim().to_owned())
+    }
+
+    /// Players 1 to 3 played the 1-Up's second round: 1 leads on 5000, 2 has a letter and 3 two
+    /// and the next run; player 4 joined. The joiner gets two letters, the most of the players
+    /// still in the 1-Up, and runs after 3 and 2, before the round comes back to its leader.
+    #[test]
+    fn a_restarted_one_up_goes_on_from_its_state_with_the_joiner_on_the_worst_letters() {
+        let players = "Players = { { Letters = 0, Eliminated = false, Best = 5000, Attempted = true }, { Letters = 1, Eliminated = false, Best = 4000, Attempted = true }, { Letters = 2, Eliminated = false, Best = 300, Attempted = true } }";
+        let (changed, state) = one_up_restored(
+            &format!("Start = 2, Wait = 2, Restarted = false, {players}, Alive = {{ 1, 2, 3, 4 }}, InRound = {{ 3, 2, 4, 1 }}, Joined = {{ 4 }}, Leader = 1, LeaderScore = 5000, LeaderLeft = false"),
+            false,
+        );
+        assert_eq!(changed.as_deref(), Some("setup_run"));
+        assert_eq!(state, "start 2 wait 2 letters 0/5000 1/4000 2/300 2 | alive 1 2 3 4 | round 3 2 4 1 next 1 | leader 1 on 5000");
+    }
+
+    /// An eliminated player's letters are not the joiner's: the joiner gets the most of the
+    /// players still in the 1-Up.
+    #[test]
+    fn a_joiner_gets_no_eliminated_player_s_letters() {
+        let players = "Players = { { Letters = 0, Eliminated = false, Best = 0, Attempted = false }, { Letters = 3, Eliminated = true, Best = 0, Attempted = true }, { Letters = 1, Eliminated = false, Best = 0, Attempted = true } }";
+        let (changed, state) = one_up_restored(&format!("Start = 3, Wait = 3, Restarted = true, {players}, Alive = {{ 1, 3, 4 }}, InRound = {{ 1, 3, 4 }}, Joined = {{ 4 }}, LeaderLeft = false"), false);
+        assert_eq!(changed.as_deref(), Some("setup_run"));
+        assert_eq!(state, "start 3 wait 3 letters 0 3x 1 1 | alive 1 3 4 | round 1 3 4 next 1 | no leader | restarted");
+    }
+
+    /// The round's leader left before the restart: the round starts again at its start with
+    /// every player still in the 1-Up, its next run's player first.
+    #[test]
+    fn a_round_whose_leader_left_starts_again() {
+        let players = "Players = { { Letters = 1, Eliminated = false, Best = 0, Attempted = true }, { Letters = 2, Eliminated = false, Best = 0, Attempted = true }, { Letters = 0, Eliminated = false, Best = 0, Attempted = true } }";
+        let (changed, state) = one_up_restored(&format!("Start = 1, Wait = 1, Restarted = false, {players}, Alive = {{ 1, 2, 3, 4 }}, InRound = {{ 2, 4 }}, Joined = {{ 4 }}, LeaderLeft = true"), false);
+        assert_eq!(changed.as_deref(), Some("setup_run"));
+        assert_eq!(state, "start 1 wait 1 letters 1 2 0 2 | alive 1 2 3 4 | round 2 3 4 1 next 1 | no leader");
+    }
+
+    /// A player who left the restarted 1-Up is in neither list; with one player left the 1-Up is
+    /// over.
+    #[test]
+    fn a_player_who_left_is_left_out_and_one_player_left_ends_the_one_up() {
+        let players = "Players = { { Letters = 2, Eliminated = false, Best = 0, Attempted = true }, { Letters = 3, Eliminated = true, Best = 0, Attempted = true }, { Letters = 3, Eliminated = true, Best = 0, Attempted = true }, { Letters = 1, Eliminated = false, Best = 0, Attempted = true } }";
+        let (changed, state) = one_up_restored(&format!("Start = 2, Wait = 2, Restarted = false, {players}, Alive = {{ 1, 4 }}, InRound = {{ 4, 1 }}, Joined = {{}}, Leader = 1, LeaderScore = 900, LeaderLeft = false"), true);
+        assert_eq!(changed.as_deref(), Some("end_round"));
+        assert_eq!(state, "start 2 wait 2 letters 2 3x 3x 3x | alive 1 | round 1 next 1 | no leader | over");
+    }
+
     #[test]
     fn the_host_s_end_waits_for_the_first_turn() {
         for state in ["setup", "reset", "nis_flythrough", "wait_for_players", "countdown"] {
             assert_eq!(end_spot_battle(state, "MainTimerID = 0, CountdownTimerID = 0"), (false, None, String::new(), String::new()), "{state}");
         }
+    }
+
+    /// Party Play's Instant Restart over stand-ins for the battle's `teleporttransitionfinished`
+    /// (offline, the turn player's Press A dialog; none where the battle has finished) and
+    /// `hudcomplete` (its three seconds): the dialogs opened and the countdown's seconds, first
+    /// through `pc_instant_countdown`, then through the natives as they are after it.
+    fn instant_countdown(finished: bool) -> [i32; 4] {
+        use super::super::lua::{Lua, Value};
+        let mut lua = Lua::<()>::new();
+        let stubs = format!(
+            "opened, seconds = 0, 0
+             FrontEnd = {{ OpenPressADialog = function(player, round) opened = opened + 1 end }}
+             ChallengeTimer = {{ AddHUDCountdownTimer = function(s) seconds = s return 5 end }}
+             function teleported(self, message, vars)
+                 if vars.Finished then return end
+                 FrontEnd.OpenPressADialog(vars.ActivePlayerID, vars.CurrentRound)
+             end
+             function hudComplete(self, message, vars)
+                 vars.CountdownTimerID = ChallengeTimer.AddHUDCountdownTimer(3.0)
+             end
+             data = {{}}
+             vars = {{ ActivePlayerID = 1, CurrentRound = 1, Finished = {finished} }}"
+        );
+        let setup = lua.load_source(stubs.as_bytes(), "stubs").expect("stubs compile");
+        lua.call(&mut (), &setup, &[]).expect("stubs run");
+        let main = lua.load_source(INSTANT_SOURCE.as_bytes(), "instant_countdown").expect("the countdown compiles");
+        lua.call(&mut (), &main, &[]).expect("the countdown defines itself");
+        let function = lua.get_global("pc_instant_countdown");
+        let args = [lua.get_global("teleported"), lua.get_global("hudComplete"), lua.get_global("data"), Value::Table(lua.create_table()), lua.get_global("vars")];
+        lua.call(&mut (), &function, &args).expect("the countdown runs");
+        #[expect(clippy::cast_possible_truncation, reason = "small whole numbers")]
+        let number = |lua: &Lua<()>, name: &str| if let Value::Number(n) = lua.get_global(name) { n as i32 } else { -1 };
+        let instant = [number(&lua, "opened"), number(&lua, "seconds")];
+        let after = lua.load_source(b"FrontEnd.OpenPressADialog(2, 1) ChallengeTimer.AddHUDCountdownTimer(3.0)", "after").expect("compiles");
+        lua.call(&mut (), &after, &[]).expect("the natives run");
+        [instant[0], instant[1], number(&lua, "opened"), number(&lua, "seconds")]
+    }
+
+    #[test]
+    fn an_instant_restart_s_first_turn_counts_two_seconds_with_no_press_a() {
+        assert_eq!(instant_countdown(false), [0, 2, 1, 3], "no dialog and two seconds; the natives as they were after");
+        assert_eq!(instant_countdown(true), [0, 0, 1, 3], "a battle that opens no dialog starts no countdown");
     }
 
     /// The shipped handler under stand-ins for its natives: an online round of four followers

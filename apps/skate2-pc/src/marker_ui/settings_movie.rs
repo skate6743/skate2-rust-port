@@ -457,6 +457,7 @@ fn options_row(assets: &Assets, state: &Snapshot, row: Row) -> RenderResult<Edit
             Row::OffboardYAxis => if state.invert_y { "ID_GAMESETTINGS_AXIS_NORMAL" } else { "ID_GAMESETTINGS_AXIS_INVERTED" },
             Row::Vibration => on_off(state.vibration),
             Row::PollingRate => state.sticks.polling.label(),
+            Row::BackgroundInput => on_off(state.sticks.background_input),
             Row::PhysicsMode => state.modes.physics.label(),
             Row::Difficulty => state.modes.difficulty.label(),
             Row::Weather => state.modes.weather.label(),
@@ -871,7 +872,8 @@ mod tests {
     }
 
     /// PC port: Control Settings ends with the Trigger Threshold's knob, its percent after its
-    /// title, and the Polling & Delay page's row; that page holds the Polling Rate's selector and
+    /// title, the Take Input on Window Focus Loss toggle and the Polling & Delay page's row; that
+    /// page holds the Polling Rate's selector and
     /// the Input Delay's knob, its milliseconds after its title. Every title is in glyphs its
     /// font has and within its field.
     #[test]
@@ -923,12 +925,12 @@ mod tests {
         movie.update(&assets, state, None).unwrap();
         tick(&mut movie, &mut main, &assets, 30);
         let last = state.rows().len() - 1;
-        assert_eq!(state.rows()[last - 1..], [Row::TriggerThreshold, Row::PollingDelay]);
+        assert_eq!(state.rows()[last - 2..], [Row::TriggerThreshold, Row::BackgroundInput, Row::PollingDelay]);
         for selected in [0, last] {
             state.selected = selected;
             movie.update(&assets, state, None).unwrap();
             tick(&mut movie, &mut main, &assets, 30);
-            let knob = movie.root.named(&[&format!("mItem{}", last - 1)]).unwrap();
+            let knob = movie.root.named(&[&format!("mItem{}", last - 2)]).unwrap();
             assert_eq!(knob.asset, 16);
             assert_eq!(mapped(knob.named(&["mTitle", "TEXTLABEL"]).unwrap(), &assets), "Trigger Threshold 20%");
         }

@@ -1,8 +1,8 @@
-Added new Challenge Options menu, which lets the host change attributes depending on gamemode (Spot Battle has Infinite Rounds option, and 1-Ups have a Round Locker option)
-Joining a Spot Battle in progress now puts you straight into the challenge on next round instead of having to wait for whole challenge to end
-Disconnect thresholds have been changed hopefully fixing some issues people were having
-Added new Delay options to Controller Settings for those who preferred a bit of input delay from RPCS3
-Parity fixes for Skate 3 physics, which should make some manuals feel better
-Custom songs can now be added to ingame playlist by pressing X in the Music Player
-Fixed props spawning and "Freeskate Here" option at DLC maps
-Fixed loads of crashes
+Added Clean/Sketchy indicators for Skate 3 physics mode
+Added an Enter Challenge button to join back after leaving one
+Added board scraping sounds
+1-Ups can now be joined in progress
+Fixed LOD bugs in Skate 3 Party Play challenges
+LB+B hotkey can be used to instantly restart a Party Play challenge
+Control Settings now has an option to take input without being tabbed into game window
+Pressing Y in Lobby Browser shows players in the lobby

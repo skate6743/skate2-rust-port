@@ -1521,10 +1521,10 @@ impl CareerSession {
         self.system.post(Event::Challenge(Message::new("cMsgPlayerDisconnected", vec![("PlayerIndex", crate::challenge::system::Field::Number(index))])));
     }
 
-    /// PC port: the host's end of an infinite Spot Battle, at this tick on every console
-    /// (`ChallengeSystem::end_infinite_rounds`); false while the battle cannot take it yet.
+    /// PC port: the host's end of a Spot Battle, at this tick on every console
+    /// (`ChallengeSystem::end_by_host`); false while the battle cannot take it yet.
     pub(super) fn online_host_ended(&mut self) -> bool {
-        self.system.end_infinite_rounds()
+        self.system.end_by_host()
     }
 
     /// The Party Play back end's selection.
@@ -2176,6 +2176,29 @@ impl<T, C> SelectedLiveSession<T, C> {
         if let Some(career) = self.career.as_mut() {
             career.system.restart_main_challenge(0, false);
         }
+    }
+
+    /// PC port (user request): Party Play's Instant Restart, LB+B in a Spot Battle
+    /// (`ChallengeSystem::instant_restart`). A Press A dialog of the turn it ends goes with it.
+    pub(crate) fn career_instant_restart(&mut self) {
+        if !self.career_instant_restart_offered() {
+            return;
+        }
+        if let Some(career) = self.career.as_mut()
+            && career.system.instant_restart()
+        {
+            career.hud.press_a = None;
+        }
+    }
+
+    /// PC port (user request): whether LB's quick menu offers Instant Restart: a Party Play Spot
+    /// Battle that takes a restart now.
+    #[must_use]
+    pub(crate) fn career_instant_restart_offered(&self) -> bool {
+        self.online.game.is_none()
+            && self.career.as_ref().is_some_and(|career| {
+                career.system.world().game_mode == crate::challenge::players::GM_PARTY_PLAY && career.system.instant_restartable()
+            })
     }
 
     /// Whether `FrontEndState_PressA`'s dialog is open.

@@ -16,10 +16,10 @@ the netcode and the Lobby Browser are the port's own.
   absent for the build's default, which the game writes back as empty). Main
   menu > Online signs in; the Online options then offer Edit Nickname (the port's addition: the
   nickname prompt again, and a new nickname signs in again under it), Freeskate, Unranked (Quick
-  Match or Custom Match), the offline Skate.Reel/Create-a-Spot rows and the Lobby Browser (the
-  port's addition, [below](#the-lobby-browser)). The native Ranked Match, Ranked Leaderboards
-  and skate.profile Online rows are left out, and the board behind the rows is drawn two rows
-  shorter.
+  Match or Custom Match), the offline Skate.Reel/Create-a-Spot rows, the Lobby Browser and Join
+  By Code (the port's additions, [below](#the-lobby-browser) and [below](#join-by-code)). The
+  native Ranked Match, Ranked Leaderboards and skate.profile Online rows are left out, and the
+  board behind the rows is drawn one row shorter.
 - **The default server** is compiled in: build the release with
   `SKATE2_DEFAULT_SERVER=<host:port>` (e.g. the VPS's address), or put that `host:port` in
   `release-server.txt` (ignored by git) for `build-release.bat` and `build-release.sh` to read,
@@ -94,10 +94,18 @@ game's state:
   members whose game version is the asker's, at the challenge a location change is taking them
   to and one the asker's build has (`Content`), with no matchmaking-shadowbanned member (and none
   to a matchmaking-shadowbanned asker), those with room first, then the fuller, then the older, at most 64
-  (`protocol::MAX_LOBBIES`): each game's id, challenge type and key, players, most players and
-  phase. `JoinLobby` joins a game the list would still show and that has room, as matchmaking
+  (`protocol::MAX_LOBBIES`): each game's id, challenge type and key, players, most players,
+  phase and its members' nicknames in slot order (protocol 19). `JoinLobby` joins a game the list would still show and that has room, as matchmaking
   does (`GameJoined`); otherwise `PlayNowResult` says `FULL` or `NO_MATCH` (ended, private,
   another version's, or hidden from the asker).
+- **Lobby codes** (PC port addition, protocol 19): every game gets a six-digit code when it is
+  made (100000 to 999999, no two games alike), which its host alone hears (`LobbyCode`, after
+  `GameJoined` and after each `HostChanged` that makes a member the host). `JoinByCode` joins
+  the game with that code, a private one too, as matchmaking does; otherwise `PlayNowResult`
+  says `NO_MATCH` (no such game, or one hidden from the asker as the list hides it), `FULL`,
+  `REFUSED` (another version's, ranked, or a challenge the asker's build lacks), `BUSY` (a
+  freeskate activity plays) or `TOO_MANY_TRIES` (5 codes in a row from an address, then one
+  every 5 seconds). See `docs/evidence/lobby-codes-2026-12-06.md`.
 - **Sign-in**: a connection's first message must be its `Hello`, on the reliable channel, with a
   nickname the game's prompt makes (`protocol::valid_nickname`: 1 to 16 letters, digits, spaces,
   `-`, `_` or `'`, at least one a letter or digit, no space at either end) and that holds no word
@@ -216,7 +224,8 @@ game's state:
   challenge as a leave of the game would (its barriers, completion and result no longer wait
   for it, and the board leaves it out), but it stays a member: `ChallengeLeave` tells every
   member, and it waits in lobby skate apart from the challenge until the lobby reset. One from a
-  member not playing the challenge is ignored, as are its later barriers and facts.
+  member not playing the challenge is ignored, as are its later barriers and facts. In a Spot
+  Battle the member can ask to play it again (`EnterChallenge`, protocol 18, below).
 - **Out-of-sync removal** (PC port addition, S.K.A.T.E. only): `Stalled` (protocol 15) reports
   that a participant's round has waited four seconds at a challenge tick for another
   participant's facts. Once every other participant, at least two, has reported the same
@@ -241,13 +250,18 @@ game's state:
   (`leave::KICKED_FOR_HOST_REQUEST`). One that arrives after its sender left the game is ignored.
 - **Challenge options** (PC port addition, protocol 17): the host sets them in lobby skate
   (`GameRequest(SET_CHALLENGE_OPTION)`, told to every member and to later joiners as
-  `ChallengeOption`). A Spot Battle's Infinite Rounds lifts its last round; the host ends such a
-  battle with `GameRequest(END_CHALLENGE)` (`ChallengeEnded` to every member, then the
-  participants' facts carry it to one tick, `FactsNotes::ended`). See
+  `ChallengeOption`). A Spot Battle's Infinite Rounds lifts its last round. See
   `docs/evidence/spot-battle-infinite-rounds-2026-11-22.md`. A 1-Up's Round Lock
   (`option::ROUND_LOCK`, the setting a round's number or 0) starts every round at one of the
   1-Up's round starts; it goes when the game's challenge changes. See
   `docs/evidence/one-up-round-lock-2026-11-23.md`.
+- **End Challenge** (PC port addition; every challenge type since protocol 18): the host ends
+  the challenge in play with `GameRequest(END_CHALLENGE)`, from its load until every participant
+  has completed it, once per challenge. A Spot Battle in play gets `ChallengeEnded` to every
+  member, then the participants' facts carry it to one tick (`FactsNotes::ended`) and the battle
+  ends as its last round's end does. Any other type, and a challenge still loading, gets
+  `ChallengeEnded` then `GameReset(LOBBY_SKATE)` at once. See
+  `docs/evidence/end-challenge-any-type-2026-12-05.md`.
 - **Joining a Spot Battle in play** (PC port addition, protocol 17): a member who joins one, or
   whose skater was not in the game's world at its start, plays it from its next turn, where the
   original left such a member in the pre-game lobby until the challenge's end. The participants
@@ -255,7 +269,17 @@ game's state:
   battle's state (`Carry`), and the server loads the battle again, a new challenge of the game,
   for its participants and the waiting members, with that state for all (`ChallengeCarry`
   ahead of `GameReset(LoadChallenge)`). A member who left the battle (Leave Challenge, or taken
-  out of it) waits for its end. See `docs/evidence/spot-battle-joining-2026-11-22.md`.
+  out of it) stays out of those loads and waits for its end, unless it asks to play again:
+  `EnterChallenge` (protocol 18) from such a member, while the battle loads or plays and has not
+  ended, makes it a waiting member as a joiner is. See
+  `docs/evidence/spot-battle-joining-2026-11-22.md` and
+  `docs/evidence/spot-battle-enter-challenge-2026-12-05.md`.
+- **Joining a 1-Up in play** (PC port addition, protocol 19): Skate 3's 1-Ups take joiners the
+  same way, at the next run's setup (`setup_run`). The restarted 1-Up skips its intro and goes on
+  at the same round with every player's letters; a joiner gets the most letters an alive player
+  has and runs before the round's leader. A participant who leaves during it, or another player
+  from the same address, waits for its end. A team 1-Up takes no joiner. See
+  `docs/evidence/one-up-joining-2026-12-06.md`.
 - **Freeskate activities** (the original's game host peer held their proposals): a
   `GameProposal(Propose)` in an online free skate's lobby skate, with no change of location
   counting down, no other proposal open and at least two members in the game's world, the
@@ -317,8 +341,20 @@ stretched under the title strip for the list
   attempting to join no longer exists.", and another failure or no answer within 10 seconds
   "Unable to join game session. Please try again."; OK closes the notice and asks for the list
   again.
+- **Y** opens "Players" over the list: the selected game's players' nicknames, one a line in slot
+  order, on sk8popup with OK, as Max Out Save's result shows; A or B closes it. While the list
+  has a game, the button help reads B Back, A Join, Y Details and X Refresh.
 - **B** returns to the Online options on the Lobby Browser row. A lost connection closes the
   browser and the Online options show its notice.
+
+## Join By Code
+
+The port's last Online options row, enabled while signed in: a popup like the nickname prompt
+that types only digits, six at most. Enter sends the code (`JoinByCode`) under "Joining the
+lobby..." until the game is joined or a notice says why not; Enter with fewer than six digits, or
+a code starting with 0, says so in the popup; Esc closes it. The host's online hub menu ends with
+the game's code (`Code: 123456`), which does nothing when pressed; a ranked game shows none. See
+`docs/evidence/lobby-codes-2026-12-06.md`.
 
 ## Builds and encryption
 
@@ -756,8 +792,9 @@ to the lobby:
   (Match Setup and Change Location over the hub in their host states, Session Access, and in a
   challenge game Challenge Options with the challenge type's settings: a Spot Battle's Infinite
   Rounds, and a 1-Up's Round Lock, whose popup lists Off and each of the 1-Up's rounds), End
-  Challenge at the top of the host's menu while a battle without a last round
-  plays, with its own confirmation (PC port additions);
+  Challenge at the top of the host's menu while any challenge plays, from its load until every
+  participant has completed it, with its own confirmation, and the game's lobby code at the
+  bottom of the host's menu (PC port additions);
   Start Challenge only in a challenge lobby with another player, outside a challenge and a
   change. The original closes Host Options while a game is on and offers Kick Player only with
   no challenge on; the port keeps both open to the host while a challenge runs (PC port
@@ -946,6 +983,11 @@ to the lobby:
   again and read the same line. The leave also ends the challenge's mission music as an
   abandoned challenge does (`QuitChallenge`) and resets what the challenge gave the players'
   scoring, as the next lobby reset's `ResetPlayers` would.
+- **Enter Challenge** (PC port addition): while a Spot Battle the local player left still plays,
+  the pre-game lobby's Start menu lists Enter Challenge as its first row. A sends
+  `EnterChallenge`, logs "You will enter the challenge at its next turn." and the player plays
+  from the battle's next turn, which loads the battle again with them in it. See
+  `docs/evidence/spot-battle-enter-challenge-2026-12-05.md`.
 - **A round's end** (a lobby reset or Leave Challenge): the challenge system's game unload shuts
   its activities down, then the HUD manager's update runs over the deleted groups, so every
   component they bound hides (S.K.A.T.E.'s trick list, the timers, the challenge's leaderboard)

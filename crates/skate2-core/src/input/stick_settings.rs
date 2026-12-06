@@ -129,8 +129,8 @@ impl Polling {
     }
 }
 
-/// Both sticks' settings, the triggers' threshold, the input delay and the polling rate, which
-/// `controller_config.json` keeps.
+/// Both sticks' settings, the triggers' threshold, the input delay, the polling rate and whether
+/// the pads play the game while its window has no focus, which `controller_config.json` keeps.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ControllerSettings {
     pub left: StickSettings,
@@ -141,6 +141,9 @@ pub struct ControllerSettings {
     pub input_delay: u8,
     /// When each tick's poll reads the pads.
     pub polling: Polling,
+    /// Take Input on Window Focus Loss: the pads play the game, and its rumble reaches them, while
+    /// another window has the focus. The keyboard never reaches an unfocused window.
+    pub background_input: bool,
 }
 
 impl Default for ControllerSettings {
@@ -151,8 +154,14 @@ impl Default for ControllerSettings {
 
 impl ControllerSettings {
     /// A pad's sample as the pad reported it.
-    pub const VANILLA: Self =
-        Self { left: StickSettings::VANILLA, right: StickSettings::VANILLA, trigger_threshold: 0, input_delay: 0, polling: Polling::Vanilla };
+    pub const VANILLA: Self = Self {
+        left: StickSettings::VANILLA,
+        right: StickSettings::VANILLA,
+        trigger_threshold: 0,
+        input_delay: 0,
+        polling: Polling::Vanilla,
+        background_input: true,
+    };
     /// The settings without saved ones: the sticks vanilla, the triggers past their default
     /// threshold.
     pub const DEFAULT: Self = Self { trigger_threshold: DEFAULT_TRIGGER_THRESHOLD, ..Self::VANILLA };

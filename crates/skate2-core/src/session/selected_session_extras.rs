@@ -336,6 +336,9 @@ impl<T, C> SelectedLiveSession<T, C> {
         if self.main_menu.as_ref().is_some_and(crate::ui::main_menu::Controller::nickname_prompt_open) {
             return true;
         }
+        if self.main_menu.as_ref().is_some_and(crate::ui::main_menu::Controller::code_prompt_open) {
+            return true;
+        }
         self.main_menu
             .as_ref()
             .and_then(|m| m.extras.as_ref())
@@ -368,6 +371,12 @@ impl<T, C> SelectedLiveSession<T, C> {
         if let Some(menu)=self.main_menu.as_mut()
             && menu.nickname_prompt_open()
             && let Some(prompt)=menu.nickname_prompt.as_mut() {
+            prompt.input(input);
+            return;
+        }
+        if let Some(menu)=self.main_menu.as_mut()
+            && menu.code_prompt_open()
+            && let Some(prompt)=menu.code_prompt.as_mut() {
             prompt.input(input);
             return;
         }

@@ -760,7 +760,7 @@ impl MarkerUi {
             if loaded {self.textures.extend(renderer.upload_ui_textures(self.assets.textures.get(&key).into_iter())?);}
         }
         self.resolve_footage_textures(renderer)?;
-        self.menu_dim=frame.name_prompt.is_some()||frame.nickname_prompt.is_some()||frame.online_match.is_some()||frame.lobby_browser.is_some();
+        self.menu_dim=frame.name_prompt.is_some()||frame.nickname_prompt.is_some()||frame.code_prompt.is_some()||frame.online_match.is_some()||frame.lobby_browser.is_some();
         self.sync_dimmer()?;
         let main=self.main.as_mut().expect("main movie created");
         let pending=main.pending();
@@ -794,8 +794,13 @@ impl MarkerUi {
             let error=prompt.error.as_deref().unwrap_or("");
             ("#Online Nickname".to_owned(),
                 format!("#Please enter a nickname for online play:\n\n{field}\n\n{error}"),0)
+        })).or_else(|| frame.code_prompt.as_ref().map(|prompt| {
+            let mut field=prompt.text.clone();field.insert(prompt.cursor,'|');
+            let error=prompt.error.as_deref().unwrap_or("");
+            ("#Join By Code".to_owned(),
+                format!("#Enter the 6 digit lobby code a friend gave you:\n\n{field}\n\n{error}"),0)
         }));
-        let name_buttons:Vec<String>=if frame.name_prompt.is_none()&&frame.nickname_prompt.is_some() {
+        let name_buttons:Vec<String>=if frame.name_prompt.is_none()&&(frame.nickname_prompt.is_some()||frame.code_prompt.is_some()) {
             vec!["#Enter: Confirm".into(),"#Esc: Cancel".into()]
         } else {vec!["#Enter: Confirm".into()]};
         self.name_popup.update(&self.assets,name_dialog.as_ref(),Some(&name_buttons))?;
@@ -1305,11 +1310,12 @@ impl MarkerUi {
                 }
             }
         }
-        // An online game's B Spectate takes the options row the career's Contacts has (PC port
-        // addition).
+        // An online game's B Spectate, or Party Play's B Instant Restart, takes the options row
+        // the career's Contacts has (PC port addition); Party Play's menu opens for it alone.
+        let b_row = quick_menu_b_row(&facts);
         let context = HudContext {
-            can_show_marker: facts.permissions.is_some(),
-            can_show_options: self.can_show_phone_options || facts.spectate,
+            can_show_marker: facts.permissions.is_some() || facts.instant_restart,
+            can_show_options: self.can_show_phone_options || b_row.is_some(),
             marker: facts.permissions,
         };
         let mut commands = Vec::new();
@@ -1334,8 +1340,8 @@ impl MarkerUi {
                 &mut commands,
             );
         }
-        // The Spectate row comes or goes while the menu is up: the menu takes its layout anew.
-        if self.hud.active() && facts.spectate != self.previous.spectate {
+        // The B row comes, goes or changes while the menu is up: the menu takes its layout anew.
+        if self.hud.active() && b_row != quick_menu_b_row(&self.previous) {
             commands.push(HudCommand::SetScreenState(if context.can_show_options {
                 ScreenState::MaximizedWithOptions
             } else {
@@ -1359,7 +1365,7 @@ impl MarkerUi {
         for command in commands {
             match command {
                 HudCommand::SetScreenState(state) => {
-                    self.set_state(state, facts.permissions.unwrap_or_default(), facts.spectate && !self.can_show_phone_options)?
+                    self.set_state(state, facts.permissions.unwrap_or_default(), if self.can_show_phone_options { None } else { b_row })?
                 }
                 HudCommand::CentralHudForceOutro=>self.central.force_outro(&self.assets)?,
                 // Frontend audio is retained by its respective movie owner.
@@ -2497,7 +2503,7 @@ impl MarkerUi {
         &mut self,
         state: ScreenState,
         permissions: MarkerPermissions,
-        spectate: bool,
+        b_row: Option<&str>,
     ) -> RenderResult<()> {
         let minimized = self.data.minimized_menu(self.alert_facts);
         let quick = self.root.named(&["mcQuickMenu"])?;
@@ -2514,9 +2520,9 @@ impl MarkerUi {
                         "main2"
                     },
                 )?;
-                self.refresh(permissions, spectate)?;
+                self.refresh(permissions, b_row)?;
             }
-            ScreenState::RefreshMarkerPermissions => self.refresh(permissions, spectate)?,
+            ScreenState::RefreshMarkerPermissions => self.refresh(permissions, b_row)?,
             ScreenState::TrySetMarker => quick
                 .named(&["mQuickOpen", "mTextHelp1"])?
                 .goto(&self.assets, "pulse")?,
@@ -2524,10 +2530,10 @@ impl MarkerUi {
         }
         Ok(())
     }
-    /// The quick menu's rows; with `spectate`, the options row is an online game's B Spectate
-    /// (PC port addition): its text, and its button (the unnamed one at depth 28 of `main`) B in
-    /// place of the placement's own.
-    fn refresh(&mut self, p: MarkerPermissions, spectate: bool) -> RenderResult<()> {
+    /// The quick menu's rows; with `b_row`, the options row is that B command (PC port addition:
+    /// an online game's Spectate, Party Play's Instant Restart): its text, and its button (the
+    /// unnamed one at depth 28 of `main`) B in place of the placement's own.
+    fn refresh(&mut self, p: MarkerPermissions, b_row: Option<&str>) -> RenderResult<()> {
         /// `main`'s button beside the options row.
         const OPTIONS_BUTTON_DEPTH: i32 = 28;
         let menu = self.root.named(&["mcQuickMenu", "mQuickOpen"])?;
@@ -2540,14 +2546,13 @@ impl MarkerUi {
             if help != "mTextHelp2" {
                 text.goto(&self.assets, if allowed { "enabled" } else { "disabled" })?;
             }
-            text.named(&["labelText"])?.text = Some(if help == "mTextHelp2" && spectate {
-                "Spectate".encode_utf16().collect()
-            } else {
-                self.assets.strings[label].clone()
+            text.named(&["labelText"])?.text = Some(match b_row {
+                Some(command) if help == "mTextHelp2" => command.encode_utf16().collect(),
+                _ => self.assets.strings[label].clone(),
             });
         }
         if let Some(button) = menu.children.get_mut(&OPTIONS_BUTTON_DEPTH) {
-            let image = if spectate { Some("B".to_owned()) } else { button.clip.properties.get("mButtonImage").cloned() };
+            let image = if b_row.is_some() { Some("B".to_owned()) } else { button.clip.properties.get("mButtonImage").cloned() };
             if let Some(image) = image {
                 button.clip.named(&["mButtonRender"])?.properties.insert("_test".into(), image);
             }
@@ -2557,6 +2562,17 @@ impl MarkerUi {
                 Some(self.assets.strings["ID_PHONELIST_TITLE"].clone());
         }
         Ok(())
+    }
+}
+
+/// LB's quick menu's B command in its options row (PC port addition), by its label.
+fn quick_menu_b_row(facts: &MarkerHudSnapshot) -> Option<&'static str> {
+    if facts.spectate {
+        Some("Spectate")
+    } else if facts.instant_restart {
+        Some("Instant Restart")
+    } else {
+        None
     }
 }
 

@@ -542,6 +542,9 @@ pub struct World {
     pub players: Option<Arc<dyn PlayersBackEnd>>,
     /// The network game an online challenge runs in, installed by the session.
     pub online: Option<super::players::OnlineChallenge>,
+    /// PC port (user request): the Spot Battle (its graph) that Party Play's Instant Restart
+    /// restarted, until its first turn's countdown starts (`runtime::instant_countdown`).
+    pub instant_countdown: Option<usize>,
     /// The skater manager's skaters' completed outputs this update, in index order.
     pub skaters: Vec<MissionFrame>,
     /// `Sk8ChallengeSystem::SkateChallengeManager`.
@@ -632,7 +635,7 @@ impl AttribHost for World {
         self.activities.data_providers(activity)
     }
     fn field_override(&self, field: u64) -> Option<f32> {
-        let online = self.online.as_ref().filter(|online| online.infinite_rounds)?;
+        let online = self.online.as_ref().filter(|online| online.host_ended || online.infinite_rounds)?;
         (field == keys::hash64("NumRounds")).then_some(if online.host_ended { 0.0 } else { f32::INFINITY })
     }
 }
@@ -905,6 +908,7 @@ impl ChallengeSystem {
                 ots_discovery: super::ots_discovery::OtsDiscoveryManager::default(),
                 world_painter: super::world_painter::WorldPainterKeys::default(),
                 online: None,
+                instant_countdown: None,
             },
         };
         signup::init(&mut system.world);
@@ -1657,16 +1661,51 @@ impl ChallengeSystem {
         }
     }
 
-    /// PC port (user request): the host ended a Spot Battle that runs under Infinite Rounds, at
+    /// PC port (user request): Party Play's Instant Restart (LB+B) of a Spot Battle. The battle
+    /// restarts as the start hub's Restart Challenge restarts it (`restart_main_challenge`): its
+    /// `restartchallenge` goes back to `reset` by way of `challenge_cleanup`, with no flythrough,
+    /// and the first turn's player is moved to the spawn. That turn then starts with no Press A
+    /// dialog and a two-second countdown (`runtime::instant_countdown`). False where the battle
+    /// takes no restart now ([`Self::instant_restartable`]).
+    pub fn instant_restart(&mut self) -> bool {
+        if !self.instant_restartable() {
+            return false;
+        }
+        self.world.instant_countdown = self.world.activities.main;
+        self.restart_main_challenge(0, false);
+        true
+    }
+
+    /// Whether Instant Restart restarts the main challenge now: a Spot Battle's graph (its
+    /// `countdown` takes `teleporttransitionfinished`), while the start hub (and its Restart
+    /// Challenge) can open, under its `restartchallenge`'s own condition: `IsOnline` and `LockOut`
+    /// false, which they are from the battle's first `reset` on, until a restart or an abandon.
+    #[must_use]
+    pub fn instant_restartable(&self) -> bool {
+        use super::script_fixes::SPOT_BATTLE_COUNTDOWN_TELEPORTED;
+        let Some(main) = self.world.activities.main else { return false };
+        if self.world.pause_menu_disabled || self.world.online.is_some() {
+            return false;
+        }
+        let activity = &self.world.activities.activities[main];
+        if !activity.graph.states.iter().any(|state| state.handlers.iter().any(|handler| handler.key == SPOT_BATTLE_COUNTDOWN_TELEPORTED)) {
+            return false;
+        }
+        let Value::Table(vars) = self.challenge.table(self.challenge.registry()).get_str(&activity.name) else { return false };
+        let vars = self.challenge.table(vars);
+        matches!(vars.get_str("IsOnline"), Value::Boolean(false)) && matches!(vars.get_str("LockOut"), Value::Boolean(false))
+    }
+
+    /// PC port (user request): the host ended a Spot Battle, under Infinite Rounds or not, at
     /// this tick on every console. The turn in play ends as it does when its player leaves
     /// (`script_fixes::END_SOURCE`), and from here the script's `NumRounds` reads 0, so the
     /// `countdown` that would start the next turn finds every round played and ends the battle
     /// as the last round's end does: the overall results, `challenge_finished`'s "challenge
     /// complete", the highlight reel and the leaderboard. False while the battle has had no turn
     /// yet (its intro): the caller asks again at the next tick.
-    pub fn end_infinite_rounds(&mut self) -> bool {
+    pub fn end_by_host(&mut self) -> bool {
         let Some(main) = self.world.activities.main else { return true };
-        if !self.world.online.as_ref().is_some_and(|online| online.infinite_rounds && !online.host_ended) {
+        if !self.world.online.as_ref().is_some_and(|online| online.host_endable && !online.host_ended) {
             return true;
         }
         let taken = runtime::end_spot_battle(&mut self.challenge, &mut self.world, main);

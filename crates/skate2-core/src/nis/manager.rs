@@ -684,8 +684,9 @@ enum ToPresentation {
     /// `cMsgEnterRealTime` (`Presentation::EnterRealTime` `0x827f1130`): a real-time clock in
     /// place of the replay scene's.
     EnterRealTime,
-    /// `cMsgNISSkip`.
-    Skip,
+    /// `cMsgNISSkip`. `any_time`: Party Play's skip (PC port addition, user request), which
+    /// takes a scene from its load on, with no two seconds first.
+    Skip { any_time: bool },
     /// `cMsgNISKill`.
     Kill,
     /// `cMsgNISWorldCollisionResponse`: the ground under the scene.
@@ -872,6 +873,8 @@ struct Simulation {
     exit_transition: i32,
     hold_camera: bool,
     allow_skip: bool,
+    /// PC port addition (user request): Party Play, whose players skip a scene at any time.
+    any_time_skip: bool,
     resolving: Resolving,
     ignore_breadcrumb_teleport: bool,
     paused: bool,
@@ -1109,6 +1112,7 @@ impl NisSystem {
                 exit_transition: 0,
                 hold_camera: false,
                 allow_skip: false,
+                any_time_skip: false,
                 resolving: Resolving::None,
                 ignore_breadcrumb_teleport: false,
                 paused: false,
@@ -1661,11 +1665,19 @@ impl NisSystem {
         });
     }
 
-    /// `SkipNIS(force)` (`0x828a2f10`).
+    /// `SkipNIS(force)` (`0x828a2f10`). PC port addition (user request): in Party Play every
+    /// scene in play skips, whatever its `allow_skip`.
     pub fn skip_nis(&mut self, force: bool) {
-        if (self.sim.allow_skip || force) && self.sim.in_nis {
-            self.to_presentation.push_back(ToPresentation::Skip);
+        let any_time = self.sim.any_time_skip;
+        if (self.sim.allow_skip || force || any_time) && self.sim.in_nis {
+            self.to_presentation.push_back(ToPresentation::Skip { any_time });
         }
+    }
+
+    /// PC port addition (user request): whether A skips a scene at any time, from its load on
+    /// (Party Play), rather than as `IsNISSkippable` allows.
+    pub fn set_any_time_skip(&mut self, on: bool) {
+        self.sim.any_time_skip = on;
     }
 
     /// FE state 8's OnLeave (0x82658bfc..0x82658c04): forced skip followed by
@@ -1902,9 +1914,11 @@ impl NisSystem {
                 // Presentation::EnterRealTime (0x827f1130): DataSys takes a RealTimeController,
                 // so the restore no longer follows the scene's replay time.
                 ToPresentation::EnterRealTime => self.pres.replay = None,
-                // ReceiveNISSkipMsg (0x828615f0).
-                ToPresentation::Skip => {
-                    if !self.pres.do_kill && self.is_nis_skippable() {
+                // ReceiveNISSkipMsg (0x828615f0). PC port: Party Play's skip waits for no load
+                // and no two seconds: a scene still loading is killed once it has loaded
+                // (`update_nis`).
+                ToPresentation::Skip { any_time } => {
+                    if !self.pres.do_kill && (self.is_nis_skippable() || (any_time && self.is_nis_skippable_any_time())) {
                         self.pres.kill_type = KillType::Input;
                         self.pres.do_kill = true;
                     }
@@ -2081,6 +2095,17 @@ impl NisSystem {
         let kind = self.directory.scene_type(scene.hash);
         !(scene.time_elapsed < 2.0
             && (kind == scene_type::SPOT_INTRO || kind == scene_type::PRO_CHALLENGE_INTRO || kind == scene_type::STORY))
+    }
+
+    /// PC port addition (user request): Party Play's skip, from the scene's load on: a scene
+    /// loading or in play that the directory lets be skipped.
+    fn is_nis_skippable_any_time(&self) -> bool {
+        let hash = match self.pres.handle.as_ref() {
+            Some(scene) => scene.hash,
+            None if self.pres.load_state != 0 => self.pres.scene_hash,
+            None => return false,
+        };
+        self.directory.is_skippable(hash)
     }
 
     /// `UpdateNIS` (`0x82876608`).

@@ -121,10 +121,12 @@ impl PhysicalAssemblyWorld {
             .collect_scoring_entities(root, player, category, grind_guid, &mut input)
             .map_err(dependency)?;
         // CollectNearbyEntitiesForScoring 0x827af180 sets the over-skater bit (0x400000) only
-        // outside a network game. The port's online game runs this offline branch, and its
-        // remote skaters never collide, so nobody scores over them (user report).
-        input.score_over_skaters = !self.sim_rate.lock().map_err(dependency)?.online_game();
-        if flags & 1 != 0 && player != 8 {
+        // outside a network game: online the original never scored a skater crossed. The port's
+        // online game runs this offline branch, so there it collects no skater at all, the
+        // other players' or the roster's, and no "Over Skater" is called out or scored.
+        let online = self.sim_rate.lock().map_err(dependency)?.online_game();
+        input.score_over_skaters = !online;
+        if flags & 1 != 0 && player != 8 && !online {
             // Original uses SkaterManager order, not World allocation order.
             for actor in local.try_scoring_roster().map_err(dependency)? {
                 let other_player =

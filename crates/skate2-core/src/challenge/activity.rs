@@ -441,6 +441,7 @@ fn resume_suspended_global_challenges(world: &mut World) {
 /// `cActivityManager::StartMainChallenge` (`0x82cda588`): the old main challenge reset, the new
 /// one run with the sub-controllers' `RunMainActivity`, then the globals suspended.
 pub fn start_main_challenge(world: &mut World, key: u64) {
+    world.instant_countdown = None;
     if let Some(previous) = world.activities.main.take() {
         world.activities.add_to_pending_reset(previous);
     }
@@ -476,6 +477,7 @@ pub fn take_pending_resets(world: &mut World) -> Vec<usize> {
 /// `ActivityMapping` (key) order each running activity is terminated and reset, the main
 /// activity forgotten, and the global boxes, collisions, suspended list and passed list cleared.
 pub(crate) fn game_unload(world: &mut World) {
+    world.instant_countdown = None;
     world.activities.game_loaded = false;
     world.activities.game_load_flags = 0;
     let mut mapping: Vec<(u64, usize)> = world.activities.index.iter().map(|(&key, &activity)| (key, activity)).collect();

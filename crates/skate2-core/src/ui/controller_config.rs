@@ -1,7 +1,7 @@
 //! PC port addition: `controller_config.json` beside `config.json` (the working directory the game
 //! runs from, or `SKATE2_SAVE_ROOT`), holding each stick's settings from Control Settings' Stick
-//! Settings and Control Settings' Trigger Threshold, Input Delay and Polling Rate
-//! ([`crate::stick_settings`]).
+//! Settings and Control Settings' Trigger Threshold, Input Delay, Polling Rate and Take Input on
+//! Window Focus Loss ([`crate::stick_settings`]).
 //! It is kept apart from the profile, so a profile the player loads or replaces leaves them as
 //! they are. A missing
 //! file or value is the default (a stick's is vanilla), and a value past its range is kept to it.
@@ -46,12 +46,13 @@ fn text(settings: &ControllerSettings) -> String {
         )
     };
     format!(
-        "{{\n{},\n{},\n  \"trigger_threshold\": {},\n  \"input_delay_ms\": {},\n  \"polling_60hz\": {}\n}}\n",
+        "{{\n{},\n{},\n  \"trigger_threshold\": {},\n  \"input_delay_ms\": {},\n  \"polling_60hz\": {},\n  \"take_input_unfocused\": {}\n}}\n",
         stick("left", &settings.left),
         stick("right", &settings.right),
         settings.trigger_threshold,
         settings.input_delay,
-        u8::from(settings.polling == Polling::Vanilla)
+        u8::from(settings.polling == Polling::Vanilla),
+        u8::from(settings.background_input)
     )
 }
 
@@ -79,7 +80,10 @@ fn parse(text: &str) -> ControllerSettings {
     // `polling_60hz`: 1 reads the pads on the 60 Hz timer as the original does, which a file
     // without the key takes; 0 reads them as each tick runs.
     let polling = if field("polling_60hz", 1., 1) == 0 { Polling::FrameTimed } else { Polling::Vanilla };
-    ControllerSettings { left: stick("left"), right: stick("right"), trigger_threshold, input_delay, polling }
+    // `take_input_unfocused`: 0 leaves the pads to the focused window alone; a file without the
+    // key takes them in the background too.
+    let background_input = field("take_input_unfocused", 1., 1) != 0;
+    ControllerSettings { left: stick("left"), right: stick("right"), trigger_threshold, input_delay, polling, background_input }
 }
 
 #[cfg(test)]
@@ -94,13 +98,16 @@ mod tests {
             trigger_threshold: 35,
             input_delay: 12,
             polling: Polling::FrameTimed,
+            background_input: false,
         };
         assert_eq!(parse(&text(&settings)), settings);
         assert_eq!(parse(&text(&ControllerSettings::VANILLA)), ControllerSettings::VANILLA);
         assert_eq!(parse(&text(&ControllerSettings::DEFAULT)), ControllerSettings::DEFAULT);
         assert!(text(&settings).contains("\"left_stick_multiplier\": 0.40,"));
         assert!(text(&settings).contains("\"right_stick_multiplier\": 1.07,"));
-        assert!(text(&settings).ends_with("\"right_stick_anti_deadzone\": 50,\n  \"trigger_threshold\": 35,\n  \"input_delay_ms\": 12,\n  \"polling_60hz\": 0\n}\n"));
+        assert!(text(&settings).ends_with(
+            "\"right_stick_anti_deadzone\": 50,\n  \"trigger_threshold\": 35,\n  \"input_delay_ms\": 12,\n  \"polling_60hz\": 0,\n  \"take_input_unfocused\": 0\n}\n"
+        ));
     }
 
     #[test]
@@ -125,5 +132,9 @@ mod tests {
         assert_eq!(parse(r#"{"polling_60hz": 0}"#).polling, Polling::FrameTimed);
         assert_eq!(parse(r#"{"polling_60hz": 1}"#).polling, Polling::Vanilla);
         assert_eq!(parse(r#"{"polling_60hz": 7}"#).polling, Polling::Vanilla);
+        // A file from before Take Input on Window Focus Loss takes the pads in the background.
+        assert!(settings.background_input);
+        assert!(!parse(r#"{"take_input_unfocused": 0}"#).background_input);
+        assert!(parse(r#"{"take_input_unfocused": 1}"#).background_input);
     }
 }

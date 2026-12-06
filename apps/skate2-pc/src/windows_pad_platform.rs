@@ -21,8 +21,8 @@ pub(crate) struct WindowsPadPlatform {
     sdl: Option<SdlPads>,
     /// The vibration the game last set on each slot.
     requested: [PadVibration; 4],
-    /// PC: the window has the focus. Without it the game takes no pad input and its motors stay
-    /// still.
+    /// PC: the game takes the pads (its window has the focus, or Take Input on Window Focus Loss
+    /// is on). Without it the game takes no pad input and its motors stay still.
     focused: bool,
     /// PC: the stick settings on each sample, and each slot's sample as its pad reported it.
     sticks: PadSticks,
@@ -86,7 +86,7 @@ impl WindowsPadPlatform {
     pub(crate) fn raw_sticks(&self, slot: usize) -> Option<[i16; 4]> {
         self.sticks.raw(slot)
     }
-    /// The window gained or lost the focus: the motors stop, or take what the game last set.
+    /// The game gained or lost the pads: the motors stop, or take what the game last set.
     pub(crate) fn set_focused(&mut self, focused: bool) {
         if self.focused == focused {
             return;

@@ -136,6 +136,7 @@ impl<T, C> SelectedLiveSession<T, C> {
                     .then_some(if lobby.phase == Phase::LobbySkate { LobbyPhase::PreGame } else { LobbyPhase::InGame }),
                 players: lobby.players,
                 max_players: lobby.max_players,
+                names: lobby.names.clone(),
             });
         }
         trace(format_args!("lobby browser lists {} of {} games", cards.len(), lobbies.len()));

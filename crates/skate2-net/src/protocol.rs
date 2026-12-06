@@ -74,8 +74,9 @@ pub mod request {
     /// number). Taken in lobby skate only, so every participant of a challenge loads it under
     /// the same options.
     pub const SET_CHALLENGE_OPTION: u8 = 33;
-    /// PC port addition: the host ends the challenge in play, one whose options let it run
-    /// without end ([`super::option::INFINITE_ROUNDS`]): `ServerMessage::ChallengeEnded`.
+    /// PC port addition: the host ends the challenge in play, of any type: a Spot Battle at its
+    /// next turn, as its last round ends it (`ServerMessage::ChallengeEnded`), any other at once,
+    /// the game going back to lobby skate (`ChallengeEnded`, then `GameReset(LobbySkate)`).
     pub const END_CHALLENGE: u8 = 34;
 }
 
@@ -131,6 +132,30 @@ pub mod play_now {
     pub const NO_SERVER: u8 = 2;
     pub const CANCELED: u8 = 3;
     pub const FULL: u8 = 4;
+    /// Join By Code (PC port addition): the game with the code plays another version of the
+    /// game, or a challenge the player's build does not have.
+    pub const REFUSED: u8 = 5;
+    /// Join By Code: the address has tried too many codes of late; it tries again in a few
+    /// seconds.
+    pub const TOO_MANY_TRIES: u8 = 6;
+    /// Join By Code: the game plays a freeskate activity, which takes no one in; it does once
+    /// the activity ends.
+    pub const BUSY: u8 = 7;
+}
+
+/// A game's lobby code (PC port addition): six digits, from the game's making to its end, which
+/// its host sees and anyone who has it joins the game with, private or not
+/// ([`ClientMessage::JoinByCode`]).
+pub mod lobby_code {
+    pub const DIGITS: usize = 6;
+    pub const FIRST: u32 = 100_000;
+    pub const LAST: u32 = 999_999;
+
+    /// Whether `code` is a lobby code: six digits, the first not 0.
+    #[must_use]
+    pub const fn valid(code: u32) -> bool {
+        code >= FIRST && code <= LAST
+    }
 }
 
 /// Why a player left a game (`GameRemovePlayer`, `KickReason`).
@@ -367,9 +392,9 @@ impl Phase {
 }
 
 /// One game as the lobby browser lists it (PC port addition): its id, challenge type and
-/// challenge (where a location change is taking it), its players, the most it holds and its
-/// phase.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// challenge (where a location change is taking it), its players, the most it holds, its phase
+/// and its players' nicknames.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LobbyInfo {
     pub game: u32,
     pub challenge_type: u8,
@@ -377,6 +402,9 @@ pub struct LobbyInfo {
     pub players: u8,
     pub max_players: u8,
     pub phase: Phase,
+    /// The members' nicknames in slot order, at most `players` of them (the browser's Players
+    /// popup).
+    pub names: Vec<String>,
 }
 
 impl LobbyInfo {
@@ -387,17 +415,22 @@ impl LobbyInfo {
         w.u8(self.players);
         w.u8(self.max_players);
         w.u8(self.phase.code());
+        w.varint(self.names.len() as u64);
+        for name in &self.names {
+            w.string(name);
+        }
     }
 
     fn read(r: &mut Reader<'_>) -> DecodeResult<Self> {
-        let lobby = Self {
-            game: r.u32()?,
-            challenge_type: r.u8()?,
-            challenge_key: r.u64()?,
-            players: r.u8()?,
-            max_players: r.u8()?,
-            phase: Phase::from_code(r.u8()?)?,
-        };
+        let game = r.u32()?;
+        let challenge_type = r.u8()?;
+        let challenge_key = r.u64()?;
+        let players = r.u8()?;
+        let max_players = r.u8()?;
+        let phase = Phase::from_code(r.u8()?)?;
+        let count = r.len(usize::from(players))?;
+        let names = (0..count).map(|_| r.string(MAX_NAME)).collect::<DecodeResult<Vec<_>>>()?;
+        let lobby = Self { game, challenge_type, challenge_key, players, max_players, phase, names };
         if lobby.challenge_type >= challenge::COUNT || lobby.max_players == 0 || usize::from(lobby.max_players) > MAX_PLAYERS || lobby.players > lobby.max_players {
             return Err(DecodeError("lobby out of range"));
         }
@@ -564,11 +597,18 @@ pub enum ClientMessage {
     /// participant, at least two, has a fresh report of the same player at the same tick, the
     /// server takes that player out of the challenge.
     Stalled { user_id: u64, tick: u32 },
-    /// A Spot Battle's state at the turn it has just ended (PC port addition), from a participant
-    /// the server told a player waits to join it (`ServerMessage::ChallengeJoining`): the round,
-    /// the turn order and each player's score, as the game codes them. The server restarts the
-    /// battle of `session` for its players and the ones waiting, with this state for all.
+    /// A Spot Battle's state at the turn it has just ended, or a 1-Up's where its next run was
+    /// about to be set up (PC port addition), from a participant the server told a player waits
+    /// to join it (`ServerMessage::ChallengeJoining`), as the game codes it. The server restarts
+    /// the challenge of `session` for its players and the ones waiting, with this state for all.
     Carry { session: u32, data: Vec<u8> },
+    /// The pause menu's Enter Challenge (PC port addition): a member who left the Spot Battle in
+    /// play (`LeaveChallenge`, or taken out of it) joins it again at its next turn, as a member
+    /// who joins the game during it does (`ServerMessage::ChallengeJoining`).
+    EnterChallenge,
+    /// The Online options' Join By Code (PC port addition): the game with that lobby code
+    /// ([`lobby_code`]), private or not; else `PlayNowResult` says why.
+    JoinByCode { code: u32 },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -631,15 +671,21 @@ pub enum ServerMessage {
     /// it changes, and to a member who joins a game with one set, after `GameJoined`.
     ChallengeOption { option: u8, value: u32 },
     /// The host ended the challenge in play ([`request::END_CHALLENGE`], PC port addition), to
-    /// every member: the participants' facts carry it to the tick every console ends at
-    /// ([`FactsNotes::ended`]).
+    /// every member. A Spot Battle's participants' facts carry it to the tick every console ends
+    /// it at ([`FactsNotes::ended`]); any other challenge goes back to lobby skate with the
+    /// `GameReset` that follows.
     ChallengeEnded,
-    /// A player waits to join the Spot Battle in play (PC port addition), to its participants:
-    /// the first whose battle ends a turn sends its state (`ClientMessage::Carry`).
+    /// A player waits to join the Spot Battle or 1-Up in play (PC port addition), to its
+    /// participants: the first whose challenge ends a turn or run sends its state
+    /// (`ClientMessage::Carry`).
     ChallengeJoining,
-    /// The state the battle about to load starts from (`ClientMessage::Carry`, PC port addition),
-    /// to every member ahead of its `GameReset(LoadChallenge)`.
+    /// The state the challenge about to load starts from (`ClientMessage::Carry`, PC port
+    /// addition), to every member ahead of its `GameReset(LoadChallenge)`.
     ChallengeCarry(Vec<u8>),
+    /// The game's lobby code (PC port addition, [`lobby_code`]), to its host: to the player who
+    /// makes the game after `GameJoined`, and to each member the game is handed to after
+    /// `HostChanged`.
+    LobbyCode { code: u32 },
 }
 
 /// A run: its first tick and length, the frames it is coded against as their distance back from
@@ -793,6 +839,11 @@ impl ClientMessage {
                 w.u32(*session);
                 w.bytes(data);
             }
+            Self::EnterChallenge => w.u8(26),
+            Self::JoinByCode { code } => {
+                w.u8(27);
+                w.u32(*code);
+            }
         }
         w.into_vec()
     }
@@ -882,6 +933,8 @@ impl ClientMessage {
             }
             24 => Self::Stalled { user_id: r.u64()?, tick: r.u32()? },
             25 => Self::Carry { session: r.u32()?, data: r.bytes(MAX_CARRY)?.to_vec() },
+            26 => Self::EnterChallenge,
+            27 => Self::JoinByCode { code: r.u32()? },
             _ => return Err(DecodeError("unknown client message")),
         };
         r.finish()?;
@@ -1054,6 +1107,10 @@ impl ServerMessage {
                 w.u8(31);
                 w.bytes(data);
             }
+            Self::LobbyCode { code } => {
+                w.u8(32);
+                w.u32(*code);
+            }
         }
         w.into_vec()
     }
@@ -1147,6 +1204,7 @@ impl ServerMessage {
             29 => Self::ChallengeEnded,
             30 => Self::ChallengeJoining,
             31 => Self::ChallengeCarry(r.bytes(MAX_CARRY)?.to_vec()),
+            32 => Self::LobbyCode { code: r.u32()? },
             _ => return Err(DecodeError("unknown server message")),
         };
         r.finish()?;
@@ -1214,6 +1272,8 @@ mod tests {
             ClientMessage::GameRequest { request: request::SET_CHALLENGE_OPTION, value: u64::from(option::INFINITE_ROUNDS) | 1 << 8 },
             ClientMessage::GameRequest { request: request::END_CHALLENGE, value: 0 },
             ClientMessage::Carry { session: 7, data: vec![1, 2, 3] },
+            ClientMessage::EnterChallenge,
+            ClientMessage::JoinByCode { code: 482_913 },
         ];
         for message in messages {
             assert_eq!(ClientMessage::decode(&message.encode()).unwrap(), message);
@@ -1252,8 +1312,16 @@ mod tests {
             ServerMessage::Chat { user_id: 3, text: "nice line".into() },
             ServerMessage::Lobbies(vec![]),
             ServerMessage::Lobbies(vec![
-                LobbyInfo { game: 7, challenge_type: challenge::OWN_THE_SPOT, challenge_key: 0x55, players: 3, max_players: 8, phase: Phase::LobbySkate },
-                LobbyInfo { game: 9, challenge_type: challenge::ONLINE_FREE_SKATE, challenge_key: 0x66, players: 8, max_players: 8, phase: Phase::Challenge },
+                LobbyInfo {
+                    game: 7,
+                    challenge_type: challenge::OWN_THE_SPOT,
+                    challenge_key: 0x55,
+                    players: 3,
+                    max_players: 8,
+                    phase: Phase::LobbySkate,
+                    names: vec!["Host".into(), "Mc'Gill".into(), "Big Bob".into()],
+                },
+                LobbyInfo { game: 9, challenge_type: challenge::ONLINE_FREE_SKATE, challenge_key: 0x66, players: 8, max_players: 8, phase: Phase::Challenge, names: Vec::new() },
             ]),
             ServerMessage::ChallengeLeave { user_id: 6 },
             ServerMessage::GameProposal { kind: proposal::BROADCAST, activity: 0x34, user_id: 6, timeout: 15_000 },
@@ -1263,6 +1331,7 @@ mod tests {
             ServerMessage::ChallengeEnded,
             ServerMessage::ChallengeJoining,
             ServerMessage::ChallengeCarry(vec![9; 40]),
+            ServerMessage::LobbyCode { code: lobby_code::LAST },
         ];
         for message in messages {
             assert_eq!(ServerMessage::decode(&message.encode()).unwrap(), message);
@@ -1307,9 +1376,14 @@ mod tests {
         assert!(ClientMessage::decode(&[200]).is_err());
         assert!(ClientMessage::decode(&[13, 5, 0, 0, 0, 0, 0]).is_err(), "a run of no frames");
         assert!(ServerMessage::decode(&[18, 8, 5, 1, 0, 0, 0, 0]).is_err(), "a slot past the last");
-        let lobby = |players: u8, max_players: u8| ServerMessage::Lobbies(vec![LobbyInfo { game: 1, challenge_type: challenge::JAM, challenge_key: 2, players, max_players, phase: Phase::LobbySkate }]).encode();
-        assert!(ServerMessage::decode(&lobby(9, 9)).is_err(), "a game past the most players");
-        assert!(ServerMessage::decode(&lobby(5, 4)).is_err(), "more players than the game holds");
+        let lobby = |players: u8, max_players: u8, names: usize| {
+            let names = (0..names).map(|name| format!("P{name}")).collect();
+            ServerMessage::Lobbies(vec![LobbyInfo { game: 1, challenge_type: challenge::JAM, challenge_key: 2, players, max_players, phase: Phase::LobbySkate, names }]).encode()
+        };
+        assert!(ServerMessage::decode(&lobby(9, 9, 0)).is_err(), "a game past the most players");
+        assert!(ServerMessage::decode(&lobby(5, 4, 0)).is_err(), "more players than the game holds");
+        assert!(ServerMessage::decode(&lobby(2, 8, 3)).is_err(), "more names than players");
+        assert!(ServerMessage::decode(&lobby(2, 8, 2)).is_ok());
         let mut long = vec![24];
         long.push(u8::try_from(MAX_LOBBIES + 1).unwrap());
         assert!(ServerMessage::decode(&long).is_err(), "a listing past the most lobbies");

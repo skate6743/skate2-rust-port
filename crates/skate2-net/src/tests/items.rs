@@ -562,3 +562,59 @@ fn the_cache_drops_the_least_recently_used_beyond_its_size() {
     assert_eq!(World::reassemble(&received, refs[2].hash), Some(all[2].clone()));
     assert_eq!(World::reassemble(&received, refs[1].hash), None);
 }
+
+#[test]
+fn an_address_is_sent_so_many_item_bytes_in_its_hour() {
+    let mut world = World::new();
+    let peers = world.game(&[true, true]);
+    let all: Vec<Vec<u8>> = (1..=3).map(item_bytes).collect();
+    let size = all[0].len() as u64;
+    assert!(all.iter().all(|bytes| bytes.len() as u64 == size));
+    world.server.set_item_allowance((size * 2, Duration::from_secs(2)), (size * 100, Duration::from_secs(60)));
+    let refs: Vec<ItemRef> = all.iter().enumerate().map(|(index, bytes)| reference(index as u64 + 1, bytes)).collect();
+    for bytes in &all {
+        world.server.preload_item(bytes.clone());
+    }
+    world.item(peers[0], &ItemClientMessage::Manifest(refs.clone()));
+    world.run(100);
+    world.items(peers[1]);
+    for item in &refs {
+        world.item(peers[1], &ItemClientMessage::Request { hash: item.hash });
+    }
+    world.run(300);
+    let received = world.items(peers[1]);
+    assert_eq!(World::reassemble(&received, refs[0].hash), Some(all[0].clone()));
+    assert_eq!(World::reassemble(&received, refs[1].hash), Some(all[1].clone()));
+    assert!(received.contains(&ItemServerMessage::Unavailable { hash: refs[2].hash }), "past the address's bytes");
+    assert_eq!(World::reassemble(&received, refs[2].hash), None, "nothing of it is sent");
+    world.run(2_000);
+    world.item(peers[1], &ItemClientMessage::Request { hash: refs[2].hash });
+    world.run(300);
+    assert_eq!(World::reassemble(&world.items(peers[1]), refs[2].hash), Some(all[2].clone()), "the next window");
+    assert!(world.peers.iter().all(|peer| peer.closed.is_none()));
+}
+
+#[test]
+fn the_server_sends_so_many_item_bytes_in_its_day_to_every_address_together() {
+    let mut world = World::new();
+    let peers = world.game(&[true, true, true]);
+    let bytes = item_bytes(1);
+    let size = bytes.len() as u64;
+    world.server.set_item_allowance((size * 100, Duration::from_secs(60)), (size, Duration::from_secs(2)));
+    let item = reference(1, &bytes);
+    world.server.preload_item(bytes.clone());
+    world.item(peers[0], &ItemClientMessage::Manifest(vec![item]));
+    world.run(100);
+    for peer in [peers[1], peers[2]] {
+        world.items(peer);
+        world.item(peer, &ItemClientMessage::Request { hash: item.hash });
+    }
+    world.run(300);
+    assert_eq!(World::reassemble(&world.items(peers[1]), item.hash), Some(bytes.clone()));
+    assert_eq!(world.items(peers[2]), vec![ItemServerMessage::Unavailable { hash: item.hash }], "another address, the server's bytes spent");
+    world.run(2_000);
+    world.item(peers[2], &ItemClientMessage::Request { hash: item.hash });
+    world.run(300);
+    assert_eq!(World::reassemble(&world.items(peers[2]), item.hash), Some(bytes), "the next window");
+    assert!(world.peers.iter().all(|peer| peer.closed.is_none()));
+}

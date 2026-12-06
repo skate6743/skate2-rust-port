@@ -6,8 +6,8 @@
 //! title over its location's small image (the screen's `image_renderer`) on the left and the
 //! challenge type over the game's phase and players on the right, `menu_picker`'s indicator on
 //! the selected card and `basic_slider` beside the cards when the list is longer than the view.
-//! `mMatch` shows while the list loads and while a join waits; a failed join's notice is
-//! sk8popup over the screen.
+//! `mMatch` shows while the list loads and while a join waits; a failed join's notice and Y's
+//! Players popup are sk8popup over the screen.
 use super::{
     assets::Assets,
     clips::Clip,
@@ -246,12 +246,12 @@ impl LobbyBrowserMovie {
         let mut items = vec![("B", "ID_COMMON_BACK")];
         if listing {
             if snapshot.count > 0 {
-                items.push(("A", "#Join"));
+                items.extend([("A", "#Join"), ("Y", "#Details")]);
             }
             items.push(("X", "#Refresh"));
         }
         map_movie::styled_button_items(help, assets, &items, 0xffff_feec, false, "Marker_streak", 20.0)?;
-        self.popup.show(assets, snapshot.notice.map(notice))
+        self.popup.show(assets, snapshot.notice.map(notice).or_else(|| snapshot.details.as_deref().map(players)))
     }
 }
 
@@ -259,6 +259,12 @@ impl LobbyBrowserMovie {
 fn notice(notice: Notice) -> (String, String, Vec<String>, usize, bool) {
     let (title, message) = notice.text();
     (title.to_owned(), message.to_owned(), vec!["ID_COMMON_OK".to_owned()], 0, false)
+}
+
+/// Y's popup: "Players" over the selected game's nicknames, one a line, with OK; cancellable, so
+/// B closes it too.
+fn players(names: &[String]) -> (String, String, Vec<String>, usize, bool) {
+    ("#Players".to_owned(), format!("#{}", names.join("\n")), vec!["ID_COMMON_OK".to_owned()], 0, true)
 }
 
 /// One game's card: its frame, the indicator when selected, the challenge's title and image on

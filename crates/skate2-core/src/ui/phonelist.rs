@@ -15,6 +15,10 @@ pub struct MarkerHudSnapshot {
     /// LB's quick menu offers B Spectate in its options row (PC port addition): an online game's
     /// pre-game lobby where another player can be watched, or one is.
     pub spectate: bool,
+    /// LB's quick menu offers B Instant Restart in its options row (PC port addition): a Party
+    /// Play Spot Battle that takes a restart now. Party Play has no session marker: the menu
+    /// opens for it with its marker rows unusable.
+    pub instant_restart: bool,
 }
 
 /// SignUpData::mExtraData and DMO_GetParams (0x826b88c8).

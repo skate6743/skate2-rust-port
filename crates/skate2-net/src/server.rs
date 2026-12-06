@@ -15,7 +15,7 @@ use crate::panel;
 use crate::protocol::{
     ClientMessage, GameAttributes, GameResult, IDLE_INACTIVITY, INACTIVITY, LobbyInfo, MAX_LOBBIES, MAX_PLAYERS, Phase, PlayNow, PlayNowMode, PlayerInfo,
     PlayerStats,
-    ServerMessage, challenge, leave, option, play_now, proposal, refuse, request, reset, timer, valid_chat, valid_nickname,
+    ServerMessage, challenge, leave, lobby_code, option, play_now, proposal, refuse, request, reset, timer, valid_chat, valid_nickname,
 };
 use crate::stats;
 use crate::transport::{self, Endpoint, PROTOCOL_VERSION, kind, read_header};
@@ -92,6 +92,12 @@ const PLAY_NOW_RATE: Rate = Rate { per_second: 1.0, burst: 4.0 };
 /// How often a connection may ask for the lobby browser's listing: the game asks as the browser
 /// opens and on its refresh, at most once a second; past this the requests go unanswered.
 const LOBBY_LIST_RATE: Rate = Rate { per_second: 1.0, burst: 5.0 };
+/// How often an address may try a lobby code (PC port addition): a few typing slips pass, while
+/// trying codes until one names a private game takes days.
+const JOIN_CODE_RATE: Rate = Rate { per_second: 0.2, burst: 5.0 };
+/// The addresses whose lobby code tries the server keeps count of; past this many it starts the
+/// count again.
+const JOIN_CODE_ADDRESSES: usize = 4096;
 
 /// Ids, seeds and sessions: the system's random source, so no player can work out another's id
 /// or a coming seed from its own; a xorshift generator stands in without one.
@@ -284,15 +290,26 @@ struct Game {
     round_lock: u32,
     /// The session of the challenge the host ended (`request::END_CHALLENGE`), told once.
     ended: Option<u32>,
-    /// The session of the Spot Battle whose participants were told a player waits to join it
-    /// (`ChallengeJoining`, PC port addition): the first state one of them sends restarts it.
+    /// The session of the Spot Battle or 1-Up whose participants were told a player waits to
+    /// join it (`ChallengeJoining`, PC port addition): the first state one of them sends
+    /// restarts it.
     joining: Option<u32>,
     /// The members who left the challenge in play, or were taken out of it: they wait for its
-    /// end and join no restart of it.
+    /// end and join no restart of it. A 1-Up's participant who leaves the game during it stays
+    /// here, and so does one who comes back from the address it left from
+    /// (`left_addresses`): a 1-Up gives a joiner the most letters of its players still in it,
+    /// so leaving and joining again would shed letters, or undo an elimination.
     left_challenge: BTreeSet<u64>,
+    /// The addresses of the 1-Up participants who left the game during it.
+    left_addresses: BTreeSet<IpAddr>,
+    /// The game's lobby code (PC port addition, [`lobby_code`]): no other game has it.
+    code: u32,
     /// A restart took the place of a battle its host had ended: the battle it loads is ended
     /// again as it starts.
     end_again: bool,
+    /// The challenge loading or in play is a Spot Battle loaded again for a joiner
+    /// (`restart_with`), whose battle before it had started.
+    restarted: bool,
 }
 
 impl Game {
@@ -335,6 +352,13 @@ impl Game {
         self.members.iter().map(|member| PlayerInfo { user_id: member.user_id, slot: member.slot, name: member.name.clone() }).collect()
     }
 
+    /// The members' nicknames in slot order, as the lobby browser's Players popup lists them.
+    fn names(&self) -> Vec<String> {
+        let mut members: Vec<&Member> = self.members.iter().collect();
+        members.sort_by_key(|member| member.slot);
+        members.into_iter().map(|member| member.name.clone()).collect()
+    }
+
     fn phase_code(&self) -> Phase {
         match self.phase {
             GamePhase::LobbySkate => Phase::LobbySkate,
@@ -358,14 +382,27 @@ impl Game {
         }
     }
 
-    /// Whether the game plays a challenge that has no end of its own (PC port addition): a Spot
-    /// Battle with Infinite Rounds, from its load until the game is back in lobby skate. Its host
-    /// alone ends it.
-    fn endless(&self) -> bool {
-        self.infinite_rounds && self.attributes.challenge_type == challenge::OWN_THE_SPOT && !matches!(self.phase, GamePhase::LobbySkate)
+    /// Whether the game plays a Spot Battle (PC port addition), from its load until the game is
+    /// back in lobby skate: its host's end waits for its next turn, where it ends as its last
+    /// round's end does, and the members who left it can enter it again.
+    fn spot_battle(&self) -> bool {
+        self.attributes.challenge_type == challenge::OWN_THE_SPOT && self.activity.is_none() && !matches!(self.phase, GamePhase::LobbySkate)
     }
 
-    /// The members a Spot Battle in play takes in at its next turn (PC port addition): those
+    /// Whether the game plays a 1-Up (PC port addition), from its load until the game is back in
+    /// lobby skate.
+    fn one_up(&self) -> bool {
+        self.attributes.challenge_type == challenge::ONE_UP && self.activity.is_none() && !matches!(self.phase, GamePhase::LobbySkate)
+    }
+
+    /// Whether the challenge the game plays takes in the members who join the game during it
+    /// (PC port addition): a Spot Battle at its next turn, a 1-Up at its next run.
+    fn takes_joiners(&self) -> bool {
+        self.spot_battle() || self.one_up()
+    }
+
+    /// The members a Spot Battle or 1-Up in play takes in at its next turn or run (PC port
+    /// addition): those
     /// whose skater is in the game's world and who play no part in it (they joined during it, or
     /// were not yet in the world at its start), but for the ones who left it.
     fn joiners(&self) -> Vec<u64> {
@@ -450,6 +487,8 @@ pub struct ServerCore {
     ip_bans: BanList,
     /// When the ban lists' files were last looked at for changes.
     bans_checked: Option<Instant>,
+    /// The lobby code tries each address may still make ([`JOIN_CODE_RATE`]).
+    code_tries: HashMap<IpAddr, Bucket>,
     /// The custom items extension's cache and uploads (PC port addition).
     items: items::ItemStore,
 }
@@ -473,6 +512,7 @@ impl ServerCore {
             matchmaking_shadowbans: BanList::default(),
             ip_bans: BanList::default(),
             bans_checked: None,
+            code_tries: HashMap::new(),
             items: items::ItemStore::new(DEFAULT_ITEM_CACHE_MB),
         }
     }
@@ -737,6 +777,17 @@ impl ServerCore {
                     self.send(id, &ServerMessage::PlayNowResult { result: play_now::NO_MATCH });
                 }
             }
+            ClientMessage::JoinByCode { code } if reliable => {
+                let Some(address) = self.address(id) else { return };
+                if self.code_tries.len() >= JOIN_CODE_ADDRESSES && !self.code_tries.contains_key(&address) {
+                    self.code_tries.clear();
+                }
+                if self.code_tries.entry(address).or_insert_with(|| Bucket::full(JOIN_CODE_RATE, now)).take(JOIN_CODE_RATE, now) {
+                    self.join_by_code(id, user_id, code, now);
+                } else {
+                    self.send(id, &ServerMessage::PlayNowResult { result: play_now::TOO_MANY_TRIES });
+                }
+            }
             ClientMessage::Content(challenges) if reliable => {
                 if let Some(user) = self.connections.get_mut(&id).and_then(|connection| connection.user.as_mut()) {
                     user.content = Some(challenges.into_iter().collect());
@@ -870,6 +921,7 @@ impl ServerCore {
             None => {
                 let game = next_id(&mut self.next_game, |id| self.games.contains_key(&id));
                 let session = self.random.next_u32();
+                let code = self.new_lobby_code();
                 self.games.insert(
                     game,
                     Game {
@@ -895,14 +947,78 @@ impl ServerCore {
                         ended: None,
                         joining: None,
                         left_challenge: BTreeSet::new(),
+                        left_addresses: BTreeSet::new(),
+                        code,
                         end_again: false,
+                        restarted: false,
                     },
                 );
                 (self.log)(&format!("game {game} created: type {} challenge {location:016x}", play.challenge_type));
                 game
             }
         };
-        self.join(id, user_id, game, now);
+        self.join(id, user_id, game, now, false);
+    }
+
+    /// A lobby code no game has (PC port addition).
+    fn new_lobby_code(&mut self) -> u32 {
+        loop {
+            let code = lobby_code::FIRST + self.random.next_u32() % (lobby_code::LAST - lobby_code::FIRST + 1);
+            if !self.games.values().any(|game| game.code == code) {
+                return code;
+            }
+        }
+    }
+
+    /// The Online options' Join By Code (PC port addition): the game with the code, private or
+    /// not, where the player's game can play it (its version and challenge) and it has room; else
+    /// `PlayNowResult` says why. A code no game has is a search that found none; a game that
+    /// would not take the player in (its host kicked one from the address, or a shadowban) reads
+    /// the same.
+    fn join_by_code(&mut self, id: u32, user_id: u64, code: u32, now: Instant) {
+        let Some((version, content)) = self.connections.get(&id).and_then(|c| c.user.as_ref()).map(|user| (user.version.clone(), user.content.clone())) else { return };
+        let Some(address) = self.address(id) else { return };
+        let found = self.games.values().find(|game| lobby_code::valid(code) && game.code == code && !game.members.is_empty());
+        let Some(game) = found else {
+            self.send(id, &ServerMessage::PlayNowResult { result: play_now::NO_MATCH });
+            return;
+        };
+        let game_id = game.id;
+        if self.game_of(id) == Some(game_id) {
+            return;
+        }
+        let attributes = game.upcoming_attributes();
+        let refused = attributes.game_version != version || attributes.ranked || content.is_some_and(|content| !content.contains(&attributes.challenge_key));
+        let hidden = game.kicked.contains(&address) || self.matchmaking_shadowbans.contains(address) || self.shadowbanned_member(game);
+        let result = if hidden {
+            play_now::NO_MATCH
+        } else if refused {
+            play_now::REFUSED
+        } else if game.activity.is_some() {
+            play_now::BUSY
+        } else if game.full() {
+            play_now::FULL
+        } else {
+            play_now::JOINED
+        };
+        if result != play_now::JOINED {
+            self.send(id, &ServerMessage::PlayNowResult { result });
+            return;
+        }
+        if self.game_of(id).is_some() {
+            self.leave_game(id, leave::QUIT, now);
+        }
+        let name = self.connections.get(&id).and_then(|c| c.user.as_ref()).map(|user| user.name.clone()).unwrap_or_default();
+        (self.log)(&format!("{name} joins game {game_id} by its lobby code"));
+        self.join(id, user_id, game_id, now, true);
+    }
+
+    /// Sends the game's lobby code to its host (PC port addition).
+    fn send_lobby_code(&mut self, game_id: u32) {
+        let Some(game) = self.games.get(&game_id) else { return };
+        let Some(connection) = game.host().and_then(|host| game.member(host)).map(|member| member.connection) else { return };
+        let code = game.code;
+        self.send(connection, &ServerMessage::LobbyCode { code });
     }
 
     /// Whether the lobby browser lists a game to a player of `version` at `address`: public,
@@ -953,6 +1069,7 @@ impl ServerCore {
                 players: u8::try_from(game.members.len()).unwrap_or(u8::MAX),
                 max_players: attributes.max_players,
                 phase: game.phase_code(),
+                names: game.names(),
             })
             .collect()
     }
@@ -972,18 +1089,20 @@ impl ServerCore {
         match full {
             None => self.send(id, &ServerMessage::PlayNowResult { result: play_now::NO_MATCH }),
             Some(true) => self.send(id, &ServerMessage::PlayNowResult { result: play_now::FULL }),
-            Some(false) => self.join(id, user_id, game_id, now),
+            Some(false) => self.join(id, user_id, game_id, now, false),
         }
     }
 
-    fn join(&mut self, id: u32, user_id: u64, game_id: u32, now: Instant) {
+    /// Puts the player in the game; `by_code`: through its lobby code, which a private game
+    /// takes too (PC port addition).
+    fn join(&mut self, id: u32, user_id: u64, game_id: u32, now: Instant, by_code: bool) {
         let Some(name) = self.connections.get(&id).and_then(|c| c.user.as_ref()).map(|user| user.name.clone()) else { return };
         let Some(address) = self.address(id) else { return };
         let shadowbanned = self.matchmaking_shadowbans.contains(address) || self.games.get(&game_id).is_some_and(|game| self.shadowbanned_member(game));
         let Some(game) = self.games.get_mut(&game_id) else { return };
         // A private game takes no one after the player who made it: matchmaking never offers one,
-        // and nothing else may put a player in.
-        if game.attributes.private && !game.members.is_empty() {
+        // and nothing else may put a player in. PC port: but for its lobby code.
+        if game.attributes.private && !game.members.is_empty() && !by_code {
             self.send(id, &ServerMessage::PlayNowResult { result: play_now::FULL });
             return;
         }
@@ -1006,6 +1125,9 @@ impl ServerCore {
         // The player who makes the game is its host.
         if game.host().is_none() {
             game.host = Some(user_id);
+        }
+        if game.one_up() && game.left_addresses.contains(&address) {
+            game.left_challenge.insert(user_id);
         }
         game.members.push(Member {
             connection: id,
@@ -1072,6 +1194,9 @@ impl ServerCore {
         }
         self.broadcast(game_id, &ServerMessage::PlayerJoin(PlayerInfo { user_id, slot, name: name.clone() }), Some(user_id));
         (self.log)(&format!("{name} joined game {game_id} in slot {slot}"));
+        if self.games.get(&game_id).and_then(Game::host) == Some(user_id) {
+            self.send_lobby_code(game_id);
+        }
     }
 
     fn leave_game(&mut self, id: u32, reason: u8, now: Instant) {
@@ -1081,8 +1206,13 @@ impl ServerCore {
         if let Some(user) = self.connections.get_mut(&id).and_then(|c| c.user.as_mut()) {
             user.game = None;
         }
+        let address = self.address(id);
         let Some(game) = self.games.get_mut(&game_id) else { return };
         let name = game.member(user_id).map(|member| member.name.clone()).unwrap_or_default();
+        if game.one_up() && (game.participants().contains(&user_id) || game.left_challenge.contains(&user_id)) {
+            game.left_challenge.insert(user_id);
+            game.left_addresses.extend(address);
+        }
         game.members.retain(|member| member.user_id != user_id);
         for member in &mut game.members {
             member.holds.remove(&user_id);
@@ -1104,6 +1234,7 @@ impl ServerCore {
         if let Some(host) = new_host {
             (self.log)(&format!("game {game_id}'s host is now {}", host_name.unwrap_or_default()));
             self.broadcast(game_id, &ServerMessage::HostChanged { user_id: host }, None);
+            self.send_lobby_code(game_id);
         }
         self.remove_participant(game_id, user_id, now);
     }
@@ -1228,8 +1359,29 @@ impl ServerCore {
             }
             ClientMessage::Stalled { user_id: stalled, tick } => self.stalled(game_id, user_id, stalled, tick, now),
             ClientMessage::Carry { session, data } => self.restart_with(game_id, user_id, session, data, now),
+            ClientMessage::EnterChallenge => self.enter_challenge(game_id, user_id),
             _ => {}
         }
+    }
+
+    /// Enter Challenge (PC port addition): a member who left the Spot Battle in play, or was taken
+    /// out of it, joins it again at its next turn, as a member who joins the game during it does
+    /// (`announce_joiners`). Once its host has ended it, or every participant has completed it,
+    /// it takes no one in, and the member waits for its end. A battle loading again for a joiner
+    /// takes the member in at its next turn after the load.
+    fn enter_challenge(&mut self, game_id: u32, user_id: u64) {
+        let Some(game) = self.games.get_mut(&game_id) else { return };
+        let open = match game.phase {
+            GamePhase::Loading { .. } => !game.end_again,
+            GamePhase::Challenge { all_complete, .. } => !all_complete && game.ended != Some(game.session),
+            _ => false,
+        };
+        if !open || !game.spot_battle() || game.participants().contains(&user_id) || !game.left_challenge.remove(&user_id) {
+            return;
+        }
+        let name = game.member(user_id).map(|member| member.name.clone()).unwrap_or_default();
+        (self.log)(&format!("{name} entered game {game_id}'s challenge again"));
+        self.announce_joiners(game_id);
     }
 
     /// A S.K.A.T.E. participant's report that its round waits for another's facts at a tick (PC
@@ -1278,20 +1430,15 @@ impl ServerCore {
         self.announce_joiners(game_id);
     }
 
-    /// A Spot Battle in play takes in the members waiting to join it (PC port addition, user
-    /// request), where the original left them in its pre-game lobby until its end: its
-    /// participants hear that one waits (`ChallengeJoining`), once a battle, and the first whose
-    /// battle ends a turn sends the battle's state (`ClientMessage::Carry`), from which the
-    /// server starts it again with the waiting members in it (`restart_with`).
+    /// A Spot Battle or 1-Up in play takes in the members waiting to join it (PC port addition,
+    /// user request), where the original left them in its pre-game lobby until its end: its
+    /// participants hear that one waits (`ChallengeJoining`), once a challenge, and the first
+    /// whose challenge ends a turn or run sends the challenge's state (`ClientMessage::Carry`),
+    /// from which the server starts it again with the waiting members in it (`restart_with`).
     fn announce_joiners(&mut self, game_id: u32) {
         let Some(game) = self.games.get_mut(&game_id) else { return };
         let playing = matches!(game.phase, GamePhase::Challenge { all_complete: false, .. });
-        if !playing
-            || game.attributes.challenge_type != challenge::OWN_THE_SPOT
-            || game.activity.is_some()
-            || game.joining == Some(game.session)
-            || game.joiners().is_empty()
-        {
+        if !playing || !game.takes_joiners() || game.joining == Some(game.session) || game.joiners().is_empty() {
             return;
         }
         game.joining = Some(game.session);
@@ -1304,11 +1451,12 @@ impl ServerCore {
     }
 
     /// `ClientMessage::Carry` (PC port addition): the battle's state at the turn it has just
-    /// ended, from the first participant to get there. The battle loads again, a new challenge
-    /// of the game, for its participants and every member waiting to join it, after `data` for
-    /// all of them to start from. The console that sent it holds its battle at that turn, so the
-    /// restart comes even if the waiting member has left since. A battle its host had ended is
-    /// ended again once it has started.
+    /// ended, or the 1-Up's where its next run was about to be set up, from the first
+    /// participant to get there. The challenge loads again, a new challenge of the game, for its
+    /// participants and every member waiting to join it, after `data` for all of them to start
+    /// from. The console that sent it holds its challenge there, so the restart comes even if
+    /// the waiting member has left since. A battle its host had ended is ended again once it
+    /// has started.
     fn restart_with(&mut self, game_id: u32, user_id: u64, session: u32, data: Vec<u8>, now: Instant) {
         let Some(game) = self.games.get_mut(&game_id) else { return };
         if session != game.session
@@ -1323,15 +1471,15 @@ impl ServerCore {
         participants.extend(&joiners);
         participants.truncate(MAX_PLAYERS);
         game.end_again = game.ended == Some(session);
+        game.restarted = true;
         game.session = game.session.wrapping_add(1);
         game.joining = None;
-        game.left_challenge.clear();
         let session = game.session;
         let slots = game.slots(&participants);
         let count = participants.len();
         game.phase = GamePhase::Loading { participants, loaded: BTreeSet::new(), deadline: now + LOAD_TIMEOUT };
         let seed = self.random.next_u32();
-        (self.log)(&format!("game {game_id}: challenge {session} loading, the battle before it with {} more, {count} in all", joiners.len()));
+        (self.log)(&format!("game {game_id}: challenge {session} loading, the challenge before it with {} more, {count} in all", joiners.len()));
         self.broadcast(game_id, &ServerMessage::ChallengeCarry(data), None);
         self.broadcast(game_id, &ServerMessage::GameReset { kind: reset::LOAD_CHALLENGE, seed, session, participants: slots, activity: 0 }, None);
     }
@@ -1417,7 +1565,9 @@ impl ServerCore {
                 let seed = self.random.next_u32();
                 game.session = game.session.wrapping_add(1);
                 game.left_challenge.clear();
+                game.left_addresses.clear();
                 game.end_again = false;
+                game.restarted = false;
                 let session = game.session;
                 let slots = game.slots(&participants);
                 game.phase = GamePhase::Loading { participants, loaded: BTreeSet::new(), deadline: now + LOAD_TIMEOUT };
@@ -1485,16 +1635,43 @@ impl ServerCore {
                 };
                 self.broadcast(game_id, &ServerMessage::ChallengeOption { option: kind, value: told }, None);
             }
-            // PC port addition: the host ends a challenge that has no end of its own, once. Every
-            // member hears it; the participants' consoles carry it to the tick they all end at.
+            // PC port addition: the host ends the challenge in play, of any type, once. A Spot
+            // Battle in play ends at its next turn as its last round's end does: every member
+            // hears it, and the participants' consoles carry it to the tick they all end at. One
+            // loading again for a joiner is ended again as it starts. Any other challenge, and a
+            // challenge still loading, goes back to lobby skate at once, as one every participant
+            // left does: every member hears the end, then the reset. A challenge every participant
+            // has completed ends by itself.
             request::END_CHALLENGE => {
                 let Some(game) = self.games.get_mut(&game_id) else { return };
-                if !game.endless() || !matches!(game.phase, GamePhase::Challenge { .. }) || game.ended == Some(game.session) {
+                let session = game.session;
+                if game.ended == Some(session) {
                     return;
                 }
-                game.ended = Some(game.session);
-                (self.log)(&format!("game {game_id}'s host ended challenge {}", game.session));
-                self.broadcast(game_id, &ServerMessage::ChallengeEnded, None);
+                let spot_battle = game.spot_battle();
+                match game.phase {
+                    GamePhase::Challenge { all_complete: false, .. } if spot_battle => {
+                        game.ended = Some(session);
+                        (self.log)(&format!("game {game_id}'s host ended challenge {session}"));
+                        self.broadcast(game_id, &ServerMessage::ChallengeEnded, None);
+                    }
+                    GamePhase::Loading { .. } if spot_battle && game.restarted => {
+                        if !game.end_again {
+                            game.end_again = true;
+                            (self.log)(&format!("game {game_id}'s host ended challenge {session} as it loads again"));
+                        }
+                    }
+                    GamePhase::Loading { .. } | GamePhase::Challenge { all_complete: false, .. } => {
+                        game.ended = Some(session);
+                        game.phase = GamePhase::LobbySkate;
+                        game.activity = None;
+                        game.end_again = false;
+                        (self.log)(&format!("game {game_id}'s host ended challenge {session}, back to lobby skate"));
+                        self.broadcast(game_id, &ServerMessage::ChallengeEnded, None);
+                        self.broadcast(game_id, &ServerMessage::GameReset { kind: reset::LOBBY_SKATE, seed: 0, session, participants: [0; MAX_PLAYERS], activity: 0 }, None);
+                    }
+                    _ => {}
+                }
             }
             // PC port addition: the host hands the game to another member, the host from now on
             // for every member, in any phase. A member no longer in the game (gone as the request
@@ -1512,6 +1689,7 @@ impl ServerCore {
                 game.host = Some(value);
                 (self.log)(&format!("game {game_id}'s host handed it to {name}"));
                 self.broadcast(game_id, &ServerMessage::HostChanged { user_id: value }, None);
+                self.send_lobby_code(game_id);
             }
             _ => {}
         }
@@ -1602,6 +1780,10 @@ impl ServerCore {
         }
         game.proposal = None;
         game.activity = Some(activity);
+        game.left_challenge.clear();
+        game.left_addresses.clear();
+        game.end_again = false;
+        game.restarted = false;
         let seed = self.random.next_u32();
         game.session = game.session.wrapping_add(1);
         let session = game.session;
@@ -1675,7 +1857,7 @@ impl ServerCore {
                     deadline: None,
                     stalls: BTreeMap::new(),
                 };
-                let end_again = std::mem::take(&mut game.end_again) && game.endless();
+                let end_again = std::mem::take(&mut game.end_again) && game.spot_battle();
                 if end_again {
                     game.ended = Some(session);
                 }

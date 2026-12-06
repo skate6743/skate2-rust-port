@@ -97,6 +97,11 @@ pub struct TricksBackend {
     pub sequence_on: bool,
     pub sequence_score: u32,
     pub sequence_sketchy: bool,
+    /// Skate 3's landing flags (TU3 `TricksBackEnd` +0x98 sketchy, +0x99 clean; its
+    /// `GetGeneralInfo` `0x825c2d90` hands them to the trick display): taken from each landing
+    /// (`0x82773c00`), cleared as a trick begins (`PhysOutModule_Hud::Update` `0x8277560c`).
+    /// None outside Skate 3 physics.
+    pub skate3_landing: Option<LandingGrade>,
     pub converted: bool,
     pub multiplier: f32,
     pub line_seconds: f32,
@@ -133,7 +138,7 @@ impl Default for TricksBackend {
             is_jacked:false,can_show_jacked_overlay:false,
             current: None, completion: Completion::None, sequence_id: 0,
             total_tricks: 0, tricks_in_sequence: 0, sequence_on: false,
-            sequence_score: 0, sequence_sketchy: false, converted: false,
+            sequence_score: 0, sequence_sketchy: false, skate3_landing: None, converted: false,
             multiplier: 0., line_seconds: 0., line_points: 0, line_max_points: 0,
             line_score: 0, line_on: false, momentum_points: 0, spins: 0, flips: 0,
             switched: false, fakie: false, aerial: false, trick_started: false,
@@ -157,7 +162,7 @@ impl TricksBackend {
         self.spins = 0; self.flips = 0; self.sequence_id = 0;
         self.total_tricks = 0; self.aerial = false; self.trick_started = false;
         self.multiplier = 0.; self.powerslide_length = 0.; self.sequence_score = 0;
-        self.drop_height = 0.; self.sequence_sketchy = false; self.air_time = 0.;
+        self.drop_height = 0.; self.sequence_sketchy = false; self.skate3_landing = None; self.air_time = 0.;
         self.line_score = 0; self.manual_length = 0.; self.line_on = false;
         self.current_tricks = 0; self.current_line_tricks = 0; self.converted = false;
     }
@@ -186,6 +191,7 @@ impl TricksBackend {
         }}
         let new_trick = if let Some(trick) = &f.begun {
             self.sequence_sketchy = false;
+            self.skate3_landing = None;
             self.converted = false;
             self.active_spin = true;
             Some(trick)
@@ -221,7 +227,10 @@ impl TricksBackend {
         self.switched = f.switched; self.fakie = f.fakie;
         if f.aerial { self.air_on = true; }
         if f.air_finished {
-            if f.just_landed { self.sequence_sketchy = f.sketchy; }
+            if f.just_landed {
+                self.sequence_sketchy = f.sketchy;
+                self.skate3_landing = f.skate3_landing_grade;
+            }
             self.air_on = false;
             if f.landed_drop > 0. { self.drop_height = f.landed_drop; }
             events.push(DisplayEvent::AirFinished(f.landed_height + f.landed_drop));
@@ -294,6 +303,23 @@ mod tests {
             ..Default::default() }, &mut e).unwrap();
         assert!(b.wiped_out); assert_eq!(b.total_tricks, 0);
         assert_eq!(e, [DisplayEvent::Landed]);
+    }
+    /// TU3: each landing sets the flags anew, a trick's begin clears them.
+    #[test]
+    fn skate3_landing_flags_follow_each_landing_until_the_next_trick() {
+        let mut b = TricksBackend::default(); let mut e = Vec::new();
+        let landing = |grade| PhysicsFrame { air_finished: true, just_landed: true, skate3_landing_grade: grade, ..Default::default() };
+        b.consume(&landing(Some(LandingGrade::Clean)), &mut e).unwrap();
+        assert_eq!(b.skate3_landing, Some(LandingGrade::Clean));
+        b.consume(&PhysicsFrame { air_finished: true, skate3_landing_grade: None, ..Default::default() }, &mut e).unwrap();
+        assert_eq!(b.skate3_landing, Some(LandingGrade::Clean), "an air's end with no landing leaves them");
+        b.consume(&landing(Some(LandingGrade::Sketchy)), &mut e).unwrap();
+        assert_eq!(b.skate3_landing, Some(LandingGrade::Sketchy));
+        b.consume(&PhysicsFrame { begun: Some(trick()), ..Default::default() }, &mut e).unwrap();
+        assert_eq!(b.skate3_landing, None);
+        b.consume(&landing(Some(LandingGrade::Clean)), &mut e).unwrap();
+        b.consume(&landing(None), &mut e).unwrap();
+        assert_eq!(b.skate3_landing, None, "a landing neither clean nor sketchy");
     }
     #[test]
     fn clear_data_preserves_distinct_reset_and_meter_fields() {

@@ -455,6 +455,8 @@ pub(crate) fn run(root: &std::path::Path) -> RenderResult<()> {
         no_command_reported: false,
         // Wait for the window's actual focus event before admitting focus-gain input.
         focused: false,
+        focused_once: false,
+        background_input: true,
         ctrl_held: false,
         alt_held: false,
         ollie_demo,
@@ -550,6 +552,11 @@ struct LiveSkatingClient {
     presented_completion_counter: Arc<AtomicU64>,
     no_command_reported: bool,
     focused: bool,
+    /// The window has had the focus since it opened: a window opened in the background takes no
+    /// pad input before it is first focused.
+    focused_once: bool,
+    /// Control Settings' Take Input on Window Focus Loss as its row has it.
+    background_input: bool,
     /// The keyboard's Ctrl and Alt, for the text prompts' Ctrl+A (AltGr reads as both).
     ctrl_held: bool,
     alt_held: bool,
@@ -1264,7 +1271,8 @@ impl LiveSkatingClient {
         }
         if let WindowEvent::Focused(focused) = event {
             self.focused = *focused;
-            self.pad.set_focused(*focused);
+            self.focused_once |= *focused;
+            self.pad.set_focused(self.input_focus());
             // A key let go while the window had no focus sends no release.
             if !*focused {
                 self.ctrl_held = false;
@@ -1278,6 +1286,13 @@ impl LiveSkatingClient {
             }
         }
         Ok(())
+    }
+
+    /// The game takes the pads: its window has the focus, or Take Input on Window Focus Loss is on
+    /// and the window has been focused since it opened. The keyboard (the T that opens the chat,
+    /// a text prompt's typing) reaches the focused window alone.
+    fn input_focus(&self) -> bool {
+        self.focused || (self.background_input && self.focused_once)
     }
 
     fn completion_reached(&self) -> bool {
@@ -2641,6 +2656,40 @@ impl LiveSkatingClient {
                             (sample.right_x,sample.right_y)=flick;
                         }
                     }
+                    // SKATE2_DIAGNOSTIC_PARTY_PLAY_RESTART=<metres>: on the first player's first turn,
+                    // Start once the push reaches that distance from the spawn, then the start hub's
+                    // Restart Challenge and its Yes, with the skater still rolling.
+                    if let Some(at)=std::env::var("SKATE2_DIAGNOSTIC_PARTY_PLAY_RESTART").ok().and_then(|metres|metres.parse::<f32>().ok()) {
+                        use skate2_core::ui::pause_menu::PauseMenuOption;
+                        static RESTART_STEP: AtomicU64=AtomicU64::new(0);
+                        let pause=self.session.pause_menu_snapshot();
+                        let step=RESTART_STEP.load(Ordering::Relaxed);
+                        if step==0 && first && !open && self.party_first_player_turns==1
+                            && let Some((position,_))=self.session.map_player_pose() {
+                            const SPAWN:[f32;2]=[915.8404,19.413025];
+                            const HEADING:[f32;2]=[0.6298591,-0.7765197];
+                            let along=(position[0]-SPAWN[0])*HEADING[0]+(position[1]-SPAWN[1])*HEADING[1];
+                            if along>=at {
+                                let speed=self.session.diagnostic_board_kinematics().map(|(_,_,speed)|speed);
+                                eprintln!("Party Play restart {tick}: Start at along {along:.2} speed {speed:?}");
+                                (sample.buttons,sample.right_x,sample.right_y)=(0x0010,0,0);
+                                RESTART_STEP.store(1,Ordering::Relaxed);
+                            }
+                        } else if step==1 {
+                            (sample.buttons,sample.right_x,sample.right_y)=(0,0,0);
+                            if tick%30==0 && pause.visible {
+                                sample.buttons=match pause.popup {
+                                    Some((_, selected))=>if selected==1 {
+                                        eprintln!("Party Play restart {tick}: Yes");
+                                        RESTART_STEP.store(2,Ordering::Relaxed);
+                                        0x1000
+                                    } else {0x0002},
+                                    None if pause.options()[pause.selected]==PauseMenuOption::RestartChallenge=>0x1000,
+                                    None=>0x0002,
+                                };
+                            }
+                        }
+                    }
                     // SKATE2_DIAGNOSTIC_PARTY_PLAY_CHANGE: X on the results opens Change Game, which
                     // steps to S.K.A.T.E. and its second location, goes back, opens again, returns
                     // to the running game and restarts it with A; `view` stays on the screen after
@@ -3607,7 +3656,7 @@ impl LiveSkatingClient {
         self.pad.set_poll_slot(tick_start.checked_sub(late));
         trace_pad_poll(tick_start, late);
         skate2_core::diagnostics::lean_trace::begin_tick();
-        let replay_or_window_focus = self.pad.demo_sample.is_some() || self.focused;
+        let replay_or_window_focus = self.pad.demo_sample.is_some() || self.input_focus();
         let outcome = self
             .session
             .try_tick(
@@ -3686,6 +3735,8 @@ impl LiveSkatingClient {
         // PC port: the pads' next samples take the stick settings as the Stick Settings rows have
         // them, whose pages show the playing controller's sticks as its pad reports them.
         self.pad.set_stick_settings(options_menu.sticks);
+        self.background_input = options_menu.sticks.background_input;
+        self.pad.set_focused(self.input_focus());
         view.set_stick_preview(self.session.controller_slot().and_then(|slot| self.pad.raw_sticks(slot)))?;
         view.set_free_skate_settings(self.session.free_skate_hud_settings());
         view.set_free_skate_hud(self.session.take_free_skate_hud());
@@ -4181,7 +4232,7 @@ impl LiveSkatingClient {
                     Action::Load(slot)=>self.session.queue_replay_file(crate::replay_media::read_replay(slot)?),
                     Action::Photo(slot)=>{crate::replay_media::photo_texture(slot)?;self.session.skate_reel_photo_opened(slot);}
                     Action::CreateASpot=>self.session.skate_reel_failed("Create-A-Spot features are not implemented yet."),
-                    Action::None|Action::Back|Action::EditNickname=>(),
+                    Action::None|Action::Back|Action::EditNickname|Action::JoinByCode=>(),
                 }Ok(())
             })();
             if let Err(e)=result {self.session.skate_reel_failed(&e.to_string());}

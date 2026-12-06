@@ -163,6 +163,8 @@ pub enum OnlineNotice {
     /// The server does not take the nickname (`leave::KICKED_FOR_NICKNAME`): one with a word of its
     /// list. PC port addition, as the nickname is.
     NicknameNotPermitted,
+    /// Join By Code found no game to join (PC port addition): the server's `PlayNowResult`.
+    CodeJoinFailed(u8),
     /// The game is at a challenge this build lacks, joined or moved to (`SER_GAME_DLC_REQUIRED`).
     DlcRequired,
 }
@@ -222,6 +224,18 @@ pub(super) struct OnlineGame {
     pub(super) round_lock: u32,
     /// The host ended the challenge in play (`ChallengeEnded`); a challenge's load clears it.
     pub(super) challenge_ended: bool,
+    /// Every participant completed the challenge in play (`AllPlayersComplete`): it ends by
+    /// itself. Any reset clears it.
+    pub(super) all_complete: bool,
+    /// PC port addition: the local player left the challenge in play (Leave Challenge, or the
+    /// server took them out of it) and waits in its pre-game lobby; a reset that has them play,
+    /// or the game back in lobby skate, clears it.
+    pub(super) left_challenge: bool,
+    /// The local player asked to enter that challenge again (Enter Challenge), which it does at
+    /// its next turn; cleared with `left_challenge`.
+    pub(super) entering: bool,
+    /// PC port addition: the game's lobby code, which the server tells its host (`LobbyCode`).
+    pub(super) lobby_code: Option<u32>,
 }
 
 impl OnlineGame {
@@ -230,13 +244,21 @@ impl OnlineGame {
         self.handing_to.or(self.host)
     }
 
-    /// PC port: a Spot Battle under Infinite Rounds from its load until the game is back in lobby
-    /// skate, as the server keeps it from matchmaking, while its host has not ended it.
-    fn endless_in_play(&self) -> bool {
+    /// PC port: a challenge of any type from its load until every participant has completed it,
+    /// while its host has not ended it: the host's End Challenge is offered.
+    fn end_offered(&self) -> bool {
+        matches!(self.phase, Phase::LoadingChallenge | Phase::Challenge) && !self.challenge_ended && !self.all_complete
+    }
+
+    /// PC port: the local player left a Spot Battle that still plays, its skater is in the game's
+    /// world and it has not yet asked to enter it again: Enter Challenge is offered. A Spot Battle
+    /// alone takes a player in during it (`ClientMessage::EnterChallenge`).
+    fn enter_offered(&self) -> bool {
         self.attributes.challenge_type == skate2_net::protocol::challenge::OWN_THE_SPOT
-            && self.infinite_rounds
-            && self.phase != Phase::LobbySkate
-            && !self.challenge_ended
+            && self.left_challenge
+            && !self.entering
+            && self.entered
+            && self.end_offered()
     }
 
     fn name(&self, user_id: u64) -> String {
@@ -252,6 +274,8 @@ pub(super) struct Online {
     pub(super) user_id: Option<u64>,
     nickname: String,
     pub(super) searching: Option<MatchRequest>,
+    /// Join By Code's lobby code, while the server looks for its game (PC port addition).
+    pub(super) code_join: Option<u32>,
     pub(super) game: Option<OnlineGame>,
     /// A game joined from the front end or the single player hub, entered once the fade covers.
     pub(super) start: Option<[f32; 16]>,
@@ -444,7 +468,7 @@ impl<T, C> SelectedLiveSession<T, C> {
     /// waits for the next sign-in.
     pub(super) fn online_nickname_changed(&mut self) {
         if matches!(self.online.sign_in, SignIn::Connecting | SignIn::SignedIn) {
-            if self.online.game.is_some() || self.online.searching.is_some() || OnlineConfig::load().nickname.trim() == self.online.nickname {
+            if self.online.game.is_some() || self.online.searching.is_some() || self.online.code_join.is_some() || OnlineConfig::load().nickname.trim() == self.online.nickname {
                 return;
             }
             trace(format_args!("signing in again under the new nickname"));
@@ -458,7 +482,7 @@ impl<T, C> SelectedLiveSession<T, C> {
     /// The front end's matchmaking request (`StateOnlinePlayNow::DoPlayNow` 0x827736b8 or
     /// `DoQuickMatch` 0x827737d0).
     pub(super) fn online_play_now(&mut self, request: MatchRequest) {
-        if !self.online.signed_in() || self.online.searching.is_some() || self.online.game.is_some() {
+        if !self.online.signed_in() || self.online.searching.is_some() || self.online.code_join.is_some() || self.online.game.is_some() {
             return;
         }
         trace(format_args!("play now {request:?}"));
@@ -494,6 +518,7 @@ impl<T, C> SelectedLiveSession<T, C> {
                     let had_game = self.online.game.is_some();
                     self.online.client = None;
                     self.online.searching = None;
+                    self.online.code_join = None;
                     self.online.sign_in = SignIn::Failed(reason);
                     self.online.user_id = None;
                     if had_game {
@@ -588,6 +613,7 @@ impl<T, C> SelectedLiveSession<T, C> {
         eprintln!("online: leaving the game: {reason}");
         self.online.send(ClientMessage::LeaveGame);
         self.online.searching = None;
+        self.online.code_join = None;
         if self.online.game.is_some() {
             return self.online_game_lost(lost);
         }
@@ -874,6 +900,8 @@ impl<T, C> SelectedLiveSession<T, C> {
                 if result != play_now::JOINED {
                     if self.online.searching.take().is_some() {
                         self.online.notices.push(if result == play_now::NO_MATCH { OnlineNotice::NoMatch } else { OnlineNotice::MatchFailed });
+                    } else if self.online.code_join.take().is_some() {
+                        self.online.notices.push(OnlineNotice::CodeJoinFailed(result));
                     } else {
                         self.lobby_join_failed(result);
                     }
@@ -943,6 +971,11 @@ impl<T, C> SelectedLiveSession<T, C> {
             ServerMessage::ChallengeEnded => self.online_challenge_ended(),
             ServerMessage::ChallengeJoining => self.online_challenge_joining(),
             ServerMessage::ChallengeCarry(data) => self.online_challenge_carry(data),
+            ServerMessage::LobbyCode { code } => {
+                if let Some(game) = self.online.game.as_mut() {
+                    game.lobby_code = Some(code);
+                }
+            }
             message => trace(format_args!("unhandled {message:?}")),
         }
         Ok(())
@@ -957,6 +990,7 @@ impl<T, C> SelectedLiveSession<T, C> {
             return self.online_lacks_challenge(&attributes);
         }
         self.online.searching = None;
+        self.online.code_join = None;
         self.online.screen = None;
         self.online.browser = None;
         self.online_end_spectate()?;
@@ -991,6 +1025,10 @@ impl<T, C> SelectedLiveSession<T, C> {
             infinite_rounds: false,
             round_lock: 0,
             challenge_ended: false,
+            all_complete: false,
+            left_challenge: false,
+            entering: false,
+            lobby_code: None,
         });
         self.online.chat = None;
         self.online.event_log.clear();
@@ -1517,6 +1555,18 @@ impl<T, C> SelectedLiveSession<T, C> {
     /// The host menu's End Challenge (PC port addition).
     pub(super) fn online_end_challenge(&mut self) {
         self.online_game_request(request::END_CHALLENGE, 0);
+    }
+
+    /// The pause menu's Enter Challenge (PC port addition): the server takes the local player
+    /// into the Spot Battle it left at the battle's next turn, which loads it again with them in
+    /// it; until then the player waits in the pre-game lobby as before.
+    pub(super) fn online_enter_challenge(&mut self) {
+        let Some(game) = self.online.game.as_mut().filter(|game| game.enter_offered()) else { return };
+        game.entering = true;
+        self.online.lobby_hud_dirty = true;
+        trace(format_args!("entering the challenge again at its next turn"));
+        self.online.event_log.add(EventText::literal(online_challenge::ENTERING_CHALLENGE.to_owned()));
+        self.online.send(ClientMessage::EnterChallenge);
     }
 
     pub(super) fn online_game_request(&mut self, kind: u8, value: u64) {

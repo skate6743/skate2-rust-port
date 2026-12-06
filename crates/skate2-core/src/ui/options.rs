@@ -161,6 +161,9 @@ pub enum Row {
     PollingDelay,
     PollingRate,
     InputDelay,
+    /// PC port addition: Control Settings' Take Input on Window Focus Loss, the pads playing the
+    /// game while another window has the focus; kept in `controller_config.json`.
+    BackgroundInput,
     /// PC port addition: Gameplay Settings' field of view, on Edit Skater's morph knob.
     FieldOfView,
     /// PC port addition: Display Settings' brightness, on the same knob.
@@ -196,7 +199,8 @@ impl Row {
             | Self::FpsCounter | Self::Fullscreen | Self::Subtitles | Self::CameraAngle | Self::GrindTransparency
             | Self::MiniMap | Self::Hud | Self::OffboardYAxis | Self::Vibration | Self::ShowLobbyChat
             | Self::ShowGhostPlayers | Self::SkateDuringTurnWait | Self::StickMultiplier | Self::PhysicsMode | Self::Difficulty
-            | Self::Weather | Self::PuddlePhysics | Self::OnlineSpeed | Self::ShuvBounce | Self::PollingRate => "selector",
+            | Self::Weather | Self::PuddlePhysics | Self::OnlineSpeed | Self::ShuvBounce | Self::PollingRate
+            | Self::BackgroundInput => "selector",
         }
     }
     /// `gGameOptionsItems`' title id; the PC rows carry literal text.
@@ -241,6 +245,7 @@ impl Row {
             Self::PollingDelay => "Polling & Delay",
             Self::PollingRate => "Polling Rate",
             Self::InputDelay => "Added Input Delay",
+            Self::BackgroundInput => "Take Input on Window Focus Loss",
             Self::FieldOfView => "Field of View",
             Self::Brightness => "Brightness",
             Self::PhysicsSettings => "Physics Settings",
@@ -308,9 +313,16 @@ const VIDEO_FREESKATE: &[Row] = &[
     Row::OnlineSpeed,
     Row::FieldOfView,
 ];
-/// `gGameOptionsScreens` row 8, with the PC Stick Settings page, Trigger Threshold knob and
-/// Polling & Delay page last.
-const CONTROL: &[Row] = &[Row::OffboardYAxis, Row::Vibration, Row::StickSettings, Row::TriggerThreshold, Row::PollingDelay];
+/// `gGameOptionsScreens` row 8, with the PC Stick Settings page, Trigger Threshold knob, Take
+/// Input on Window Focus Loss toggle and Polling & Delay page last.
+const CONTROL: &[Row] = &[
+    Row::OffboardYAxis,
+    Row::Vibration,
+    Row::StickSettings,
+    Row::TriggerThreshold,
+    Row::BackgroundInput,
+    Row::PollingDelay,
+];
 /// PC port addition: when a tick's poll reads the pads, and how long before it.
 const POLLING_DELAY: &[Row] = &[Row::PollingRate, Row::InputDelay];
 const STICK_SETTINGS: &[Row] = &[Row::LeftStick, Row::RightStick, Row::ResetSticks];
@@ -819,6 +831,13 @@ impl Controller {
             };
             return Action::None;
         }
+        if row == Row::BackgroundInput {
+            // PC port addition: on or off, either key flipping it, which the pads follow at once;
+            // kept in controller_config.json.
+            self.sounds.push(if input.right { "FE_SOUND_CORE_NAV_RIGHT" } else { "FE_SOUND_CORE_NAV_LEFT" });
+            self.state.sticks.background_input = !self.state.sticks.background_input;
+            return Action::None;
+        }
         let step = if input.right { 1.0 } else { -1.0 };
         let volume = match row {
             Row::SfxVolume => {
@@ -1038,6 +1057,7 @@ impl Controller {
                         trigger_threshold: self.state.sticks.trigger_threshold,
                         input_delay: self.state.sticks.input_delay,
                         polling: self.state.sticks.polling,
+                        background_input: self.state.sticks.background_input,
                         ..ControllerSettings::VANILLA
                     };
                 }
@@ -1415,10 +1435,12 @@ mod tests {
         }
         menu.update(press(|i| i.select = true), &mut settings);
         assert_eq!(menu.snapshot().page, Page::Control);
-        // Up from the first row wraps to the last, Polling & Delay; the threshold's knob is the
-        // row above it.
+        // Up from the first row wraps to the last, Polling & Delay; the threshold's knob is two
+        // rows above it, over Take Input on Window Focus Loss.
         menu.update(press(|i| i.up = true), &mut settings);
         assert_eq!(menu.snapshot().rows()[menu.snapshot().selected], Row::PollingDelay);
+        menu.update(press(|i| i.up = true), &mut settings);
+        assert_eq!(menu.snapshot().rows()[menu.snapshot().selected], Row::BackgroundInput);
         menu.update(press(|i| i.up = true), &mut settings);
         assert_eq!(menu.snapshot().rows()[menu.snapshot().selected], Row::TriggerThreshold);
         assert_eq!(Row::TriggerThreshold.kind(), "morph");
@@ -1460,6 +1482,29 @@ mod tests {
             menu.sticks(),
             ControllerSettings { trigger_threshold: DEFAULT_TRIGGER_THRESHOLD + 1, ..ControllerSettings::VANILLA }
         );
+    }
+    #[test]
+    fn take_input_on_window_focus_loss_is_on_until_turned_off_and_kept_with_the_pads() {
+        let mut settings = ProfileSettings::default();
+        let mut menu = Controller::default();
+        menu.load_sticks(ControllerSettings::DEFAULT);
+        menu.open(false, VideoScreen::MainMenu, &settings);
+        menu.acknowledge_intro();
+        for _ in 0..2 {
+            menu.update(press(|i| i.down = true), &mut settings);
+        }
+        menu.update(press(|i| i.select = true), &mut settings);
+        // Control Settings: the toggle sits above Polling & Delay, the last row.
+        menu.update(press(|i| i.up = true), &mut settings);
+        menu.update(press(|i| i.up = true), &mut settings);
+        assert_eq!(menu.snapshot().rows()[menu.snapshot().selected], Row::BackgroundInput);
+        assert_eq!((Row::BackgroundInput.kind(), Row::BackgroundInput.title()), ("selector", "Take Input on Window Focus Loss"));
+        assert!(menu.sticks().background_input, "on without a saved setting");
+        menu.update(press(|i| i.left = true), &mut settings);
+        assert!(!menu.sticks().background_input);
+        assert!(menu.sticks_dirty() && !menu.dirty() && !menu.display_dirty(), "kept in controller_config.json");
+        menu.update(press(|i| i.right = true), &mut settings);
+        assert!(menu.sticks().background_input && !menu.sticks_dirty());
     }
     #[test]
     fn the_input_delay_slides_a_millisecond_at_a_time_and_x_puts_it_back_to_none() {

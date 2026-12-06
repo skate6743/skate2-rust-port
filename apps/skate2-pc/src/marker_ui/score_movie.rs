@@ -4,6 +4,8 @@ use super::{assets::Assets, clips::Clip};
 use crate::gpu_renderer::RenderResult;
 #[path = "score_context.rs"]
 mod context_movie;
+#[path = "score_landing.rs"]
+mod landing;
 use skate2_core::ui::{
     trick_backend::{PhysicsFrame, TricksBackend},
     trick_display::{DisplayTuning, MovieCommand, TrickDisplay},
@@ -31,6 +33,8 @@ pub(super) struct ScoreMovie {
     context: skate2_core::ui::trick_context::ContextDisplay,
     context_visible: [bool; 7],
     context_millisecond_remainder: f64,
+    /// PC port addition (user request): Skate 3's clean and sketchy landing label.
+    landing: landing::LandingLabel,
 }
 impl ScoreMovie {
     pub fn take_jacked_request(&mut self)->bool{
@@ -55,10 +59,12 @@ impl ScoreMovie {
             last_switch: false, last_fakie: false, active_index: 0, target_index: 0,
             displayed: 0, outro: false, sounds: Vec::new(), jolt: None,
             context: Default::default(), context_visible: [false; 7], context_millisecond_remainder: 0.,
+            landing: Default::default(),
         })
     }
     pub fn tick(&mut self, assets: &Assets) -> RenderResult<()> {
         self.root.tick(assets)?;
+        self.landing.tick(self.root.named(&["mcScoreModes", "mcScore"])?);
         // Apt tick82a21c10 advances the display list BEFORE RunActions.
         // HUD SetScreenState calls after AptIntegration::Update82640220
         // leave goto frame actions queued until this next authored step.
@@ -189,12 +195,19 @@ impl ScoreMovie {
             let text = format_score(assets,score)?;
             for label in ["labelText", "labelTextGlow"] { score_clip.named(&[label])?.text = Some(text.clone()); }
             self.root.named(&["mcScoreModes"])?.goto(assets,"set")?;
+            // PC port addition (user request): Skate 3's UpdateTrickScoring plays the landing's
+            // label here, past the score.
+            let title = self.root.named(&["mcScoreModes", "mcLinescore"])?.children.values()
+                .find(|child| child.entry.name.as_deref() == Some("mcLinetitle")).cloned().ok_or("line title absent")?;
+            let landing = self.backend.skate3_landing;
+            self.landing.score_shown(assets, self.root.named(&["mcScoreModes", "mcScore"])?, &title, landing)?;
             if self.backend.line_seconds as i32 <= 0 {
                 self.root.named(&["multiplier_mc"])?.goto(assets,"clear")?;
                 self.root.named(&["multiplier_mc", "multiTimer_mc"])?.goto_number(assets,500)?;
             }
         } else {
             self.clear(assets)?;
+            self.landing.score_cleared();
             self.root.named(&["mcScoreModes"])?.goto(assets,"hide")?;
         }
         let line = self.root.named(&["mcScoreModes", "mcLinescore"])?;

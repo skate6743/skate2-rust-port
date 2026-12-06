@@ -12,7 +12,7 @@
 
 use super::{SelectedLiveError, SelectedLiveSession, error, trace};
 use crate::challenge::mission::MissionFrame;
-use crate::challenge::players::{OnlineChallenge, PT_HUMAN, PlayersBackEnd, SpotBattleCarry};
+use crate::challenge::players::{ChallengeCarry, OneUpCarry, OneUpPlayer, OnlineChallenge, PT_HUMAN, PlayersBackEnd, SpotBattleCarry};
 use crate::challenge::results::{OnlineResultRow, OnlineResults};
 use crate::challenge::system::Output;
 use crate::online::catalog;
@@ -99,9 +99,11 @@ const SPOT_GRACE: std::time::Duration = std::time::Duration::from_secs(8);
 /// next, so a console whose game parted from the others' waits on another turn than theirs, and
 /// every one of them waits on it.
 const STALL_TICKS: u32 = 240;
-/// PC port (user request): the log's lines for the host's Infinite Rounds and its end of such a
-/// battle.
+/// PC port (user request): the log's lines for the host's Infinite Rounds and its end of a
+/// challenge.
 pub(super) const HOST_ENDED_CHALLENGE: &str = "The host has ended the challenge.";
+/// PC port (user request): the log's line for the local player's Enter Challenge.
+pub(super) const ENTERING_CHALLENGE: &str = "You will enter the challenge at its next turn.";
 pub(super) const INFINITE_ROUNDS_ENABLED: &str = "The host has enabled infinite rounds.";
 pub(super) const INFINITE_ROUNDS_DISABLED: &str = "The host has disabled infinite rounds.";
 /// PC port (user request): the log's line for the host's Round Lock turned off; set, the line
@@ -324,6 +326,10 @@ pub(super) struct Round {
     /// PC port (user request): a Spot Battle the host started with Infinite Rounds on, as the
     /// game had it at the round's load on every console.
     pub(super) infinite_rounds: bool,
+    /// PC port (user request): a Spot Battle, whose host's end its script takes at its next turn
+    /// (`ChallengeSystem::end_by_host`); any other challenge the host ends goes back to lobby
+    /// skate with the server's reset.
+    pub(super) host_endable: bool,
     /// PC port (user request): the host's Round Lock of a 1-Up, as the game had it at the
     /// round's load on every console (0 without one).
     pub(super) round_lock: u32,
@@ -337,11 +343,14 @@ pub(super) struct Round {
     end_due: bool,
     /// PC port (user request): a Spot Battle, which takes in the players who join it in play.
     spot_battle: bool,
-    /// A player waits to join it (`ServerMessage::ChallengeJoining`): the battle's next turn
-    /// does not start, and its state goes to the server instead.
+    /// PC port (user request): a 1-Up that runs Skate 3's own graph, which takes in the players
+    /// who join it in play.
+    one_up: bool,
+    /// A player waits to join it (`ServerMessage::ChallengeJoining`): the battle's next turn,
+    /// or the 1-Up's next run, does not start, and its state goes to the server instead.
     join_wanted: bool,
-    /// The state this battle starts from (`ServerMessage::ChallengeCarry`), until it starts: one
-    /// the server loaded again for a player who joined the battle before it.
+    /// The state this challenge starts from (`ServerMessage::ChallengeCarry`), until it starts:
+    /// one the server loaded again for a player who joined the challenge before it.
     carry: Option<Vec<u8>>,
 }
 
@@ -410,20 +419,22 @@ impl Round {
             nis_delivered: 0,
             speech_delivered: BTreeMap::new(),
             infinite_rounds: false,
+            host_endable: false,
             round_lock: 0,
             end_pending: false,
             ended: false,
             end_due: false,
             spot_battle: false,
+            one_up: false,
             join_wanted: false,
             carry: None,
         }
     }
 
-    /// The host ended the challenge: an infinite battle still in play takes it at the tick the
-    /// next facts' notes name.
+    /// The host ended the challenge: a battle still in play takes it at the tick the next facts'
+    /// notes name.
     fn host_ended(&mut self) {
-        if self.infinite_rounds && !self.ended && matches!(self.stage, Stage::Loading { .. } | Stage::Running) {
+        if self.host_endable && !self.ended && matches!(self.stage, Stage::Loading { .. } | Stage::Running) {
             self.end_pending = true;
         }
     }
@@ -742,7 +753,7 @@ impl Round {
                     disconnects.push(player);
                 }
             }
-            if note.ended && self.infinite_rounds && !self.ended {
+            if note.ended && self.host_endable && !self.ended {
                 trace(format_args!("tick {tick}: the host ended the challenge"));
                 self.ended = true;
                 self.end_due = true;
@@ -908,6 +919,109 @@ fn decode_carry(data: &[u8], players: &[u64]) -> Option<SpotBattleCarry> {
     Some(carry)
 }
 
+/// A Skate 3 1-Up's state as it travels (`ClientMessage::Carry`, PC port addition), its players
+/// by user id; its first byte tells it from a Spot Battle's ([`CARRY_VERSION`]). Version 2: the
+/// round's start and wait and whether the round was restarted; every player's letters,
+/// elimination, best score and attempt; the players still in the 1-Up; the players in the round
+/// from the next run's player on; the round's leader with the round's best score.
+const ONE_UP_CARRY_VERSION: u8 = 2;
+
+/// The 1-Up's state for the server, its players named by user id; `None` if it names a player
+/// the table has not.
+fn encode_one_up_carry(carry: &OneUpCarry, players: &[u64]) -> Option<Vec<u8>> {
+    use skate2_net::codec::Writer;
+    let user = |index: i32| usize::try_from(index).ok().and_then(|index| players.get(index)).copied();
+    let small = |n: i32| u8::try_from(n.clamp(0, i32::from(u8::MAX))).unwrap_or(u8::MAX);
+    let mut w = Writer::new();
+    w.u8(ONE_UP_CARRY_VERSION);
+    w.varint(u64::try_from(carry.start.max(0)).unwrap_or(0));
+    w.varint(u64::try_from(carry.wait.max(0)).unwrap_or(0));
+    w.u8(u8::from(carry.restarted));
+    w.u8(u8::try_from(carry.players.len()).ok()?);
+    for player in &carry.players {
+        w.u64(user(player.player)?);
+        w.u8(small(player.letters));
+        w.u8(u8::from(player.eliminated));
+        w.signed(i64::from(player.best));
+        w.u8(u8::from(player.attempted));
+    }
+    for list in [&carry.alive, &carry.in_round] {
+        w.u8(u8::try_from(list.len()).ok()?);
+        for &index in list {
+            w.u64(user(index)?);
+        }
+    }
+    match carry.leader {
+        Some((leader, score)) => {
+            w.u8(1);
+            w.u64(user(leader)?);
+            w.signed(i64::from(score));
+        }
+        None => w.u8(0),
+    }
+    Some(w.into_vec())
+}
+
+/// The state a restarted 1-Up starts from, for its own table. A carried player no longer in the
+/// table is left out (a leader who left marks the round to start again); the players who were
+/// not in the 1-Up before (`joined`) are still in it, after the players carried, and in the
+/// round, after the players carried who have still to run against the round's leader (before
+/// the leader, who comes last of the round from its next run on), else after all of them.
+/// `None` for bytes that are no such state.
+fn decode_one_up_carry(data: &[u8], players: &[u64]) -> Option<OneUpCarry> {
+    use skate2_net::codec::Reader;
+    let index = |user_id: u64| players.iter().position(|&player| player == user_id).and_then(|index| i32::try_from(index).ok());
+    let mut r = Reader::new(data);
+    if r.u8().ok()? != ONE_UP_CARRY_VERSION {
+        return None;
+    }
+    let start = i32::try_from(r.varint().ok()?).ok()?;
+    let wait = i32::try_from(r.varint().ok()?).ok()?;
+    let mut carry = OneUpCarry { start, wait, restarted: r.u8().ok()? != 0, ..OneUpCarry::default() };
+    let count = usize::from(r.u8().ok()?);
+    if count > MAX_PLAYERS {
+        return None;
+    }
+    for _ in 0..count {
+        let user_id = r.u64().ok()?;
+        let (letters, eliminated) = (i32::from(r.u8().ok()?), r.u8().ok()? != 0);
+        let (best, attempted) = (i32::try_from(r.signed().ok()?).ok()?, r.u8().ok()? != 0);
+        let Some(player) = index(user_id) else { continue };
+        if carry.players.iter().any(|row| row.player == player) {
+            return None;
+        }
+        carry.players.push(OneUpPlayer { player, letters, eliminated, best, attempted });
+    }
+    let mut lists = [Vec::new(), Vec::new()];
+    for list in &mut lists {
+        let count = usize::from(r.u8().ok()?);
+        if count > MAX_PLAYERS {
+            return None;
+        }
+        for _ in 0..count {
+            let Some(player) = index(r.u64().ok()?) else { continue };
+            if list.contains(&player) {
+                return None;
+            }
+            list.push(player);
+        }
+    }
+    if r.u8().ok()? != 0 {
+        let (leader, score) = (r.u64().ok()?, i32::try_from(r.signed().ok()?).ok()?);
+        match index(leader) {
+            Some(player) => carry.leader = Some((player, score)),
+            None => carry.leader_left = true,
+        }
+    }
+    r.finish().ok()?;
+    let [alive, in_round] = lists;
+    carry.joined = (0..i32::try_from(players.len()).ok()?).filter(|&player| !carry.players.iter().any(|row| row.player == player)).collect();
+    carry.alive = alive.into_iter().chain(carry.joined.iter().copied()).collect();
+    let before = carry.leader.and_then(|(leader, _)| in_round.iter().position(|&player| player == leader)).unwrap_or(in_round.len());
+    carry.in_round = in_round[..before].iter().chain(&carry.joined).chain(&in_round[before..]).copied().collect();
+    Some(carry)
+}
+
 /// The players back end of an online challenge (`StateOnlineGame::UpdateGameInfo` 0x827538c8):
 /// a `PT_Human` per player of the `GameReset` table with the player's name; the local player's
 /// rows are the profile's.
@@ -1059,6 +1173,13 @@ impl<T, C> SelectedLiveSession<T, C> {
             if kind != reset::CHALLENGE {
                 game.challenge_ended = false;
             }
+            game.all_complete = false;
+            // PC port: a local player who left the challenge waits for its end, through the
+            // battle's loads for joiners that leave them out, until one has them play.
+            if kind == reset::LOBBY_SKATE || local.is_some() {
+                game.left_challenge = false;
+                game.entering = false;
+            }
         }
         // A carried state is the next load's alone.
         if kind == reset::LOBBY_SKATE {
@@ -1139,7 +1260,16 @@ impl<T, C> SelectedLiveSession<T, C> {
         } else {
             0
         };
-        let online = OnlineChallenge { local_player: local, players: i32::try_from(players.len()).unwrap_or(0), infinite_rounds, round_lock, ..OnlineChallenge::default() };
+        // PC port: a Spot Battle's script takes the host's End Challenge at its next turn.
+        let host_endable = game_type == Some(OWN_THE_SPOT) && activity.is_none() && !own_graph;
+        let online = OnlineChallenge {
+            local_player: local,
+            players: i32::try_from(players.len()).unwrap_or(0),
+            infinite_rounds,
+            host_endable,
+            round_lock,
+            ..OnlineChallenge::default()
+        };
         self.start_online_challenge_load(challenge, Arc::new(backend), online)?;
         trace(format_args!("loading challenge {challenge:016x} as player {local} of {}", players.len()));
         let turn_based = game_type.is_some_and(|kind| matches!(kind, 4 | 9 | 31 | 32));
@@ -1152,14 +1282,16 @@ impl<T, C> SelectedLiveSession<T, C> {
         round.stall_reports = game_type == Some(SKATE);
         round.own_graph = own_graph;
         round.infinite_rounds = infinite_rounds;
+        round.host_endable = host_endable;
         round.round_lock = round_lock;
         if round_lock != 0 {
             trace(format_args!("the 1-Up's rounds are locked to round {round_lock}"));
         }
-        // PC port: a Spot Battle takes joiners in, and one loaded again for a joiner starts from
-        // the state the server sent ahead of this load.
+        // PC port: a Spot Battle, and a 1-Up that runs Skate 3's own graph, take joiners in, and
+        // one loaded again for a joiner starts from the state the server sent ahead of this load.
         round.spot_battle = game_type == Some(OWN_THE_SPOT) && round.activity.is_none() && !own_graph;
-        round.carry = self.online.carry.take().filter(|_| round.spot_battle);
+        round.one_up = own_graph && net_type == skate2_net::protocol::challenge::ONE_UP;
+        round.carry = self.online.carry.take().filter(|_| round.spot_battle || round.one_up);
         self.online.round = Some(round);
         Ok(())
     }
@@ -1274,13 +1406,26 @@ impl<T, C> SelectedLiveSession<T, C> {
         round.start(players, local);
         let challenge = round.challenge;
         let infinite_rounds = round.infinite_rounds;
+        let host_endable = round.host_endable;
         let round_lock = round.round_lock;
-        let carry_wanted = round.spot_battle && round.join_wanted;
+        let carry_wanted = (round.spot_battle || round.one_up) && round.join_wanted;
+        let one_up = round.one_up;
         let restore = round.carry.take().and_then(|data| {
-            let restore = decode_carry(&data, &round.players);
+            let restore = if one_up {
+                decode_one_up_carry(&data, &round.players).map(ChallengeCarry::OneUp)
+            } else {
+                decode_carry(&data, &round.players).map(ChallengeCarry::SpotBattle)
+            };
             match &restore {
-                Some(carry) => trace(format_args!("the battle goes on from round {}, {} of {} turns played", carry.round, carry.played, carry.order.len())),
-                None => trace(format_args!("the battle's carried state ({} bytes) does not read: it starts at its first round", data.len())),
+                Some(ChallengeCarry::SpotBattle(carry)) => trace(format_args!("the battle goes on from round {}, {} of {} turns played", carry.round, carry.played, carry.order.len())),
+                Some(ChallengeCarry::OneUp(carry)) => trace(format_args!(
+                    "the 1-Up goes on from start {}, {} players in it, {} in the round, {} joined",
+                    carry.start,
+                    carry.alive.len(),
+                    carry.in_round.len(),
+                    carry.joined.len()
+                )),
+                None => trace(format_args!("the challenge's carried state ({} bytes) does not read: it starts at its first round", data.len())),
             }
             restore
         });
@@ -1288,7 +1433,16 @@ impl<T, C> SelectedLiveSession<T, C> {
         let world = career.system.world_mut();
         world.players = Some(Arc::new(backend));
         world.local_player = local;
-        world.online = Some(OnlineChallenge { local_player: local, players: count, infinite_rounds, round_lock, carry_wanted, restore, ..OnlineChallenge::default() });
+        world.online = Some(OnlineChallenge {
+            local_player: local,
+            players: count,
+            infinite_rounds,
+            host_endable,
+            round_lock,
+            carry_wanted,
+            restore,
+            ..OnlineChallenge::default()
+        });
         career.online_random = Some(random);
         career.start_online_main_challenge(challenge);
         trace(format_args!("challenge {challenge:016x} started as player {local} of {count}"));
@@ -1700,6 +1854,8 @@ impl<T, C> SelectedLiveSession<T, C> {
             && let Some(local) = self.online.user_id
         {
             game.participants.retain(|&participant| participant != local);
+            game.left_challenge = true;
+            game.entering = false;
         }
         self.abandon_online_round()
     }
@@ -1729,12 +1885,12 @@ impl<T, C> SelectedLiveSession<T, C> {
     }
 
     /// `ChallengeJoining` (PC port addition, user request): a player waits to join the Spot
-    /// Battle this console plays. Where the battle would start its next turn it holds instead and
-    /// its state goes to the server (`send_spot_battle_carry`), which loads the battle again
-    /// with the player in it.
+    /// Battle or 1-Up this console plays. Where the battle would start its next turn, or the
+    /// 1-Up its next run, it holds instead and its state goes to the server
+    /// (`send_challenge_carry`), which loads the challenge again with the player in it.
     pub(super) fn online_challenge_joining(&mut self) {
-        let Some(round) = self.online.round.as_mut().filter(|round| round.spot_battle) else { return };
-        trace(format_args!("a player waits to join the battle"));
+        let Some(round) = self.online.round.as_mut().filter(|round| round.spot_battle || round.one_up) else { return };
+        trace(format_args!("a player waits to join the challenge"));
         round.join_wanted = true;
         if matches!(round.stage, Stage::Running)
             && let Some(online) = self.career.as_mut().and_then(|career| career.system.world_mut().online.as_mut())
@@ -1743,31 +1899,36 @@ impl<T, C> SelectedLiveSession<T, C> {
         }
     }
 
-    /// `ChallengeCarry` (PC port addition): the state the battle about to load starts from.
+    /// `ChallengeCarry` (PC port addition): the state the challenge about to load starts from.
     pub(super) fn online_challenge_carry(&mut self, data: Vec<u8>) {
-        trace(format_args!("the next battle starts from a carried state ({} bytes)", data.len()));
+        trace(format_args!("the next challenge starts from a carried state ({} bytes)", data.len()));
         self.online.carry = Some(data);
     }
 
-    /// The battle held its next turn for a player waiting to join it
-    /// (`runtime::spot_battle_join`): its state goes to the server, its players named by user
-    /// id. The battle stays held until the server loads it again.
-    fn send_spot_battle_carry(&mut self) {
+    /// The challenge held its next turn or run for a player waiting to join it
+    /// (`runtime::spot_battle_join`, `runtime::one_up_join`): its state goes to the server, its
+    /// players named by user id. The challenge stays held until the server loads it again.
+    fn send_challenge_carry(&mut self) {
         let Some(carry) = self.career.as_mut().and_then(|career| career.system.world_mut().online.as_mut()).and_then(|online| online.carry.take()) else { return };
         let Some(round) = self.online.round.as_ref() else { return };
         let session = round.session;
-        match encode_carry(&carry, &round.players) {
+        let (data, at) = match &carry {
+            ChallengeCarry::SpotBattle(battle) => (encode_carry(battle, &round.players), format!("round {}", battle.round)),
+            ChallengeCarry::OneUp(one_up) => (encode_one_up_carry(one_up, &round.players), format!("start {}", one_up.start)),
+        };
+        match data {
             Some(data) => {
-                trace(format_args!("tick {}: the battle holds at round {} for a player joining it ({} bytes)", round.processed, carry.round, data.len()));
+                trace(format_args!("tick {}: the challenge holds at {at} for a player joining it ({} bytes)", round.processed, data.len()));
                 self.online.send(ClientMessage::Carry { session, data });
             }
-            None => trace(format_args!("the battle's state names a player its table has not: {carry:?}")),
+            None => trace(format_args!("the challenge's state names a player its table has not: {carry:?}")),
         }
     }
 
-    /// `ChallengeEnded` (PC port addition): the host ended a Spot Battle that runs under Infinite
-    /// Rounds. Every member's log says so; a console playing the battle hands it to its facts'
-    /// notes, and every console's battle ends from the tick they name.
+    /// `ChallengeEnded` (PC port addition): the host ended the challenge in play. Every member's
+    /// log says so. A console playing a Spot Battle hands it to its facts' notes, and every
+    /// console's battle ends from the tick they name; any other challenge goes back to lobby
+    /// skate with the server's reset that follows.
     pub(super) fn online_challenge_ended(&mut self) {
         let Some(game) = self.online.game.as_mut() else { return };
         game.challenge_ended = true;
@@ -1796,6 +1957,8 @@ impl<T, C> SelectedLiveSession<T, C> {
         let Some(game) = self.online.game.as_mut() else { return Ok(()) };
         game.participants.retain(|&participant| participant != user_id);
         if local {
+            game.left_challenge = true;
+            game.entering = false;
             return self.online_taken_out_of_challenge();
         }
         trace(format_args!("{} left the challenge{}", game.name(user_id), if stalled { ": every other player's round waited on their facts" } else { "" }));
@@ -2042,7 +2205,7 @@ impl<T, C> SelectedLiveSession<T, C> {
                         }
                     }
                     self.career_step(Some((frames, local, own)))?;
-                    self.send_spot_battle_carry();
+                    self.send_challenge_carry();
                     self.take_held_presentation();
                     let voting = self.career.as_ref().is_some_and(|career| career.system.world().voting.in_voting());
                     // PC port: a Skate 3 graph began its turn player's turn, countdown or run at
@@ -2382,6 +2545,10 @@ impl<T, C> SelectedLiveSession<T, C> {
 
     /// `GameAllPlayersComplete`: `SendPlayerResults` reports the local result as it stands.
     pub(super) fn online_all_players_complete(&mut self) {
+        if let Some(game) = self.online.game.as_mut() {
+            game.all_complete = true;
+            self.online.lobby_hud_dirty = true;
+        }
         let Some(round) = self.online.round.as_mut() else { return };
         let completing = round.stage == Stage::Running;
         if completing {
@@ -2734,8 +2901,88 @@ mod tests {
         assert_eq!(super::encode_carry(&super::SpotBattleCarry { order: vec![0, 5], ..carried() }, &players), None, "a player the table has not");
     }
 
-    /// The host's end of an infinite battle rides the pacing player's facts until a tick counts
-    /// it, once; a battle with its rounds takes none.
+    /// A 1-Up of users 10, 20, 30 and 40 at its second start: 10 leads the round on 5000, 20 has
+    /// a letter, 30 two and the next run, 40 is out on three. The round goes 30, 20, then 10.
+    fn one_up() -> super::OneUpCarry {
+        let row = |player, letters, eliminated, best| super::OneUpPlayer { player, letters, eliminated, best, attempted: best > 0 };
+        super::OneUpCarry {
+            start: 2,
+            wait: 2,
+            players: vec![row(0, 0, false, 5000), row(1, 1, false, 4000), row(2, 2, false, 300), row(3, 3, true, 100)],
+            alive: vec![0, 1, 2],
+            in_round: vec![2, 1, 0],
+            leader: Some((0, 5000)),
+            ..super::OneUpCarry::default()
+        }
+    }
+
+    /// The same table reads a 1-Up's state back as it was; a full table's fits a carry.
+    #[test]
+    fn a_one_up_s_state_reads_back_for_the_same_players() {
+        let players = [10, 20, 30, 40];
+        let data = super::encode_one_up_carry(&one_up(), &players).expect("a state of the table's players");
+        assert_eq!(super::decode_one_up_carry(&data, &players), Some(one_up()));
+        let everyone: Vec<i32> = (0..super::MAX_PLAYERS).map(|player| i32::try_from(player).expect("a few players")).collect();
+        let table: Vec<u64> = everyone.iter().map(|&player| u64::MAX - u64::from(player.unsigned_abs())).collect();
+        let full = super::OneUpCarry {
+            start: i32::MAX,
+            wait: i32::MAX,
+            players: everyone.iter().map(|&player| super::OneUpPlayer { player, letters: 2, eliminated: false, best: i32::MIN, attempted: true }).collect(),
+            alive: everyone.clone(),
+            in_round: everyone.clone(),
+            leader: Some((0, i32::MIN)),
+            ..super::OneUpCarry::default()
+        };
+        let data = super::encode_one_up_carry(&full, &table).expect("a full table's state");
+        assert!(data.len() <= skate2_net::protocol::MAX_CARRY, "{} bytes", data.len());
+        assert_eq!(super::decode_one_up_carry(&data, &table), Some(full));
+    }
+
+    /// The 1-Up restarted for a joiner has another table: 50 joined, and 40, who was out, left.
+    /// The joiner is still in the 1-Up after the players carried, and runs in the round after
+    /// the players who have still to run against its leader, before the leader.
+    #[test]
+    fn a_one_up_joiner_runs_before_the_round_comes_back_to_its_leader() {
+        let data = super::encode_one_up_carry(&one_up(), &[10, 20, 30, 40]).expect("a state");
+        let restarted = super::decode_one_up_carry(&data, &[10, 20, 30, 50]).expect("the state for the new table");
+        assert_eq!(restarted.joined, [3]);
+        assert_eq!(restarted.alive, [0, 1, 2, 3]);
+        assert_eq!(restarted.in_round, [2, 1, 3, 0], "30, 20, the joiner, then the leader");
+        assert_eq!((restarted.leader, restarted.leader_left), (Some((0, 5000)), false));
+        assert_eq!(restarted.players.iter().map(|row| row.player).collect::<Vec<_>>(), [0, 1, 2], "40's row left with it");
+        // With no leader yet the joiner runs after every player of the round.
+        let open = super::OneUpCarry { leader: None, ..one_up() };
+        let data = super::encode_one_up_carry(&open, &[10, 20, 30, 40]).expect("a state");
+        let restarted = super::decode_one_up_carry(&data, &[10, 20, 30, 40, 50]).expect("the state");
+        assert_eq!(restarted.in_round, [2, 1, 0, 4]);
+        // The leader left meanwhile: the round starts again.
+        let data = super::encode_one_up_carry(&one_up(), &[10, 20, 30, 40]).expect("a state");
+        let restarted = super::decode_one_up_carry(&data, &[20, 30, 50]).expect("the state");
+        assert_eq!((restarted.leader, restarted.leader_left), (None, true));
+        assert_eq!((restarted.joined.as_slice(), restarted.in_round.as_slice()), (&[2][..], &[1, 0, 2][..]));
+    }
+
+    /// Bytes that are no 1-Up's state start the 1-Up afresh; a battle's state is no 1-Up's, nor
+    /// a 1-Up's a battle's.
+    #[test]
+    fn bytes_that_are_no_one_up_state_read_as_none() {
+        let players = [10, 20, 30, 40];
+        let data = super::encode_one_up_carry(&one_up(), &players).expect("a state");
+        assert_eq!(super::decode_one_up_carry(&data[..data.len() - 1], &players), None, "cut short");
+        let mut longer = data.clone();
+        longer.push(0);
+        assert_eq!(super::decode_one_up_carry(&longer, &players), None, "bytes left over");
+        assert_eq!(super::decode_carry(&data, &players), None, "a 1-Up's state");
+        let battle = super::encode_carry(&carried(), &[10, 20, 30]).expect("a battle's state");
+        assert_eq!(super::decode_one_up_carry(&battle, &[10, 20, 30]), None, "a battle's state");
+        let twice = super::OneUpCarry { in_round: vec![2, 2], ..one_up() };
+        let data = super::encode_one_up_carry(&twice, &players).expect("it codes");
+        assert_eq!(super::decode_one_up_carry(&data, &players), None, "a player twice in the round");
+        assert_eq!(super::encode_one_up_carry(&super::OneUpCarry { alive: vec![0, 7], ..one_up() }, &players), None, "a player the table has not");
+    }
+
+    /// The host's end of a Spot Battle rides the pacing player's facts until a tick counts it,
+    /// once; another challenge takes none (the server sends it back to lobby skate).
     #[test]
     fn the_host_s_end_rides_the_facts_to_one_tick() {
         let stance = std::sync::Arc::new(std::sync::Mutex::new([true; super::MAX_PLAYERS]));
@@ -2743,8 +2990,8 @@ mod tests {
         let mut round = super::Round::loading(1, 0, None, vec![10, 20], 0, super::FactsScope::ALL, true, std::sync::Arc::clone(&stance));
         round.start(vec![10, 20], 0);
         round.host_ended();
-        assert!(!round.notes().ended, "a battle with its rounds has no end to take from its host");
-        round.infinite_rounds = true;
+        assert!(!round.notes().ended, "a challenge other than a Spot Battle has no end for its script to take");
+        round.host_endable = true;
         round.contributors = 0b01;
         assert!(!round.notes().ended);
         round.host_ended();
@@ -2766,7 +3013,7 @@ mod tests {
         // Another console, watching: the turn player's facts bring it the end.
         let mut watching = super::Round::loading(1, 0, None, vec![10, 20], 1, super::FactsScope::ALL, true, stance);
         watching.start(vec![10, 20], 1);
-        watching.infinite_rounds = true;
+        watching.host_endable = true;
         watching.contributors = 0b01;
         watching.stints[0] = 1;
         let mut facts = super::PlayerFacts::new(super::FactsScope::ALL);

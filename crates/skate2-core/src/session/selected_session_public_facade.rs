@@ -2301,6 +2301,7 @@ impl<T, C> SelectedLiveSession<T, C> {
                             },
                         }
                     }
+                    crate::ui::main_menu::Selection::JoinByCode(code) => self.online_join_by_code(code),
                     crate::ui::main_menu::Selection::None => {}
                     crate::ui::main_menu::Selection::OpenExtras => self.open_extras()?,
                     crate::ui::main_menu::Selection::OpenDlc => self.open_dlc(),
@@ -2625,6 +2626,8 @@ impl<T, C> SelectedLiveSession<T, C> {
         if let Some(career) = self.career.as_mut() {
             // A front-end state pushed over FrontEndState_NIS takes the input first.
             // An online game plays its scenes through: every console runs them over the same ticks.
+            // PC port addition (user request): Party Play's scenes skip at any time.
+            career.nis.set_any_time_skip(career.system.world().game_mode == crate::challenge::players::GM_PARTY_PLAY);
             if policy.has_focus && frontend_input.select && career.nis.fe_state_active() && !career.photo_select_open() && !career.overlay_open()
                 && self.online.game.is_none()
             {
@@ -2788,6 +2791,7 @@ impl<T, C> SelectedLiveSession<T, C> {
         }
         let edit_skater_offered = self.online_can_edit_skater();
         let end_challenge_offered = self.online_end_challenge_offered();
+        let enter_challenge_offered = self.online_enter_challenge_offered();
         let input = self.inner.bound_input.as_mut().expect("ready input");
         if career_overlay_was_open && self.pause_menu.snapshot().visible {
             // ReceiveInput82656af8 delivers the key to the top state once.
@@ -2822,6 +2826,7 @@ impl<T, C> SelectedLiveSession<T, C> {
         self.pause_menu.set_leave_challenge(self.online.can_leave_challenge());
         self.pause_menu.set_edit_skater(edit_skater_offered);
         self.pause_menu.set_end_challenge(end_challenge_offered);
+        self.pause_menu.set_enter_challenge(enter_challenge_offered);
         // StateManagerFrontEnd::ReceiveInput 0x82656af8: nothing reaches the StartHub before its
         // screen's IntroComplete, and a front-end state over the game takes the input itself.
         let frontend_input = if self.pause_menu.awaiting_intro() || career_overlay_open {
@@ -2926,6 +2931,10 @@ impl<T, C> SelectedLiveSession<T, C> {
             if self.pause_menu.take_end_challenge_confirmed() {
                 self.online_end_challenge();
             }
+            // PC port addition: the StartHub's Enter Challenge.
+            if self.pause_menu.take_enter_challenge_confirmed() {
+                self.online_enter_challenge();
+            }
             if was_paused && pause.visible && !pause.jacked && policy.has_focus && frontend_input.select
                 && !self.pause_menu.awaiting_intro()
                 && self.pause_menu.selected_option()==crate::ui::pause_menu::PauseMenuOption::TrickGuide
@@ -2975,6 +2984,10 @@ impl<T, C> SelectedLiveSession<T, C> {
         if policy.has_focus && !map_challenge_loading {
             self.online_vote_input(frontend_input);
             self.online_spectate_input(frontend_input, spectate_cycle)?;
+            // PC port addition (user request): Party Play's Instant Restart.
+            if spectate_cycle {
+                self.career_instant_restart();
+            }
             // The activity overlay's D-pad up comes before the other HUD components'.
             let hud_dpad = self.online_activity_input(hud_dpad);
             self.career_input(frontend_input, hud_dpad);
@@ -4831,6 +4844,13 @@ impl<T, C> SelectedLiveSession<T, C> {
             FrozenFocus::At(position) => position,
             FrozenFocus::GameCamera => camera.camera_matrix.columns()[3].xyz,
         });
+        // Pres_LocalPlayerStreamerController::UpdateStreamer 0x8277d3d8: GetSkaterRoot of the
+        // skater SkaterPresentation::GetLocalIndex names, Party Play's player on its turn.
+        let local_root = self
+            .inner
+            .local_index_presentation()
+            .map_err(|e| SelectedLiveError::failed(Stage::Visual, e))?
+            .and_then(crate::actor_face_playback::presentation::frame::selected_runtime::SelectedPresentationRuntime::published_root_position);
         let cvars = &self
             .inner
             .assets
@@ -4874,6 +4894,7 @@ impl<T, C> SelectedLiveSession<T, C> {
             marker_hud: {
                 let hud = self.inner.session_marker.as_ref().expect("ready marker").hud;
                 let spectate = self.online_spectate_offered();
+                let instant_restart = self.career_instant_restart_offered();
                 // While the console watches another player its skater takes no input (PC port
                 // addition): LB's quick menu follows the front end's LB, its markers unusable.
                 if self.online_spectating() {
@@ -4881,17 +4902,18 @@ impl<T, C> SelectedLiveSession<T, C> {
                         bumper_held: self.online.spectate_bumper,
                         permissions: hud.permissions.map(|_| crate::ui::phonelist::MarkerPermissions::default()),
                         spectate,
+                        instant_restart,
                         ..hud
                     }
                 } else {
-                    crate::ui::phonelist::MarkerHudSnapshot { spectate, ..hud }
+                    crate::ui::phonelist::MarkerHudSnapshot { spectate, instant_restart, ..hud }
                 }
             },
             simulation_tick: self.completed_frames,
             stream_focus_position: frozen_focus
                 .or_else(|| self.map_travel.map(|matrix| [matrix[12], matrix[13], matrix[14]]))
                 .or_else(|| self.online_spectated_root())
-                .or_else(|| runtime.published_root_position()).ok_or_else(|| {
+                .or(local_root).ok_or_else(|| {
                 SelectedLiveError::failed(Stage::Visual, "published skater root absent")
             })?,
             stream_focus_disabled: cvars

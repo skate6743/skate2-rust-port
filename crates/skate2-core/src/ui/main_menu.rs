@@ -78,6 +78,8 @@ pub enum Selection {
     /// Row 1: the Online NIS started; the owner reads `online-config.json`.
     Online,
     SaveOnlineNickname(String),
+    /// Join By Code's Enter on a lobby code (PC port addition): the owner joins its game.
+    JoinByCode(u32),
     /// Row 0: `StartSinglePlayer`.
     ContinueCareer,
     /// Row 2: the FreeSkate NIS started; the owner builds `FrontEndState_FreeSkateOption`.
@@ -137,6 +139,8 @@ pub struct Frame {
     pub extras: Option<super::extras::Snapshot>,
     pub name_prompt: Option<super::profile_name::Prompt>,
     pub nickname_prompt: Option<super::profile_name::Prompt>,
+    /// Join By Code's prompt over the Online options (PC port addition).
+    pub code_prompt: Option<super::profile_name::Prompt>,
     pub skate_reel:Option<super::skate_reel::Snapshot>,
     /// The online matchmaking screen in place of the Online options (FE states 68 and 69).
     pub online_match: Option<super::online_match::Snapshot>,
@@ -250,6 +254,7 @@ impl Presentation {
             extras: state.extras.as_ref().map(super::extras::Controller::snapshot),
             name_prompt: state.name_prompt.as_ref().filter(|_| state.settled && state.intro_complete).cloned(),
             nickname_prompt: state.nickname_prompt.as_ref().filter(|_| state.nickname_prompt_open()).cloned(),
+            code_prompt: state.code_prompt.as_ref().filter(|_| state.code_prompt_open()).cloned(),
             skate_reel:state.skate_reel.as_ref().filter(|_|state.screen==Screen::Online).map(super::skate_reel::Controller::snapshot),
             freeskate: state.freeskate.as_ref().filter(|_| state.screen == Screen::FreeSkate).map(freeskate_option::Controller::snapshot),
             party_play: state.party_play.as_ref().filter(|_| state.screen == Screen::PartyPlay).map(party_play::Controller::snapshot),
@@ -288,6 +293,8 @@ pub struct Controller {
     pub nickname_prompt: Option<super::profile_name::Prompt>,
     /// `online-config.json` had no nickname when Online was selected.
     pub nickname_needed: bool,
+    /// PC: Join By Code's prompt for a lobby code, over the Online options.
+    pub code_prompt: Option<super::profile_name::Prompt>,
     pub skate_reel:Option<super::skate_reel::Controller>,
     /// PC: FE state 25's screen, over the main menu as the original's replaces it.
     pub dlc: Option<super::dlc_menu::Controller>,
@@ -322,6 +329,7 @@ impl Controller {
             name_prompt: None,
             nickname_prompt: None,
             nickname_needed: false,
+            code_prompt: None,
             skate_reel:None,
             dlc: None,
             update_prompt: None,
@@ -342,6 +350,7 @@ impl Controller {
             && self.extras.is_none()
             && self.name_prompt.is_none()
             && self.nickname_prompt.is_none()
+            && self.code_prompt.is_none()
             && self.skate_reel.is_none()
             && self.dlc.is_none()
     }
@@ -381,6 +390,13 @@ impl Controller {
     /// The nickname prompt takes text once the Online screen's intro is done.
     pub fn nickname_prompt_open(&self) -> bool {
         self.nickname_prompt.is_some()
+            && self.settled
+            && self.screen == Screen::Online
+            && self.skate_reel.as_ref().is_some_and(|reel| reel.ready)
+    }
+    /// Join By Code's prompt takes text while the Online screen shows, as the nickname prompt.
+    pub fn code_prompt_open(&self) -> bool {
+        self.code_prompt.is_some()
             && self.settled
             && self.screen == Screen::Online
             && self.skate_reel.as_ref().is_some_and(|reel| reel.ready)
@@ -559,12 +575,34 @@ impl Controller {
             }
             return prompt.take_accepted().map_or(Selection::None, Selection::SaveOnlineNickname);
         }
+        if self.code_prompt.is_some() {
+            if !focused || !self.code_prompt_open() { return Selection::None; }
+            let prompt=self.code_prompt.as_mut().expect("code prompt");
+            if input.select { prompt.input(super::extras::TextInput::Accept); }
+            if input.cancel { prompt.input(super::extras::TextInput::Cancel); }
+            if prompt.take_cancelled() {
+                self.sounds.push("FE_SOUND_CORE_B_BUTTON");
+                self.code_prompt=None;
+                return Selection::None;
+            }
+            let Some(text)=prompt.take_accepted() else { return Selection::None };
+            let Some(code)=super::profile_name::Prompt::lobby_code_of(&text) else {
+                prompt.error=Some("No lobby code starts with 0.".into());
+                return Selection::None;
+            };
+            self.sounds.push("FE_SOUND_CORE_A_BUTTON");
+            self.code_prompt=None;
+            return Selection::JoinByCode(code);
+        }
         if let Some(reel)=&mut self.skate_reel {
             let action=reel.update(input,focused);
             if action==super::skate_reel::Action::Back {
                 self.sounds.extend(reel.take_sounds());self.skate_reel=None;self.run_nis(FROM_ONLINE,Screen::FromOnline);
             } else if action==super::skate_reel::Action::EditNickname {
                 self.nickname_prompt=Some(super::profile_name::Prompt::nickname_with(&super::online_config::OnlineConfig::load().nickname));
+            } else if action==super::skate_reel::Action::JoinByCode {
+                self.sounds.push("FE_SOUND_CORE_POPUP");
+                self.code_prompt=Some(super::profile_name::Prompt::lobby_code());
             } else if action!=super::skate_reel::Action::None {reel.pending=action;}
             return Selection::None;
         }

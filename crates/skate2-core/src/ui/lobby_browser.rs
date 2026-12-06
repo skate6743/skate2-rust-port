@@ -2,8 +2,9 @@
 //! unranked games, one card each with the challenge's title and its location's small image on
 //! the left and the challenge type and the game's phase on the right. Up and down move between
 //! the cards, wrapping as `menu_picker` does; A joins the selected game, X asks for the list
-//! again and B returns to the Online options. A failed join's notice opens over the list, and
-//! its OK asks for the list again.
+//! again, Y shows the selected game's players in a popup that A or B closes, and B returns to
+//! the Online options. A failed join's notice opens over the list, and its OK asks for the list
+//! again.
 
 use super::pause_menu::PauseMenuInput;
 
@@ -25,6 +26,8 @@ pub struct Lobby {
     pub phase: Option<LobbyPhase>,
     pub players: u8,
     pub max_players: u8,
+    /// Its players' nicknames, for Y's popup.
+    pub names: Vec<String>,
 }
 
 /// A challenge game's phase on its card.
@@ -86,6 +89,8 @@ pub struct Snapshot {
     pub count: usize,
     pub selected: usize,
     pub notice: Option<Notice>,
+    /// Y's popup over the list: the selected game's players' nicknames.
+    pub details: Option<Vec<String>>,
 }
 
 #[derive(Clone, Debug)]
@@ -95,6 +100,8 @@ pub struct LobbyBrowser {
     first: usize,
     state: State,
     notice: Option<Notice>,
+    /// Y's popup of the selected game's players is open.
+    details: bool,
     /// The screen's intro completed: it takes input.
     pub ready: bool,
     sounds: Vec<&'static str>,
@@ -110,7 +117,7 @@ impl LobbyBrowser {
     /// The browser opens waiting for the list.
     #[must_use]
     pub const fn new() -> Self {
-        Self { lobbies: Vec::new(), selected: 0, first: 0, state: State::Loading, notice: None, ready: false, sounds: Vec::new() }
+        Self { lobbies: Vec::new(), selected: 0, first: 0, state: State::Loading, notice: None, details: false, ready: false, sounds: Vec::new() }
     }
 
     #[must_use]
@@ -163,6 +170,13 @@ impl LobbyBrowser {
             self.state = State::Loading;
             return Action::Refresh;
         }
+        if self.details {
+            if input.select || input.cancel {
+                self.details = false;
+                self.sounds.push(if input.cancel { "FE_SOUND_CORE_B_BUTTON" } else { "FE_SOUND_CORE_A_BUTTON" });
+            }
+            return Action::None;
+        }
         if input.cancel {
             self.sounds.push("FE_SOUND_CORE_B_BUTTON");
             return Action::Back;
@@ -174,6 +188,11 @@ impl LobbyBrowser {
             self.sounds.push("FE_SOUND_CORE_X_BUTTON");
             self.state = State::Loading;
             return Action::Refresh;
+        }
+        if input.option && !self.lobbies.is_empty() {
+            self.details = true;
+            self.sounds.push("FE_SOUND_CORE_POPUP");
+            return Action::None;
         }
         let count = self.lobbies.len();
         for (pressed, up) in [(input.up, true), (input.down, false)] {
@@ -202,6 +221,7 @@ impl LobbyBrowser {
             count: self.lobbies.len(),
             selected: self.selected,
             notice: self.notice,
+            details: self.lobbies.get(self.selected).filter(|_| self.details).map(|lobby| lobby.names.clone()),
         }
     }
 }
@@ -211,7 +231,16 @@ mod tests {
     use super::*;
 
     fn lobby(game: u32) -> Lobby {
-        Lobby { game, title: format!("T{game}"), image: format!("i{game}"), mode: "M", phase: Some(LobbyPhase::PreGame), players: 1, max_players: 8 }
+        Lobby {
+            game,
+            title: format!("T{game}"),
+            image: format!("i{game}"),
+            mode: "M",
+            phase: Some(LobbyPhase::PreGame),
+            players: 1,
+            max_players: 8,
+            names: vec![format!("Host{game}")],
+        }
     }
 
     fn press(f: impl FnOnce(&mut PauseMenuInput)) -> PauseMenuInput {
@@ -271,6 +300,27 @@ mod tests {
         screen.listed(Vec::new());
         assert_eq!(screen.update(press(|i| i.select = true)), Action::None);
         assert_eq!(screen.update(press(|i| i.cancel = true)), Action::Back);
+    }
+
+    #[test]
+    fn y_shows_the_selected_game_s_players_until_a_or_b() {
+        let mut screen = browser(&[1, 2]);
+        screen.update(press(|i| i.down = true));
+        assert_eq!(screen.update(press(|i| i.option = true)), Action::None);
+        assert_eq!(screen.snapshot().details, Some(vec!["Host2".to_owned()]));
+        assert_eq!(screen.take_sounds().last(), Some(&"FE_SOUND_CORE_POPUP"));
+        for pressed in [press(|i| i.down = true), press(|i| i.misc = true), press(|i| i.option = true)] {
+            assert_eq!(screen.update(pressed), Action::None);
+        }
+        assert_eq!((screen.snapshot().selected, screen.state()), (1, State::List), "the popup takes the input");
+        assert_eq!(screen.update(press(|i| i.cancel = true)), Action::None, "B closes the popup, not the browser");
+        assert_eq!(screen.snapshot().details, None);
+        screen.update(press(|i| i.option = true));
+        assert_eq!(screen.update(press(|i| i.select = true)), Action::None, "A closes it without joining");
+        assert_eq!((screen.snapshot().details, screen.state()), (None, State::List));
+        screen.listed(Vec::new());
+        screen.update(press(|i| i.option = true));
+        assert_eq!(screen.snapshot().details, None, "no game, no popup");
     }
 
     #[test]

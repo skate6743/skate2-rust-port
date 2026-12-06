@@ -46,9 +46,12 @@ impl HostActorInput {
                 }
             }
         }
+        // Port difference: TU3 skips Fill while pinned (825943C4), so a pinned skater never
+        // reports NoInput and Ground ConsiderPinning 82D39A18 cannot hold a spawned board.
         for (name, active) in [
             ("WipeOutRequest", self.request_wipeout && !wiping_out),
             ("ForceBrake", self.pinned),
+            ("NoInput", self.pinned),
         ] {
             if active {
                 map.insert(name, 1.);
@@ -65,6 +68,7 @@ impl HostActorInput {
         for (name, active) in [
             ("WipeOutRequest", self.request_wipeout && !wiping_out),
             ("ForceBrake", self.pinned),
+            ("NoInput", self.pinned),
         ] {
             if active {
                 controls.named_intents.insert(name.into(), 1.);
@@ -95,7 +99,8 @@ mod tests {
             }
             HostActorInput::from_skate2(0x0400_0000, gestures).apply(&mut controls, false);
             assert!(controls.action_intents.contains_key("ForceBrake"));
-            assert_eq!(controls.action_intents.len(), if gestures { 5 } else { 1 });
+            assert!(controls.action_intents.contains_key("NoInput"));
+            assert_eq!(controls.action_intents.len(), if gestures { 6 } else { 2 });
             for name in [
                 "GestureUpStart",
                 "GestureDownStart",

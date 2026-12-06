@@ -3,14 +3,15 @@
 //!
 //! The speech calls (`CheckForImpactSpeech`, `PlayGrunt`, the speech of `CheckForCollisionSpeech`)
 //! belong to a system that is not ported; the speech state the object keeps is. `CheckForScore`
-//! makes a challenge's crowds cheer and gasp. The foot drag is a Csis class an AEMS module
-//! plays, so its instance data is kept up to date.
+//! makes a challenge's crowds cheer and gasp. The foot drag is a `Class_foot_drag` instance
+//! that `FOOT_DRAG.abk`'s AEMS module plays.
 
 #![allow(clippy::neg_cmp_op_on_partial_ord)]
 
 use super::physics::{PlayerPhysics, COLLISIONS_DEFAULT as COLLISIONS, CONTACTS_DEFAULT as CONTACTS};
 use super::skate3_mix::{follow, Skate3Splice};
 use super::{CollisionInfo, SfxCtx, AZIMUTH_SCALE, PITCH_SCALE, VOLUME_SCALE};
+use crate::aems::ClassObject;
 use crate::collision::{self, LEVEL_L1, LEVEL_L3, LEVEL_L4, LEVEL_NUM};
 use crate::nicotine::shape::fctiwz;
 use crate::nicotine::{DMixIoId, PresetType};
@@ -182,6 +183,36 @@ pub struct FootDragData {
     pub parts: i32,
 }
 
+impl FootDragData {
+    /// The members in `Csis::Class_foot_dragStruct` order.
+    #[must_use]
+    pub fn members(&self) -> Vec<i32> {
+        vec![
+            self.volume,
+            self.dry,
+            self.wet,
+            self.azimuth,
+            self.pitch,
+            self.low_pass,
+            self.high_pass,
+            self.speed,
+            self.surface,
+            self.enter_volume,
+            self.exit_fast_volume,
+            self.exit_slow_volume,
+            self.loop_volume,
+            self.parts,
+        ]
+    }
+}
+
+/// `Csis::Class_foot_drag`: the class instance and the members last sent to it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FootDrag {
+    pub data: FootDragData,
+    pub object: ClassObject,
+}
+
 /// `Sk8::Audio::SFXObj_Contacts`.
 #[allow(clippy::struct_excessive_bools)]
 pub struct Contacts {
@@ -211,7 +242,7 @@ pub struct Contacts {
     last_was_pushing: bool,
     time_since_land_buffer: f32,
     /// `mpFootOrBoardDrag`.
-    pub foot_drag: Option<FootDragData>,
+    pub foot_drag: Option<FootDrag>,
     wheel_played: [bool; 4],
     l3_triggered: bool,
     land: [VoicedSplice; 4],
@@ -448,6 +479,11 @@ impl Contacts {
         Skate3Splice::delete_slot(&mut self.skate3_dark_catch_land, ctx);
         // TU3 Destroy 0x824b81cc: the board is no longer held inverted.
         self.skate3_inverted = false;
+        // PC port: native Destroy keeps `mpFootOrBoardDrag`, whose loop would hold its last
+        // volume until the state attaches and updates again.
+        if let Some(drag) = self.foot_drag.take() {
+            ctx.aems.release_object(drag.object);
+        }
     }
 
     /// `SFXObj_Contacts::UpdateParams` 0x8254f8a0 (the state is attached), for the skater at
@@ -1305,9 +1341,16 @@ impl Contacts {
         if dismount { 500 } else { speed }
     }
 
+    /// Whether a power slide drags: TU3's `CheckForStops` 0x824bb540 and `UpdateStops` 0x824beee8
+    /// no longer call `PlayDragForPowerSlide`, so with Skate 3 physics only the brakes and a
+    /// dismount drag.
+    fn drag_for_power_slide(physics: &PlayerPhysics, ctx: &SfxCtx<'_>) -> bool {
+        !physics.skate3_physics && Self::play_drag_for_power_slide(physics, ctx)
+    }
+
     /// `CheckForStops` 0x8253fea8 (creates the `Class_foot_drag` instance).
     fn check_for_stops(&mut self, physics: &PlayerPhysics, ctx: &mut SfxCtx<'_>) {
-        let power_slide = Self::play_drag_for_power_slide(physics, ctx);
+        let power_slide = Self::drag_for_power_slide(physics, ctx);
         let dismount = ctx.local && physics.is_dismount_contact;
         if !(physics.is_foot_braking || physics.is_manual_braking || power_slide || dismount) || self.foot_drag.is_some() {
             return;
@@ -1321,7 +1364,7 @@ impl Contacts {
         let exit_fast = ctx.vault.i32(CONTACTS, 0x194E_F41D_A225_4153);
         let enter = ctx.vault.i32(CONTACTS, 0x9717_1DE6_035D_6069);
         let surface = Self::foot_drag_surface(physics, physics.is_manual_braking, ctx);
-        self.foot_drag = Some(FootDragData {
+        let data = FootDragData {
             speed: speed.clamp(0, 10000),
             volume: 0,
             dry: 0x7FFF,
@@ -1336,22 +1379,27 @@ impl Contacts {
             exit_slow_volume: exit_slow.clamp(0, 0x7FFF),
             loop_volume: loop_volume.clamp(0, 0x7FFF),
             parts,
-        });
+        };
+        let object = ctx.aems.create_object("Class_foot_drag", data.members());
+        self.foot_drag = Some(FootDrag { data, object });
     }
 
-    /// `UpdateStops` 0x8251f7d0.
+    /// `UpdateStops` 0x8251f7d0: the drag follows the speed, mixer and surface, and is released
+    /// once nothing drags.
     fn update_stops(&mut self, physics: &PlayerPhysics, io: Option<DMixIoId>, ctx: &mut SfxCtx<'_>) {
-        let Some(data) = self.foot_drag else { return };
-        let power_slide = Self::play_drag_for_power_slide(physics, ctx);
+        let Some(previous) = self.foot_drag.as_ref().map(|drag| drag.data) else { return };
+        let power_slide = Self::drag_for_power_slide(physics, ctx);
         let dismount = ctx.local && physics.is_dismount_contact;
         if !(physics.is_foot_braking || physics.is_manual_braking || power_slide || dismount) {
-            self.foot_drag = None;
+            if let Some(drag) = self.foot_drag.take() {
+                ctx.aems.release_object(drag.object);
+            }
             return;
         }
         let range = ctx.vault.f32(CONTACTS, 0xB2C8_1577_8204_08BE);
         let speed = Self::foot_drag_speed(physics, 0.5, range, dismount);
         let dry = if physics.is_foot_braking || power_slide { 4 } else { 5 };
-        self.foot_drag = Some(FootDragData {
+        let data = FootDragData {
             speed: speed.clamp(0, 10000),
             volume: 0x7FFF,
             dry: volume(ctx, io, dry).clamp(0, 0x7FFF),
@@ -1361,8 +1409,12 @@ impl Contacts {
             azimuth: ctx.output(io, 0, PresetType::Azimuth).clamp(0, 0x10000),
             pitch: ctx.output(io, 1, PresetType::Pitch).clamp(0, 0x2000),
             surface: (Self::foot_drag_surface(physics, physics.is_manual_braking, ctx) as i32).clamp(0, 10),
-            ..data
-        });
+            ..previous
+        };
+        let Some(drag) = self.foot_drag.as_mut() else { return };
+        drag.data = data;
+        drag.object.data = data.members();
+        ctx.aems.set_member_data(&drag.object);
     }
 
     /// `UpdatePushes` 0x8251fb70.
@@ -1880,5 +1932,31 @@ fn trace_skate3_darkcatch(message: std::fmt::Arguments<'_>) {
     static TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if *TRACE.get_or_init(|| std::env::var_os("SKATE2_TRACE_SKATE3_DARKCATCH").is_some()) {
         eprintln!("skate 3 darkcatch audio: {message}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::FootDragData;
+
+    #[test]
+    fn foot_drag_members_follow_the_class_struct() {
+        let data = FootDragData {
+            volume: 1,
+            dry: 2,
+            wet: 3,
+            azimuth: 4,
+            pitch: 5,
+            low_pass: 6,
+            high_pass: 7,
+            speed: 8,
+            surface: 9,
+            enter_volume: 10,
+            exit_fast_volume: 11,
+            exit_slow_volume: 12,
+            loop_volume: 13,
+            parts: 14,
+        };
+        assert_eq!(data.members(), (1..=14).collect::<Vec<_>>());
     }
 }

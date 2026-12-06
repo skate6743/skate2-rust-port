@@ -111,6 +111,24 @@ impl GroundState {
             input,
             physical,
         )?;
+        // Port difference: while ConsiderPinning holds a teleported board, the speed it would
+        // keep after the hold is none, not the landing's residual the speed model latched.
+        if self.state.pinning_2727 {
+            self.speed.target_speed = 0.0;
+            self.speed.flags_1360 &= 0x7fff_ffff;
+        }
+        if ground_force_trace_enabled() {
+            let deck = &board.bodies()[6].rates;
+            let forces: Vec<_> = board.forces().entries().iter()
+                .map(|force| (force.tag, [force.force_world.x, force.force_world.y, force.force_world.z])).collect();
+            let pin = &self.state;
+            let pump = &self.pumping;
+            eprintln!("skate3 ground forces: speed={:.4} target={:.4} flags1360={:08x} deck_vel={:?} no_input={} teleport_frames={} pin=[captured={} latched={} pinning={}] pump=[accel={:.4} height_change={:.4} time={:.3} angular={:.4}] forces={forces:?}",
+                p.scalar_2612, self.speed.target_speed, self.speed.flags_1360, deck.linear_velocity,
+                p.flags_2472 & (1 << 23) != 0, p.frames_since_teleport_2584,
+                pin.captured_position_valid_2726, pin.controls_latched_2725, pin.pinning_2727,
+                pump.pump_acceleration, pump.smoothed_height_change, pump.pumping_time, pump.angular_speed);
+        }
         let normal = p.vectors_464_480_496_512_528[0].map(f32::from_bits);
         if let Some((steering, raw_turn, scalar_2740, angular, forward_velocity, velocity)) = traced {
             eprintln!(
@@ -154,6 +172,13 @@ impl GroundState {
         //82D37F04/82D37F10 (CheckForGrabbableObject or InvalidateQuery) follow in ground_phase.
         Ok(outcome)
     }
+}
+
+/// `SKATE2_TRACE_SKATE3_GROUND_FORCES`: each ground tick's queued board forces by native tag, with
+/// the speed model's target, the deck's velocity, NoInput, the post-teleport hold and the pump.
+fn ground_force_trace_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("SKATE2_TRACE_SKATE3_GROUND_FORCES").is_some())
 }
 
 /// `SKATE2_TRACE_SKATE3_STEER`: each ground tick's steering inputs, tilt, truck targets and the

@@ -373,7 +373,7 @@ the boot's player/pair/presentation owners). The plan:
 
 ## 9. Port changes (not in the original)
 
-Community requests change Party Play on purpose (2026-10-07, 2026-10-09 and 2026-10-19):
+Community requests change Party Play on purpose (2026-10-07, 2026-10-09, 2026-10-19 and 2026-12-05):
 
 - **No pedestrians.** The original populates Party Play like every mode but free skate
   (`CensusMan::Update` 0x82702780 hands the density sliders to free skate, mode 3, alone). While
@@ -407,6 +407,13 @@ Community requests change Party Play on purpose (2026-10-07, 2026-10-09 and 2026
   through each other as an online game's remote skaters do, which have no simulation
   (`SkaterSkaterPairs::Own` in `skateboard_ground_frame.rs`, picked from the game mode in
   `selected_player_tick.rs`).
+- **A skips a cutscene at any time** (2026-12-05). In `GM_PartyPlay` A skips any scene the
+  directory lets be skipped, from its load on, with no wait and whatever the scene's own
+  `skipEnabled` (`docs/evidence/party-play-cutscene-skip-2026-12-05.md`).
+- **Instant Restart** (2026-12-05). In a Spot Battle, LB's quick menu offers Instant Restart on
+  B whenever the start hub's Restart Challenge would restart the battle: the battle starts again
+  at round 1 with no flythrough, no Press A dialog and a 2, 1 countdown on its first turn
+  (`docs/evidence/party-play-instant-restart-2026-12-05.md`).
 - Checks: `SKATE2_DIAGNOSTIC_PARTY_PLAY_CAREER=1` keeps the first player on the first skater, the
   created one with a profile that has it; without it a profile with a created skater gives it to
   the second player. `SKATE2_DIAGNOSTIC_PARTY_PLAY_QUIT=<tick>` presses Start at the tick, quits

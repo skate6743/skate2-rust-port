@@ -613,7 +613,174 @@ fn a_spot_battle_in_play_takes_a_joiner_in_from_a_participant_s_state() {
     }
 }
 
-/// A participant who left the battle waits for its end: a restart takes in the joiner, not them.
+/// A 1-Up search at any location.
+fn one_up_search() -> ClientMessage {
+    match play(PlayNowMode::Custom, false, None) {
+        ClientMessage::PlayNow(request) => ClientMessage::PlayNow(PlayNow { challenge_type: challenge::ONE_UP, ..request }),
+        message => message,
+    }
+}
+
+/// A member who joins a 1-Up in play joins it as one who joins a Spot Battle does: the
+/// participants hear that it waits, and the first state one of them sends restarts the 1-Up, a
+/// new challenge of the game, for them and the joiner, after that state.
+#[test]
+fn a_one_up_in_play_takes_a_joiner_in_from_a_participant_s_state() {
+    let mut net = Net::new();
+    let players = lobby_with_ids(&mut net, &["Host", "Guest"], challenge::ONE_UP);
+    let ((host, host_id), (guest, guest_id)) = (players[0], players[1]);
+    let session = challenge_session(&mut net, &[host, guest]);
+    let late = net.add("Late");
+    net.run(100);
+    let late_id = signed_in(&net.events(late)).expect("signed in");
+    net.send(late, &one_up_search());
+    net.run(100);
+    assert!(net.messages(late).iter().any(|message| matches!(message, ServerMessage::GameJoined { phase: Phase::Challenge, .. })));
+    enter(&mut net, late);
+    assert_eq!(joining_heard(&net.messages(host)), 1);
+    assert_eq!(joining_heard(&net.messages(guest)), 1);
+    let state = vec![2, 1, 1, 0];
+    net.send(guest, &ClientMessage::Carry { session, data: state.clone() });
+    net.run(100);
+    let mut table = [0; MAX_PLAYERS];
+    table[..3].copy_from_slice(&[host_id, guest_id, late_id]);
+    for client in [host, guest, late] {
+        let heard = net.messages(client);
+        assert!(heard.contains(&ServerMessage::ChallengeCarry(state.clone())));
+        assert_eq!(resets(&heard), [(reset::LOAD_CHALLENGE, session.wrapping_add(1), table)]);
+    }
+}
+
+/// A 1-Up participant who leaves the game during it and comes back, as the same player or from
+/// the address it left from, waits for its end: a 1-Up gives a joiner the most letters of its
+/// players still in it, so leaving and joining again would shed letters. A player from another
+/// address joins it.
+#[test]
+fn a_one_up_participant_who_leaves_and_comes_back_waits_for_its_end() {
+    let mut net = Net::new();
+    let players = lobby_with_ids(&mut net, &["Host", "Guest", "Third"], challenge::ONE_UP);
+    let ((host, host_id), (guest, guest_id), (third, _)) = (players[0], players[1], players[2]);
+    let session = challenge_session(&mut net, &[host, guest, third]);
+    net.send(third, &ClientMessage::LeaveGame);
+    net.run(100);
+    net.send(third, &one_up_search());
+    net.run(100);
+    assert!(net.messages(third).iter().any(|message| matches!(message, ServerMessage::GameJoined { phase: Phase::Challenge, .. })));
+    enter(&mut net, third);
+    assert_eq!(joining_heard(&net.messages(host)), 0, "the same player");
+    net.send(third, &ClientMessage::LeaveGame);
+    net.run(100);
+    let back = net.add_at("Back", Build::DEVELOPMENT, SocketAddr::new(net.clients[third].0.ip(), 4001));
+    net.run(100);
+    net.send(back, &one_up_search());
+    net.run(100);
+    enter(&mut net, back);
+    assert_eq!(joining_heard(&net.messages(host)), 0, "from the address the player left from");
+    let other = net.add("Other");
+    net.run(100);
+    let other_id = signed_in(&net.events(other)).expect("signed in");
+    net.send(other, &one_up_search());
+    net.run(100);
+    enter(&mut net, other);
+    assert_eq!(joining_heard(&net.messages(host)), 1, "another address");
+    net.send(host, &ClientMessage::Carry { session, data: vec![2] });
+    net.run(100);
+    let mut table = [0; MAX_PLAYERS];
+    table[..3].copy_from_slice(&[host_id, guest_id, other_id]);
+    assert_eq!(resets(&net.messages(guest)), [(reset::LOAD_CHALLENGE, session.wrapping_add(1), table)]);
+}
+
+/// The lobby code a client heard last.
+fn lobby_code_heard(messages: &[ServerMessage]) -> Option<u32> {
+    messages.iter().rev().find_map(|message| match message {
+        ServerMessage::LobbyCode { code } => Some(*code),
+        _ => None,
+    })
+}
+
+fn play_now_results(messages: &[ServerMessage]) -> Vec<u8> {
+    messages
+        .iter()
+        .filter_map(|message| match message {
+            ServerMessage::PlayNowResult { result } => Some(*result),
+            _ => None,
+        })
+        .collect()
+}
+
+/// A game's lobby code (PC port addition) reaches its host alone, and each member the game is
+/// handed to; anyone with it joins the game, private as it is, and a code no game has finds none.
+#[test]
+fn a_lobby_code_takes_a_friend_into_a_private_game() {
+    let mut net = Net::new();
+    let host = net.add("Host");
+    let friend = net.add("Friend");
+    let stranger = net.add("Stranger");
+    net.run(100);
+    let private = match play(PlayNowMode::Custom, true, None) {
+        ClientMessage::PlayNow(request) => ClientMessage::PlayNow(PlayNow { private: true, ..request }),
+        message => message,
+    };
+    net.send(host, &private);
+    net.run(100);
+    let joined_game = |messages: &[ServerMessage]| {
+        messages.iter().find_map(|message| match message {
+            ServerMessage::GameJoined { game, .. } => Some(*game),
+            _ => None,
+        })
+    };
+    let heard = net.messages(host);
+    let code = lobby_code_heard(&heard).expect("the host hears the code");
+    let private_game = joined_game(&heard).expect("the host's game");
+    assert!(crate::protocol::lobby_code::valid(code));
+    net.send(stranger, &play(PlayNowMode::Custom, false, None));
+    net.run(100);
+    let stranger_game = joined_game(&net.messages(stranger)).expect("a search with none to join makes a game");
+    assert_ne!(stranger_game, private_game, "no search finds the private game");
+    let wrong = if code == crate::protocol::lobby_code::LAST { code - 1 } else { code + 1 };
+    net.send(friend, &ClientMessage::JoinByCode { code: wrong });
+    net.send(friend, &ClientMessage::JoinByCode { code: 42 });
+    net.run(100);
+    assert_eq!(play_now_results(&net.messages(friend)), [play_now::NO_MATCH, play_now::NO_MATCH]);
+    net.send(friend, &ClientMessage::JoinByCode { code });
+    net.run(100);
+    let heard = net.messages(friend);
+    assert_eq!(play_now_results(&heard), [play_now::JOINED]);
+    assert!(heard.iter().any(|message| matches!(message, ServerMessage::GameJoined { .. })));
+    assert_eq!(lobby_code_heard(&heard), None, "a member who is not the host hears no code");
+    let friend_id = heard
+        .iter()
+        .find_map(|message| match message {
+            ServerMessage::GameJoined { players, slot, .. } => players.iter().find(|player| player.slot == *slot).map(|player| player.user_id),
+            _ => None,
+        })
+        .expect("the friend's own row");
+    net.send(host, &ClientMessage::GameRequest { request: request::MAKE_HOST, value: friend_id });
+    net.run(100);
+    assert_eq!(lobby_code_heard(&net.messages(friend)), Some(code), "the new host hears the game's code");
+    net.send(friend, &ClientMessage::LeaveGame);
+    net.run(100);
+    assert_eq!(lobby_code_heard(&net.messages(host)), Some(code), "and the next host after a leave");
+}
+
+/// An address tries a few lobby codes in a row, then waits.
+#[test]
+fn lobby_code_tries_are_few() {
+    let mut net = Net::new();
+    let guesser = net.add("Guesser");
+    net.run(100);
+    for code in 0..6 {
+        net.send(guesser, &ClientMessage::JoinByCode { code: 100_000 + code });
+    }
+    net.run(100);
+    let results = play_now_results(&net.messages(guesser));
+    assert_eq!(results.len(), 6);
+    assert_eq!(results[5], play_now::TOO_MANY_TRIES);
+    assert!(results[..5].iter().all(|&result| result == play_now::NO_MATCH));
+}
+
+/// A participant who left the battle waits for its end: a restart takes in the joiner, not them,
+/// and the battle that restart starts takes them in no more than the one before.
 #[test]
 fn a_restart_leaves_out_the_players_who_left_the_battle() {
     let mut net = Net::new();
@@ -632,9 +799,106 @@ fn a_restart_leaves_out_the_players_who_left_the_battle() {
     let mut table = [0; MAX_PLAYERS];
     table[..3].copy_from_slice(&[host_id, guest_id, late_id]);
     assert_eq!(resets(&net.messages(guest)), [(reset::LOAD_CHALLENGE, session.wrapping_add(1), table)]);
+    for client in [host, guest, late] {
+        net.send(client, &ClientMessage::ChallengeLoaded);
+    }
+    net.run(100);
+    let restarted = session.wrapping_add(1);
+    assert_eq!(resets(&net.messages(host)), [(reset::LOAD_CHALLENGE, restarted, table), (reset::CHALLENGE, restarted, table)]);
+    assert_eq!(joining_heard(&net.messages(guest)), 0, "the member who left is still no joiner");
 }
 
-/// Only a Spot Battle takes joiners in: another challenge's joiner waits in its pre-game lobby.
+/// A member who left the battle enters it again (Enter Challenge): the participants hear that a
+/// player waits to join it, and the next restart takes the member in. A member who did not leave
+/// it, one who has entered already, and one whose battle the host ended enter nothing.
+#[test]
+fn a_member_who_left_the_battle_enters_it_again_at_its_next_restart() {
+    let mut net = Net::new();
+    let players = lobby_with_ids(&mut net, &["Host", "Guest", "Third"], challenge::OWN_THE_SPOT);
+    let ((host, host_id), (guest, guest_id), (third, third_id)) = (players[0], players[1], players[2]);
+    let session = challenge_session(&mut net, &[host, guest, third]);
+    net.send(guest, &ClientMessage::EnterChallenge);
+    net.run(100);
+    assert_eq!(joining_heard(&net.messages(host)), 0, "a participant has nothing to enter");
+    net.send(third, &ClientMessage::LeaveChallenge);
+    net.run(100);
+    net.messages(host);
+    net.messages(guest);
+    net.send(third, &ClientMessage::EnterChallenge);
+    net.send(third, &ClientMessage::EnterChallenge);
+    net.run(100);
+    assert_eq!(joining_heard(&net.messages(host)), 1);
+    assert_eq!(joining_heard(&net.messages(guest)), 1);
+    assert_eq!(joining_heard(&net.messages(third)), 0, "the participants' to act on");
+    net.send(guest, &ClientMessage::Carry { session, data: vec![2] });
+    net.run(100);
+    let mut table = [0; MAX_PLAYERS];
+    table[..3].copy_from_slice(&[host_id, guest_id, third_id]);
+    for client in [host, guest, third] {
+        assert_eq!(resets(&net.messages(client)), [(reset::LOAD_CHALLENGE, session.wrapping_add(1), table)]);
+    }
+    // A battle its host ended takes no one in.
+    let mut net = Net::new();
+    let players = lobby_with_ids(&mut net, &["Host", "Guest", "Third"], challenge::OWN_THE_SPOT);
+    let (host, guest, third) = (players[0].0, players[1].0, players[2].0);
+    challenge_session(&mut net, &[host, guest, third]);
+    net.send(third, &ClientMessage::LeaveChallenge);
+    net.send(host, &ClientMessage::GameRequest { request: request::END_CHALLENGE, value: 0 });
+    net.run(100);
+    net.send(third, &ClientMessage::EnterChallenge);
+    net.run(100);
+    assert_eq!(joining_heard(&net.messages(host)), 0);
+    assert_eq!(joining_heard(&net.messages(guest)), 0);
+}
+
+/// Another challenge (S.K.A.T.E. here) the host ends goes back to lobby skate at once, loading or
+/// in play: every member hears the end, then the reset; the end is told once.
+#[test]
+fn the_host_ends_any_other_challenge_back_to_lobby_skate() {
+    let end = ClientMessage::GameRequest { request: request::END_CHALLENGE, value: 0 };
+    let ended = |messages: &[ServerMessage]| {
+        let at = |found: fn(&ServerMessage) -> bool| messages.iter().position(found);
+        (
+            messages.iter().filter(|message| matches!(message, ServerMessage::ChallengeEnded)).count(),
+            at(|message| matches!(message, ServerMessage::ChallengeEnded)),
+            at(|message| matches!(message, ServerMessage::GameReset { kind: reset::LOBBY_SKATE, .. })),
+        )
+    };
+    let mut net = Net::new();
+    let clients = lobby(&mut net, &["Host", "Guest"]);
+    let (host, guest) = (clients[0], clients[1]);
+    challenge(&mut net, &clients);
+    net.send(guest, &ClientMessage::Complete);
+    net.send(host, &end);
+    net.send(host, &end);
+    net.run(100);
+    for client in [host, guest] {
+        let (count, told, reset) = ended(&net.messages(client));
+        assert_eq!(count, 1);
+        assert!(told.is_some() && told < reset, "the end, then the reset");
+    }
+    // Still loading.
+    net.send(host, &ClientMessage::GameRequest { request: request::START_GAME, value: 0 });
+    net.run(100);
+    net.messages(guest);
+    net.send(host, &end);
+    net.run(100);
+    let (count, _, reset) = ended(&net.messages(guest));
+    assert!(count == 1 && reset.is_some(), "a challenge loading ends too");
+    // Every participant complete: it ends by itself.
+    challenge(&mut net, &clients);
+    for client in [host, guest] {
+        net.send(client, &ClientMessage::Complete);
+    }
+    net.run(100);
+    net.messages(guest);
+    net.send(host, &end);
+    net.run(100);
+    assert_eq!(ended(&net.messages(guest)).0, 0);
+}
+
+/// Only a Spot Battle or a 1-Up takes joiners in: another challenge's joiner waits in its
+/// pre-game lobby.
 #[test]
 fn another_challenge_in_play_takes_no_joiner_in() {
     let mut net = Net::new();
@@ -705,12 +969,15 @@ fn the_host_ends_an_infinite_spot_battle_once() {
     net.send(guest, &end);
     net.run(100);
     assert!(dropped_for_host_request(&net.events(guest)));
+    // A battle with its rounds ends at its host's word too, at its next turn: no reset follows.
     let mut net = Net::new();
     let players = lobby_with_ids(&mut net, &["Host", "Guest"], challenge::OWN_THE_SPOT);
     challenge(&mut net, &[players[0].0, players[1].0]);
     net.send(players[0].0, &end);
     net.run(100);
-    assert_eq!(ended(&net.messages(players[1].0)), 0, "a battle with its rounds ends by itself");
+    let heard = net.messages(players[1].0);
+    assert_eq!(ended(&heard), 1);
+    assert!(resets(&heard).is_empty(), "the battle ends itself");
 }
 
 /// A banned player's game is told nothing: its connection ends as one whose link went silent
@@ -1730,7 +1997,7 @@ fn a_game_at_a_challenge_the_build_lacks_is_never_offered() {
     net.events(player);
     net.send(player, &ClientMessage::ListLobbies);
     net.run(100);
-    let game = listing(&net.messages(player)).and_then(|listed| listed.first().copied()).expect("the host's game");
+    let game = listing(&net.messages(player)).and_then(|listed| listed.first().cloned()).expect("the host's game");
     net.send(player, &ClientMessage::Content(vec![0x123]));
     net.send(player, &ClientMessage::ListLobbies);
     net.send(player, &play(PlayNowMode::Quick, false, None));
@@ -1765,11 +2032,12 @@ fn the_lobby_browser_lists_the_public_games_and_joins_one() {
     net.run(100);
     let listed = listing(&net.messages(browser)).expect("a listing");
     assert_eq!(listed.len(), 1, "the private game is not listed");
-    let game = listed[0];
+    let game = listed[0].clone();
     assert_eq!(
         (game.challenge_type, game.challenge_key, game.players, usize::from(game.max_players), game.phase),
         (challenge::SKATE, 0xabc, 2, MAX_PLAYERS, Phase::LobbySkate)
     );
+    assert_eq!(game.names, ["Host", "Guest"], "its players' nicknames in slot order");
     net.send(browser, &ClientMessage::JoinLobby { game: game.game });
     net.run(100);
     let seen = net.messages(browser);
@@ -1801,6 +2069,7 @@ fn a_game_holds_eight_players_and_the_browser_says_when_it_is_full() {
     net.run(100);
     let listed = listing(&net.messages(ninth)).expect("a listing");
     assert_eq!((listed.len(), usize::from(listed[0].players), usize::from(listed[0].max_players)), (1, MAX_PLAYERS, MAX_PLAYERS));
+    assert_eq!(listed[0].names, names, "every player's nickname");
     net.send(ninth, &ClientMessage::JoinLobby { game: listed[0].game });
     net.run(100);
     let seen = net.messages(ninth);

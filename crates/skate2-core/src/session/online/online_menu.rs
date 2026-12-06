@@ -11,7 +11,7 @@ use crate::ui::online_match::{Action, CustomMatch, FreeskateMatch, MatchChoice, 
 use crate::ui::pause_menu::PauseMenuInput;
 use crate::ui::skate_reel::OnlineAction;
 use skate2_formats::localization::{Histogram, LanguageCategory, string_hash};
-use skate2_net::protocol::{PlayNowMode, challenge};
+use skate2_net::protocol::{ClientMessage, PlayNowMode, challenge, play_now};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -25,8 +25,9 @@ const LANGUAGE: &str = "data\\fe\\languages\\english\\LANGUAGE_English";
 pub(super) enum MatchScreen {
     Custom(CustomMatch),
     Freeskate(FreeskateMatch),
-    /// A quick match searches under the Online options' loading popup.
-    Quick,
+    /// A quick match, or Join By Code (PC port addition), searches under the Online options'
+    /// loading popup.
+    Searching,
 }
 
 impl MatchScreen {
@@ -35,7 +36,7 @@ impl MatchScreen {
         match self {
             Self::Custom(screen) => Some(screen.snapshot()),
             Self::Freeskate(screen) => Some(screen.snapshot()),
-            Self::Quick => None,
+            Self::Searching => None,
         }
     }
 
@@ -44,7 +45,7 @@ impl MatchScreen {
         match self {
             Self::Custom(screen) => screen.ready = true,
             Self::Freeskate(screen) => screen.ready = true,
-            Self::Quick => {}
+            Self::Searching => {}
         }
     }
 
@@ -53,7 +54,7 @@ impl MatchScreen {
         match self {
             Self::Custom(screen) => (screen.update(input), screen.take_sounds()),
             Self::Freeskate(screen) => (screen.update(input), screen.take_sounds()),
-            Self::Quick => (Action::None, Vec::new()),
+            Self::Searching => (Action::None, Vec::new()),
         }
     }
 
@@ -61,7 +62,7 @@ impl MatchScreen {
         match self {
             Self::Custom(screen) => screen.matchmaking_failed(),
             Self::Freeskate(screen) => screen.matchmaking_failed(),
-            Self::Quick => {}
+            Self::Searching => {}
         }
     }
 }
@@ -83,6 +84,19 @@ pub(super) fn notice_text(notice: &OnlineNotice) -> String {
         OnlineNotice::NicknameNotPermitted => "#Nickname not permitted.".to_owned(),
         // ShowErrorDialog 0x825735d0: eSk8FEPopup_Online_Error_DLC_Required, ID_EANATION and OK.
         OnlineNotice::DlcRequired => with_reason("ID_DLC_REQUIRED", "Missing content"),
+        OnlineNotice::CodeJoinFailed(result) => code_join_text(*result).to_owned(),
+    }
+}
+
+/// Join By Code's notice for the server's `PlayNowResult` (PC port addition).
+fn code_join_text(result: u8) -> &'static str {
+    match result {
+        play_now::NO_MATCH => "#No lobby has that code. Check the code and try again.",
+        play_now::FULL => "#That lobby is full.",
+        play_now::REFUSED => "#That lobby plays another version of the game, or content your game doesn't have.",
+        play_now::TOO_MANY_TRIES => "#Too many codes tried. Wait a few seconds, then try again.",
+        play_now::BUSY => "#That lobby is in a freeskate activity. Try again once it ends.",
+        _ => "ID_ONLINE_MATCHMAKING_NOSERVER",
     }
 }
 
@@ -302,7 +316,7 @@ impl<T, C> SelectedLiveSession<T, C> {
             if let Some(screen) = self.online.screen.as_mut() {
                 screen.matchmaking_failed();
             }
-            if matches!(self.online.screen, Some(MatchScreen::Quick)) {
+            if matches!(self.online.screen, Some(MatchScreen::Searching)) {
                 self.online.screen = None;
             }
             reel.online_notice(&notice_text(notice));
@@ -320,7 +334,7 @@ impl<T, C> SelectedLiveSession<T, C> {
         if !focused {
             return Ok(PauseMenuInput::default());
         }
-        if matches!(self.online.screen, Some(MatchScreen::Quick)) {
+        if matches!(self.online.screen, Some(MatchScreen::Searching)) {
             // Popup 38 is not cancellable; the search ends in a game or a notice.
             return Ok(PauseMenuInput::default());
         }
@@ -358,7 +372,7 @@ impl<T, C> SelectedLiveSession<T, C> {
                     reel.matching();
                 }
                 self.online_quick_match();
-                MatchScreen::Quick
+                MatchScreen::Searching
             }
             OnlineAction::LobbyBrowser => {
                 self.open_lobby_browser();
@@ -366,6 +380,21 @@ impl<T, C> SelectedLiveSession<T, C> {
             }
         });
         Ok(())
+    }
+
+    /// Join By Code's Enter (PC port addition): the game with the lobby code, under the Online
+    /// options' loading popup until the game is joined or a notice says why not.
+    pub(in super::super) fn online_join_by_code(&mut self, code: u32) {
+        if !self.online.signed_in() || self.online.searching.is_some() || self.online.code_join.is_some() || self.online.game.is_some() {
+            return;
+        }
+        trace(format_args!("join by code {code:06}"));
+        if let Some(reel) = self.main_menu.as_mut().and_then(|menu| menu.skate_reel.as_mut()) {
+            reel.joining_by_code();
+        }
+        self.online.send(ClientMessage::JoinByCode { code });
+        self.online.code_join = Some(code);
+        self.online.screen = Some(MatchScreen::Searching);
     }
 
     /// `DoQuickMatch` 0x827737d0 under the loading popup: any public unranked game, never a new

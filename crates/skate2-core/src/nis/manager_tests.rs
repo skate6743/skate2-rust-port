@@ -267,6 +267,33 @@ fn a_story_scene_skips_only_after_two_seconds() {
     assert!((14..=17).contains(&frames), "{frames}");
 }
 
+/// PC port (user request): Party Play's A skips a scene at once, a story scene's first two
+/// seconds too, and one pressed while it still loads stops it as soon as it plays: well before a
+/// minute-long scene's end.
+#[test]
+fn party_play_skips_a_scene_at_any_time() {
+    let completes_within = |nis: &mut NisSystem, frames: usize| (0..frames).any(|_| frame(nis).contains(&NisEvent::Completed));
+    let mut nis = NisSystem::new(directory("story", scene_type::STORY, 60.0), Arc::new(FixedTracks), None, "English");
+    nis.set_any_time_skip(true);
+    nis.run_basic_nis("story", 0, false, false);
+    let _ = nis.take_events();
+    while !nis.is_in_playback() {
+        let _ = frame(&mut nis);
+    }
+    nis.fe_select();
+    assert!(completes_within(&mut nis, 60), "skipped in its first frames, though the scene allows no skip");
+    let mut nis = NisSystem::new(directory("story", scene_type::STORY, 60.0), Arc::new(FixedTracks), None, "English");
+    nis.set_any_time_skip(true);
+    nis.run_basic_nis("story", 0, false, true);
+    let _ = nis.take_events();
+    while !nis.fe_state_active() {
+        let _ = frame(&mut nis);
+    }
+    assert!(!nis.is_in_playback());
+    nis.fe_select();
+    assert!(completes_within(&mut nis, 900), "pressed during the load");
+}
+
 #[test]
 fn a_second_request_during_a_nis_is_dropped() {
     let mut nis = NisSystem::new(directory("tutorial", scene_type::TUTORIAL_INTRO, 2.0), Arc::new(FixedTracks), None, "English");

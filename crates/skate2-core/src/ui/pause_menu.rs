@@ -20,9 +20,11 @@ pub enum PauseMenuOption {
     SaveReplay = 13,
     /// Leave Challenge (PC port addition).
     LeaveChallenge = 14,
-    /// End Challenge, the host's while a Spot Battle under Infinite Rounds plays (PC port
-    /// addition).
+    /// End Challenge, the host's while a challenge plays (PC port addition).
     EndChallenge = 15,
+    /// Enter Challenge, a member's who left the Spot Battle in play and waits in its pre-game
+    /// lobby (PC port addition).
+    EnterChallenge = 16,
 }
 
 #[cfg(test)]
@@ -206,6 +208,45 @@ mod quit_tests {
         assert!(!menu.options().contains(&O::EndChallenge));
     }
     #[test]
+    fn enter_challenge_tops_the_pre_game_lobby_s_hub_while_the_game_offers_it() {
+        use PauseMenuOption as O;
+        let start = PauseMenuInput { start: true, ..Default::default() };
+        let down = PauseMenuInput { down: true, ..Default::default() };
+        let select = PauseMenuInput { select: true, ..Default::default() };
+        let mut menu = PauseMenuController::default();
+        menu.set_hub(StartHub::OnlineFreeSkate);
+        assert!(!menu.options().contains(&O::EnterChallenge));
+        menu.set_enter_challenge(true);
+        assert_eq!(menu.options(), [O::EnterChallenge, O::SaveReplay, O::EditSkater, O::Settings, O::Quit]);
+        // Above the host's End Challenge too.
+        menu.set_end_challenge(true);
+        assert_eq!(menu.options(), [O::EnterChallenge, O::EndChallenge, O::SaveReplay, O::EditSkater, O::Settings, O::Quit]);
+        menu.set_end_challenge(false);
+        // The hub opens on it; A enters at once, with no confirmation, and closes the hub.
+        menu.update(start, true);
+        menu.acknowledge_intro();
+        assert_eq!(menu.selected_option(), O::EnterChallenge);
+        let state = menu.update(select, true);
+        assert!(!state.visible && state.popup.is_none());
+        assert!(menu.take_enter_challenge_confirmed() && !menu.take_enter_challenge_confirmed());
+        assert!(!menu.take_quit_confirmed() && !menu.take_end_challenge_confirmed());
+        // Withdrawn under the picker (the battle ended): the picker moves to a row still there.
+        menu.update(start, true);
+        menu.acknowledge_intro();
+        menu.update(down, true);
+        menu.update(PauseMenuInput { up: true, ..Default::default() }, true);
+        assert_eq!(menu.selected_option(), O::EnterChallenge);
+        menu.set_enter_challenge(false);
+        assert_eq!(menu.selected_option(), O::Settings);
+        menu.update(select, true);
+        assert!(!menu.take_enter_challenge_confirmed());
+        // The challenge's own hub never lists it.
+        menu.close();
+        menu.set_hub(StartHub::OnlineChallenge);
+        menu.set_enter_challenge(true);
+        assert!(!menu.options().contains(&O::EnterChallenge));
+    }
+    #[test]
     fn edit_skater_sits_above_game_settings_while_the_online_game_offers_it() {
         let mut menu=PauseMenuController::default();
         menu.set_hub(StartHub::OnlineFreeSkate);
@@ -250,6 +291,7 @@ impl PauseMenuOption {
             Self::SaveReplay => "ID_START_HUB_SAVE_REPLAY",
             Self::LeaveChallenge => "#Leave Challenge",
             Self::EndChallenge => "#End Challenge",
+            Self::EnterChallenge => "#Enter Challenge",
         }
     }
 
@@ -360,8 +402,8 @@ pub const ONLINE_FREESKATE_OPTIONS: [PauseMenuOption; 4] =
 pub const ONLINE_CHALLENGE_OPTIONS: [PauseMenuOption; 3] =
     [PauseMenuOption::Settings, PauseMenuOption::LeaveChallenge, PauseMenuOption::Quit];
 
-/// PC port addition: the online hubs while the game offers its host End Challenge (a Spot Battle
-/// under Infinite Rounds in play), the row above the hub's own, as it tops the online hub's menu.
+/// PC port addition: the online hubs while the game offers its host End Challenge (a challenge in
+/// play), the row above the hub's own, as it tops the online hub's menu.
 pub const ONLINE_FREESKATE_END_OPTIONS: [PauseMenuOption; 5] = [
     PauseMenuOption::EndChallenge,
     PauseMenuOption::SaveReplay,
@@ -371,6 +413,23 @@ pub const ONLINE_FREESKATE_END_OPTIONS: [PauseMenuOption; 5] = [
 ];
 pub const ONLINE_CHALLENGE_END_OPTIONS: [PauseMenuOption; 4] =
     [PauseMenuOption::EndChallenge, PauseMenuOption::Settings, PauseMenuOption::LeaveChallenge, PauseMenuOption::Quit];
+/// PC port addition: the pre-game lobby's hub while the game offers Enter Challenge (the local
+/// player left the Spot Battle in play), its row topmost, above the host's End Challenge.
+pub const ONLINE_FREESKATE_ENTER_OPTIONS: [PauseMenuOption; 5] = [
+    PauseMenuOption::EnterChallenge,
+    PauseMenuOption::SaveReplay,
+    PauseMenuOption::EditSkater,
+    PauseMenuOption::Settings,
+    PauseMenuOption::Quit,
+];
+pub const ONLINE_FREESKATE_ENTER_END_OPTIONS: [PauseMenuOption; 6] = [
+    PauseMenuOption::EnterChallenge,
+    PauseMenuOption::EndChallenge,
+    PauseMenuOption::SaveReplay,
+    PauseMenuOption::EditSkater,
+    PauseMenuOption::Settings,
+    PauseMenuOption::Quit,
+];
 
 /// The main challenge as the hub reads it (`cActivityManager::GetMainChallenge`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -525,9 +584,12 @@ pub struct PauseMenuSnapshot {
     /// Edit Skater is offered in an online game: the local player is in its pre-game lobby, with
     /// no round, travel or activity start coming (PC port addition).
     pub edit_skater: bool,
-    /// End Challenge is offered: the local player hosts a Spot Battle under Infinite Rounds that
-    /// plays (PC port addition).
+    /// End Challenge is offered: the local player hosts a challenge that plays (PC port
+    /// addition).
     pub end_challenge: bool,
+    /// Enter Challenge is offered: the local player left the Spot Battle that plays and waits in
+    /// its pre-game lobby (PC port addition).
+    pub enter_challenge: bool,
 }
 
 impl PauseMenuSnapshot {
@@ -567,6 +629,8 @@ impl PauseMenuSnapshot {
             StartHub::CreateASpot => &CREATE_A_SPOT_OPTIONS,
             StartHub::CreateASpotSetup => &CREATE_A_SPOT_SETUP_OPTIONS,
             StartHub::CreateASpotSetupWithScore => &CREATE_A_SPOT_SETUP_WITH_SCORE_OPTIONS,
+            StartHub::OnlineFreeSkate if self.enter_challenge && self.end_challenge => &ONLINE_FREESKATE_ENTER_END_OPTIONS,
+            StartHub::OnlineFreeSkate if self.enter_challenge => &ONLINE_FREESKATE_ENTER_OPTIONS,
             StartHub::OnlineFreeSkate if self.end_challenge => &ONLINE_FREESKATE_END_OPTIONS,
             StartHub::OnlineChallenge if self.end_challenge => &ONLINE_CHALLENGE_END_OPTIONS,
             StartHub::OnlineFreeSkate => &ONLINE_FREESKATE_OPTIONS,
@@ -581,13 +645,16 @@ impl PauseMenuSnapshot {
     /// Create_A_Spot_Setup_WithScore (`0x82644770`), Online_FreeSkate (`0x8265e928`, Save Replay
     /// only online; Edit Skater while the game offers it, a PC port addition) and Online_Challenge
     /// (`0x826447d0`). Replay needs `mbReplayAvailable`, which is sampled when the hub opens.
-    /// End Challenge, which only the online hubs list, and only while offered, is a PC port
-    /// addition.
+    /// End Challenge, which only the online hubs list, and only while offered, and Enter
+    /// Challenge, which only the pre-game lobby's lists, are PC port additions.
     #[must_use]
     pub fn item_enabled(self, option: PauseMenuOption) -> bool {
         use PauseMenuOption as O;
         if option == O::EndChallenge {
             return self.end_challenge && matches!(self.hub, StartHub::OnlineFreeSkate | StartHub::OnlineChallenge);
+        }
+        if option == O::EnterChallenge {
+            return self.enter_challenge && matches!(self.hub, StartHub::OnlineFreeSkate);
         }
         if option==O::Replay {
             return self.replay_available && matches!(self.hub,StartHub::SinglePlayer|StartHub::SinglePlayerChallenge|StartHub::OfflineFreeSkate|StartHub::PartyPlay);
@@ -649,6 +716,8 @@ pub struct PauseMenuController {
     leave_challenge_confirmed: bool,
     /// End Challenge's confirmation answered yes.
     end_challenge_confirmed: bool,
+    /// Enter Challenge was picked.
+    enter_challenge_confirmed: bool,
     /// `FrontEndState_StartHub::mbDoingQuit`: `DoQuit` (`0x8266b1a0`) faded the background in,
     /// whose callback `FadeToExit` (`0x8265e7f0`) pops the hub and calls `ExitToMainMenu`.
     doing_quit: bool,
@@ -723,6 +792,23 @@ impl PauseMenuController {
             self.state.popup = None;
         }
         self.state.selected = self.options().iter().position(|&row| row == option).unwrap_or_else(|| self.state.first_enabled());
+    }
+
+    /// Whether the online game offers Enter Challenge (PC port addition). The row comes and goes
+    /// at the pre-game lobby hub's top, the picker staying on its row as with End Challenge.
+    pub fn set_enter_challenge(&mut self, offered: bool) {
+        if self.state.enter_challenge == offered {
+            return;
+        }
+        let option = self.selected_option();
+        self.state.enter_challenge = offered;
+        self.state.selected = self.options().iter().position(|&row| row == option).unwrap_or_else(|| self.state.first_enabled());
+    }
+
+    /// Enter Challenge picked, which also pops the hub: the runtime asks the server to take the
+    /// local player into the battle at its next turn.
+    pub fn take_enter_challenge_confirmed(&mut self) -> bool {
+        std::mem::take(&mut self.enter_challenge_confirmed)
     }
 
     /// End Challenge's yes, which also pops the hub: the runtime asks the server to end the
@@ -928,6 +1014,14 @@ impl PauseMenuController {
             self.state.popup=Some((popup, 0));
             // FrontEndState_Popup::OnEnter82658474 sounds core_popup.
             self.sounds.push("FE_SOUND_CORE_POPUP");
+        }
+        // PC port addition: Enter Challenge asks nothing first and closes the hub.
+        if input.select
+            && self.selected_option() == PauseMenuOption::EnterChallenge
+            && self.state.item_enabled(PauseMenuOption::EnterChallenge)
+        {
+            self.enter_challenge_confirmed = true;
+            self.state.visible = false;
         }
         self.state
     }
