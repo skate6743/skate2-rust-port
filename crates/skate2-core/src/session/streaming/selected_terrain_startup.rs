@@ -78,9 +78,10 @@ pub(crate) struct SelectedTerrainStartup {
     additional_pending: bool,
     /// Consecutive ranges in plans/registrations, in admission order.
     collections: Vec<(crate::collection_resident_streamer::CollectionId, usize)>,
-    /// Challenge-hull collections (`cHullLoader`): their arena userdata and
-    /// whether the hull still holds them. Held ones never leave with the focus.
-    hulls: std::collections::BTreeMap<u64, (u32, bool)>,
+    /// Challenge-hull collections (`cHullLoader`): their arena userdata (the
+    /// first hull's) and how many hulls hold them. Held ones never leave with
+    /// the focus.
+    hulls: std::collections::BTreeMap<u64, (u32, u32)>,
     /// Hull collections not yet requested from the resident loader.
     hull_queue: std::collections::VecDeque<u64>,
 }
@@ -141,24 +142,33 @@ impl SelectedTerrainStartup {
 
     /// A hull's `cAssetStreamManager::LoadCollection`, registered on load with
     /// the hull's asset flags (`InitiateCollectionRegistration` `0x82eecd50`).
-    /// Hull loads go before the next focus load.
+    /// Hull loads go before the next focus load. A collection another hull
+    /// holds gains a holder and keeps its registration, as `cAssetStreamer::Update`
+    /// (`0x82d60ec0`) counts a load of a loaded collection and answers it at once.
     pub(crate) fn request_hull_collection(&mut self, id: u64, userdata: u32) -> Result<(), &'static str> {
-        if self.hulls.contains_key(&id) || self.collections.iter().any(|(held, _)| held.0 == id) {
+        if let Some(hull) = self.hulls.get_mut(&id) {
+            hull.1 += 1;
+            return Ok(());
+        }
+        if self.collections.iter().any(|(held, _)| held.0 == id) {
             return Err("hull collection is already resident");
         }
-        self.hulls.insert(id, (userdata, true));
+        self.hulls.insert(id, (userdata, 1));
         self.hull_queue.push_back(id);
         Ok(())
     }
 
-    /// The hull lets the collection go: the next stream pass deregisters and
-    /// unloads it; one not yet requested is dropped.
+    /// The hull lets the collection go. Once no hull holds it, the next stream
+    /// pass deregisters and unloads it, and one not yet requested is dropped.
     pub(crate) fn release_hull_collection(&mut self, id: u64) {
+        let Some(hull) = self.hulls.get_mut(&id) else { return };
+        hull.1 = hull.1.saturating_sub(1);
+        if hull.1 > 0 {
+            return;
+        }
         if let Some(position) = self.hull_queue.iter().position(|queued| *queued == id) {
             self.hull_queue.remove(position);
             self.hulls.remove(&id);
-        } else if let Some(hull) = self.hulls.get_mut(&id) {
-            hull.1 = false;
         }
     }
 
@@ -166,8 +176,10 @@ impl SelectedTerrainStartup {
         self.collections.iter().any(|(held, _)| held.0 == id)
     }
 
+    /// A hull's release of the collection is done: the collection left, or
+    /// another hull still holds it (`DownCollectionLoadedCount`).
     pub(crate) fn hull_collection_released(&self, id: u64) -> bool {
-        !self.hulls.contains_key(&id)
+        self.hulls.get(&id).is_none_or(|hull| hull.1 > 0)
     }
 
     /// Retain successful tokens and any failed adapter prefix. No replay or rollback.
@@ -338,7 +350,7 @@ impl SelectedTerrainStartup {
             let (id, count) = self.collections[index];
             if selected.iter().any(|entry| entry.id == id.0)
                 || parents.contains(&Some(id.0))
-                || self.hulls.get(&id.0).is_some_and(|hull| hull.1)
+                || self.hulls.get(&id.0).is_some_and(|hull| hull.1 > 0)
             {
                 start += count;
                 index += 1;

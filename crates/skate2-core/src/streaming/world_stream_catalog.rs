@@ -2,8 +2,14 @@
 //!
 //! `cGameStream::Update` (`0x82d5db60`) registers XSM collections before
 //! beginning XST and later registers every XST asset occurrence. The native
-//! collection map has a 2,048-node cap; duplicate collection IDs are rejected,
-//! while duplicate asset IDs add references and preserve their first metadata.
+//! collection map has a 2,048-node cap. A collection ID already in it keeps its
+//! first entry: `AddCollectionEntries`' insert fails, and past the debug build's
+//! assert the retail build goes on. Two hull loaders do this when they load the
+//! same mission hull (`freeskate_waterfront`'s required hull `GVR` and the
+//! `gvr_unlock` dynamic hull's `AddedGvR` state). Each later file holds the entry
+//! too, and the entry stays until every file that listed it unloads, where
+//! `RemCollection` (`0x82d59520`) erases it at the first. Duplicate asset IDs add
+//! references and preserve their first metadata.
 //! The relevant callees are `cAssetStreamer::AddCollectionEntries`
 //! (`0x82d5aca0`), `cAssetManager::AddAssetInfo` (`0x82d643d8`), and
 //! `cAssetManager::RemoveAssetInfoRef` (`0x82d644d8`). XSF path construction is
@@ -91,6 +97,9 @@ impl FileRegistration {
 #[derive(Clone, Debug)]
 struct CollectionRegistration {
     owner: RegistrationFileId,
+    /// The files that listed the collection after its owner, in load order; the first
+    /// becomes the owner when the owner unloads.
+    holders: Vec<RegistrationFileId>,
     source_index: usize,
     path: Arc<str>,
     entry: CollectionMapEntry,
@@ -131,7 +140,6 @@ pub enum CatalogError {
     ContextMismatch,
     StageAlreadyRegistered(CatalogStage),
     StageNotRegistered(CatalogStage),
-    DuplicateCollectionId(u64),
     CollectionCapacityExceeded {
         attempted: usize,
         capacity: usize,
@@ -179,9 +187,6 @@ impl fmt::Display for CatalogError {
                 write!(formatter, "{stage:?} already registered")
             }
             Self::StageNotRegistered(stage) => write!(formatter, "{stage:?} is not registered"),
-            Self::DuplicateCollectionId(id) => {
-                write!(formatter, "duplicate collection ID {id:#018x}")
-            }
             Self::CollectionCapacityExceeded {
                 attempted,
                 capacity,
@@ -516,10 +521,8 @@ impl StreamRegistrationSink for WorldStreamCatalog {
 
         let mut ids = HashSet::with_capacity(map.collections.len());
         let mut prepared = Vec::with_capacity(map.collections.len());
+        let mut joined = Vec::new();
         for (source_index, entry) in map.collections.iter().enumerate() {
-            if !ids.insert(entry.id) || state.collections.contains_key(&entry.id) {
-                return Err(CatalogError::DuplicateCollectionId(entry.id));
-            }
             if entry.filename.as_bytes().contains(&0) {
                 return Err(CatalogError::CollectionPathContainsNul { id: entry.id });
             }
@@ -534,8 +537,16 @@ impl StreamRegistrationSink for WorldStreamCatalog {
                     byte_len: path.len(),
                 });
             }
+            if !ids.insert(entry.id) {
+                continue;
+            }
+            if state.collections.contains_key(&entry.id) {
+                joined.push(entry.id);
+                continue;
+            }
             prepared.push(CollectionRegistration {
                 owner: context.id().clone(),
+                holders: Vec::new(),
                 source_index,
                 path: Arc::from(path),
                 entry: entry.clone(),
@@ -560,6 +571,11 @@ impl StreamRegistrationSink for WorldStreamCatalog {
             state
                 .collections
                 .insert(registration.entry.id, registration);
+        }
+        for id in joined {
+            if let Some(registration) = state.collections.get_mut(&id) {
+                registration.holders.push(context.id().clone());
+            }
         }
         let file = state
             .files
@@ -722,17 +738,30 @@ impl StreamRegistrationSink for WorldStreamCatalog {
             ));
         }
         let ids = Arc::clone(&file.collection_ids);
+        let mut unique = HashSet::with_capacity(ids.len());
         for &id in ids.iter() {
+            if !unique.insert(id) {
+                continue;
+            }
             let registration = state
                 .collections
                 .get(&id)
                 .ok_or(CatalogError::CollectionOwnershipMismatch(id))?;
-            if registration.owner != *context.id() {
+            if registration.owner != *context.id() && !registration.holders.contains(context.id()) {
                 return Err(CatalogError::CollectionOwnershipMismatch(id));
             }
         }
-        for &id in ids.iter() {
-            state.collections.remove(&id);
+        for id in unique {
+            let Some(registration) = state.collections.get_mut(&id) else { continue };
+            if registration.owner == *context.id() {
+                if registration.holders.is_empty() {
+                    state.collections.remove(&id);
+                } else {
+                    registration.owner = registration.holders.remove(0);
+                }
+            } else if let Some(index) = registration.holders.iter().position(|holder| holder == context.id()) {
+                registration.holders.remove(index);
+            }
         }
         let file = state
             .files
@@ -1073,47 +1102,75 @@ mod tests {
     }
 
     #[test]
-    fn duplicate_collection_batch_is_atomic() {
+    fn a_collection_listed_twice_in_one_map_keeps_its_first_entry() {
         let mut catalog = WorldStreamCatalog::new();
         let owner = file(StreamKind::Presentation);
-        let duplicate = map(vec![collection(1, "a"), collection(1, "b")]);
-        assert_eq!(
-            catalog.collection_map_loaded(owner.registration_context(), &duplicate),
-            Err(CatalogError::DuplicateCollectionId(1))
-        );
-        assert_eq!(
-            catalog.counts().unwrap(),
-            CatalogCounts {
-                files: 0,
-                collections: 0,
-                asset_entries: 0,
-                asset_references: 0,
-                collection_spaces: 0,
-                stream_xml_files: 0,
-            }
-        );
+        let listed_twice = map(vec![collection(1, "a"), collection(1, "b")]);
+        register_map(&mut catalog, &owner, &listed_twice);
+        let registered = catalog.collection(1).unwrap().unwrap();
+        assert_eq!(registered.source_index, 0);
+        assert!(registered.path.ends_with("a.xsf"));
+        assert_eq!(catalog.counts().unwrap().collections, 1);
+
+        catalog
+            .collection_map_unloaded(owner.registration_context(), &listed_twice)
+            .unwrap();
+        assert_eq!(catalog.counts().unwrap().collections, 0);
     }
 
     #[test]
-    fn collection_conflict_with_another_owner_rejects_whole_file() {
+    fn a_collection_another_file_registered_stays_until_both_unload() {
         let mut catalog = WorldStreamCatalog::new();
-        let first = file(StreamKind::Presentation);
+        let first = file(StreamKind::Simulation);
         let second = file(StreamKind::Simulation);
-        register_map(&mut catalog, &first, &map(vec![collection(7, "first")]));
+        let first_map = map(vec![collection(7, "first")]);
+        let second_map = map(vec![collection(8, "second"), collection(7, "again")]);
+        register_map(&mut catalog, &first, &first_map);
+        register_map(&mut catalog, &second, &second_map);
+        let shared = catalog.collection(7).unwrap().unwrap();
+        assert_eq!(shared.owner, *first.registration_id());
+        assert!(shared.path.ends_with("first.xsf"));
+        assert_eq!(
+            catalog.collection(8).unwrap().unwrap().owner,
+            *second.registration_id()
+        );
+        assert_eq!(catalog.counts().unwrap().collections, 2);
 
-        let error = catalog
-            .collection_map_loaded(
-                second.registration_context(),
-                &map(vec![
-                    collection(8, "would_insert"),
-                    collection(7, "conflict"),
-                ]),
-            )
-            .unwrap_err();
-        assert_eq!(error, CatalogError::DuplicateCollectionId(7));
+        catalog
+            .collection_map_unloaded(first.registration_context(), &first_map)
+            .unwrap();
+        let kept = catalog.collection(7).unwrap().unwrap();
+        assert_eq!(kept.owner, *second.registration_id(), "the holder left owns it");
+        assert!(kept.path.ends_with("first.xsf"));
+
+        catalog
+            .collection_map_unloaded(second.registration_context(), &second_map)
+            .unwrap();
+        assert!(catalog.collection(7).unwrap().is_none());
         assert!(catalog.collection(8).unwrap().is_none());
-        assert!(catalog.file(second.registration_id()).unwrap().is_none());
-        assert_eq!(catalog.counts().unwrap().collections, 1);
+    }
+
+    #[test]
+    fn a_holder_that_unloads_first_leaves_the_owner_s_entry() {
+        let mut catalog = WorldStreamCatalog::new();
+        let first = file(StreamKind::Simulation);
+        let second = file(StreamKind::Simulation);
+        let shared_map = map(vec![collection(7, "shared")]);
+        register_map(&mut catalog, &first, &shared_map);
+        register_map(&mut catalog, &second, &shared_map);
+
+        catalog
+            .collection_map_unloaded(second.registration_context(), &shared_map)
+            .unwrap();
+        assert_eq!(
+            catalog.collection(7).unwrap().unwrap().owner,
+            *first.registration_id()
+        );
+
+        catalog
+            .collection_map_unloaded(first.registration_context(), &shared_map)
+            .unwrap();
+        assert!(catalog.collection(7).unwrap().is_none());
     }
 
     #[test]
@@ -1541,10 +1598,14 @@ mod tests {
                 second.registration_context(),
                 &map(vec![collection(1, "a")])
             ),
-            Err(CatalogError::DuplicateCollectionId(1))
+            Ok(())
         );
         assert!(catalog.file(first.registration_id()).unwrap().is_some());
-        assert!(catalog.file(second.registration_id()).unwrap().is_none());
+        assert!(catalog.file(second.registration_id()).unwrap().is_some());
+        assert_eq!(
+            catalog.collection(1).unwrap().unwrap().owner,
+            *first.registration_id()
+        );
     }
 
     #[test]

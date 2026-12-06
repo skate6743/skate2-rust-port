@@ -19,7 +19,8 @@ use skate2_formats::{
 use std::{error::Error, sync::Arc};
 
 /// The scene's hull collections become the registered ones, in the loaders' order: a collection
-/// still registered keeps its decode, a new one is read. Returns whether any changed.
+/// still registered keeps its decode, a new one is read, and one two hulls register is held
+/// once. Returns whether any changed.
 pub(crate) fn sync(scene: &mut PresentationScene, mounts: &MountSet, hulls: &[HullPresentation]) -> Result<bool, Box<dyn Error>> {
     let mut held = std::mem::take(&mut scene.hulls);
     let mut registered = Vec::new();
@@ -29,6 +30,9 @@ pub(crate) fn sync(scene: &mut PresentationScene, mounts: &MountSet, hulls: &[Hu
             .map_err(|e| format!("hull {} presentation stream path: {e:?}", hull.file_name))?;
         let mut map = None;
         for &id in &hull.collections {
+            if registered.iter().any(|collection| collection.id == id) {
+                continue;
+            }
             if let Some(index) = held.iter().position(|collection| collection.id == id) {
                 registered.push(held.swap_remove(index));
                 continue;
@@ -48,7 +52,7 @@ pub(crate) fn sync(scene: &mut PresentationScene, mounts: &MountSet, hulls: &[Hu
             registered.push(collection);
             changed = true;
         }
-        if hull.sim_collections.iter().all(|id| held.iter().any(|collection| collection.id == *id)) {
+        if hull.sim_collections.iter().all(|id| held.iter().chain(&registered).any(|collection| collection.id == *id)) {
             for &id in &hull.sim_collections {
                 if let Some(index) = held.iter().position(|collection| collection.id == id) {
                     registered.push(held.swap_remove(index));
@@ -60,6 +64,9 @@ pub(crate) fn sync(scene: &mut PresentationScene, mounts: &MountSet, hulls: &[Hu
             .map_err(|e| format!("hull {} simulation stream path: {e:?}", hull.file_name))?;
         let map = CollectionMap::parse(&mounts.read_path(&format!("{}.xsm", paths.manifest_stem))?)?;
         for &id in &hull.sim_collections {
+            if registered.iter().any(|collection| collection.id == id) {
+                continue;
+            }
             if let Some(index) = held.iter().position(|collection| collection.id == id) {
                 registered.push(held.swap_remove(index));
                 continue;

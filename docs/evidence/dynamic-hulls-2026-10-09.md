@@ -354,3 +354,29 @@ build: PARITY IDENTICAL (6000 lines).
   challenge system, so no hulls; the native has no such mode. Profile free skate does.
 * A hull's presentation collections register when the loader starts them; the native registers
   them through the presentation thread's callback a little later.
+
+## 5. Two loaders, one hull (2026-12-06)
+
+`freeskate_waterfront` lists `GVR` as its `RequiredChallengeHull`, and `gvr_unlock` maps
+`AddedGvR` to `GVR`. So at the Waterfront, while `freeskate_waterfront` runs and `gvr_unlock` is
+in `AddedGvR`, two loaders load `data\content\missions\GVR`: the challenge asset manager's and
+the dynamic hull manager's.
+
+What the native does:
+
+* `cAssetStreamManager::LoadStream` (`0x82d5b0d0`) makes a new `cGameStream` each time.
+* The second stream's `AddCollectionEntries` (`0x82d5aca0`) finds `GVR_Sim`'s collection
+  already in the collection map. Its insert fails (an assert in the debug build) and the first
+  entry stays.
+* `cAssetStreamer::Update` (`0x82d60ec0`) answers a load request for a loaded collection at
+  once and adds to its loaded count.
+* `RemCollection` (`0x82d59520`) erases the entry when the first of the two streams unloads.
+
+The port used to stop the game with `DuplicateCollectionId`. It now does the following:
+
+* The world stream catalog keeps the first entry and records each later file that lists the
+  collection as a holder. The entry goes when the last of those files unloads, rather than at
+  the first, so the other hull's collection never loses its entry while it is held.
+* The terrain counts the hulls that hold a hull collection. A second hull's request is
+  registered at once, and the collection unloads when no hull holds it.
+* The hull presentation holds a collection that two hulls register only once.
