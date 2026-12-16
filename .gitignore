@@ -42,6 +42,8 @@ matchmaking-shadowbans.json
 matchmaking-shadowbans.json.new
 ip-bans.json
 ip-bans.json.new
+hwid-bans.json
+hwid-bans.json.new
 
 # Local working notes, saves and game files: never published.
 /private-notes/

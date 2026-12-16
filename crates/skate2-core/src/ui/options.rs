@@ -178,7 +178,7 @@ pub enum Row {
     RainVolume,
     /// PC port addition: Smokey's puddle physics, off unless picked.
     PuddlePhysics,
-    /// PC port addition: Online Speed, the online lockstep's usual pace in offline play.
+    /// PC port addition: Online Speed, the original online games' usual pace, offline and online.
     OnlineSpeed,
     /// PC port addition: Physics Settings' Pre-patch Shuvit Bounce, Skate 3 1.0's KnownAir selection.
     ShuvBounce,

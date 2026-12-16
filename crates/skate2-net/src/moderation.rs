@@ -1,14 +1,16 @@
 //! The dedicated server's moderation (PC port addition): the ban lists the server checks
-//! datagrams, chat lines and matchmaking against, and the settings and key of its moderation
-//! panel ([`crate::panel`]). A ban holds an IP address, as a nickname changes at will.
+//! datagrams, chat lines, matchmaking and sign-ins against, and the settings and key of its
+//! moderation panel ([`crate::panel`]). A ban holds an IP address, as a nickname changes at will;
+//! a hardware ban holds the hardware IDs of a machine ([`crate::hardware`]).
 //!
 //! The files sit together in the folder of `server-config.json`: beside the server's executable
 //! or, when only it holds one, the working directory. They stay with the server: git ignores
 //! them and an update never replaces them.
 
+use crate::hardware::{self, DIGEST_BYTES, HardwareId};
 use crate::json::{self, Value};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::io;
 use std::net::IpAddr;
@@ -27,6 +29,11 @@ pub const CHAT_SHADOWBANS_FILE: &str = "chat-shadowbans.json";
 pub const MATCHMAKING_SHADOWBANS_FILE: &str = "matchmaking-shadowbans.json";
 /// The banned addresses: the server ignores every datagram from them.
 pub const IP_BANS_FILE: &str = "ip-bans.json";
+/// The hardware-banned machines: no game signs in from one.
+pub const HARDWARE_BANS_FILE: &str = "hwid-bans.json";
+/// The most hardware IDs one hardware ban holds: the machine's at the ban, and those its game
+/// signed in with since.
+pub const MAX_BAN_IDS: usize = 64;
 /// The fewest characters a panel key holds, and the most.
 pub const MIN_KEY_CHARACTERS: usize = 16;
 const MAX_KEY_CHARACTERS: usize = 256;
@@ -63,7 +70,7 @@ pub fn panel_port(path: &Path) -> Result<Option<u16>, String> {
     let Some((_, value)) = fields.iter().find(|(key, _)| key == "moderation_panel_port") else { return Ok(None) };
     let port = match value {
         Value::Number(text) | Value::Text(text) => text.trim().parse::<u16>().ok().filter(|&port| port != 0),
-        Value::Other => None,
+        _ => None,
     };
     port.map(Some).ok_or_else(|| format!("{}: moderation_panel_port is not a port from 1 to 65535", path.display()))
 }
@@ -125,6 +132,17 @@ fn hash(text: &str) -> [u8; 32] {
 /// A file's modification time and length, to tell when it changed.
 fn stamp(path: &Path) -> Option<(SystemTime, u64)> {
     std::fs::metadata(path).ok().map(|metadata| (metadata.modified().unwrap_or(UNIX_EPOCH), metadata.len()))
+}
+
+/// Writes `text` beside the file at `path`, then puts it in the file's place, so the file is never
+/// left half written: the file's [`stamp`] after.
+fn write_whole(path: &Path, text: &str) -> io::Result<Option<(SystemTime, u64)>> {
+    let mut written = path.as_os_str().to_owned();
+    written.push(".new");
+    let written = PathBuf::from(written);
+    std::fs::write(&written, text)?;
+    std::fs::rename(&written, path)?;
+    Ok(stamp(path))
 }
 
 /// A list of banned addresses with the name each was banned under: a JSON object of
@@ -226,16 +244,9 @@ impl BanList {
         Some((name, self.save()))
     }
 
-    /// Writes the list beside its file, then puts it in the file's place, so the file is never
-    /// left half written.
     fn save(&mut self) -> io::Result<()> {
         let Some(path) = &self.path else { return Ok(()) };
-        let mut written = path.clone().into_os_string();
-        written.push(".new");
-        let written = PathBuf::from(written);
-        std::fs::write(&written, self.text())?;
-        std::fs::rename(&written, path)?;
-        self.stamp = stamp(path);
+        self.stamp = write_whole(path, &self.text())?;
         Ok(())
     }
 
@@ -265,9 +276,246 @@ fn parse(text: &str) -> Option<(BTreeMap<IpAddr, String>, usize)> {
         };
         let name = match value {
             Value::Text(name) => name,
-            Value::Number(_) | Value::Other => String::new(),
+            _ => String::new(),
         };
         bans.insert(address(ip), name);
+    }
+    Some((bans, unread))
+}
+
+/// A hardware ban: the name the machine was banned under, the address its game last came from,
+/// and the digests of its hardware IDs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HardwareBan {
+    pub name: String,
+    pub address: Option<IpAddr>,
+    pub digests: BTreeSet<[u8; DIGEST_BYTES]>,
+}
+
+/// What a hardware ban came to.
+#[derive(Debug)]
+pub enum HardwareBanned {
+    /// The machine is banned now, under this ban id; whether the file was written (when it was
+    /// not, the ban holds until the server stops).
+    New(String, io::Result<()>),
+    /// One of its hardware IDs was banned already, under this ban id, which took its other IDs.
+    Already(String),
+}
+
+/// The hardware-banned machines (`hwid-bans.json`): a JSON object of bans, each under an id of its
+/// own, `"id": {"name": "...", "address": "...", "hardware": ["<64 hexadecimal digits>", ...]}`.
+/// A game that signs in with any one of a ban's hardware IDs is refused, and its other IDs join
+/// the ban ([`Self::absorb`]), so a ban outlives a new system install or a changed part. The file
+/// is read again when it changes, as a [`BanList`]'s is: a hand edit applies without a restart, a
+/// file that no longer reads as such bans leaves them as they were, and a file that is gone lifts
+/// them all.
+#[derive(Debug, Default)]
+pub struct HardwareBans {
+    path: Option<PathBuf>,
+    /// The file's modification time and length at the last read or write.
+    stamp: Option<(SystemTime, u64)>,
+    bans: BTreeMap<String, HardwareBan>,
+}
+
+impl HardwareBans {
+    /// The bans in the file at `path`, read at its first [`Self::refresh`].
+    #[must_use]
+    pub fn from_file(path: PathBuf) -> Self {
+        Self { path: Some(path), stamp: None, bans: BTreeMap::new() }
+    }
+
+    /// These bans, by id, with no file.
+    #[must_use]
+    pub fn from_bans(bans: impl IntoIterator<Item = (String, HardwareBan)>) -> Self {
+        Self { path: None, stamp: None, bans: bans.into_iter().collect() }
+    }
+
+    /// The file the bans are kept in.
+    #[must_use]
+    pub fn path(&self) -> Option<&Path> {
+        self.path.as_deref()
+    }
+
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.bans.len()
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.bans.is_empty()
+    }
+
+    /// The bans, by id.
+    pub fn iter(&self) -> impl Iterator<Item = (&str, &HardwareBan)> {
+        self.bans.iter().map(|(id, ban)| (id.as_str(), ban))
+    }
+
+    /// The id of the ban one of `ids` is under, and that hardware ID.
+    #[must_use]
+    pub fn matching(&self, ids: &[HardwareId]) -> Option<(&str, HardwareId)> {
+        ids.iter().find_map(|hardware| {
+            self.bans.iter().find(|(_, ban)| ban.digests.contains(&hardware.digest)).map(|(id, _)| (id.as_str(), *hardware))
+        })
+    }
+
+    /// Reads the file again when it changed or went since the last read or write: what changed,
+    /// for the server's console.
+    pub fn refresh(&mut self) -> Option<String> {
+        let path = self.path.as_ref()?;
+        let stamp = stamp(path);
+        if stamp == self.stamp {
+            return None;
+        }
+        self.stamp = stamp;
+        if stamp.is_none() {
+            if self.bans.is_empty() {
+                return None;
+            }
+            self.bans.clear();
+            return Some(format!("{} is gone: its hardware bans are lifted", path.display()));
+        }
+        let Some((bans, unread)) = std::fs::read_to_string(path).ok().and_then(|text| parse_hardware(&text)) else {
+            return Some(format!("{} does not read as a JSON object of hardware bans: the {} bans in force stay", path.display(), self.bans.len()));
+        };
+        self.bans = bans;
+        let unread = if unread == 0 { String::new() } else { format!(" ({unread} of its entries hold no hardware ID and are passed over)") };
+        Some(format!("{}: {} hardware bans{unread}", path.display(), self.bans.len()))
+    }
+
+    /// Bans the machine whose game signed in with `ids` (at least one), under `name`, as its game
+    /// came from `from`, and writes the file. A machine banned already keeps its ban, which takes
+    /// the IDs it lacked.
+    pub fn insert(&mut self, name: &str, from: IpAddr, ids: &[HardwareId]) -> HardwareBanned {
+        if let Some((id, _)) = self.matching(ids) {
+            let id = id.to_owned();
+            if self.bans.get_mut(&id).is_some_and(|ban| take_ids(ban, ids) > 0) {
+                let _ = self.save();
+            }
+            return HardwareBanned::Already(id);
+        }
+        let id = self.new_id();
+        let digests = ids.iter().map(|hardware| hardware.digest).take(MAX_BAN_IDS).collect();
+        self.bans.insert(id.clone(), HardwareBan { name: name.to_owned(), address: Some(address(from)), digests });
+        let written = self.save();
+        HardwareBanned::New(id, written)
+    }
+
+    /// Adds the hardware IDs a banned machine's game signed in with to its ban, which then names
+    /// the address the game came from, and writes the file: how many IDs were new (a ban holds at
+    /// most [`MAX_BAN_IDS`]) and whether the file was written; `None` when nothing changed.
+    pub fn absorb(&mut self, id: &str, from: IpAddr, ids: &[HardwareId]) -> Option<(usize, io::Result<()>)> {
+        let ban = self.bans.get_mut(id)?;
+        let added = take_ids(ban, ids);
+        let from = address(from);
+        if added == 0 && ban.address == Some(from) {
+            return None;
+        }
+        ban.address = Some(from);
+        Some((added, self.save()))
+    }
+
+    /// Lifts the ban with this id and writes the file: `None` when there is no such ban, else the
+    /// name it was under and whether the file was written (when it was not, the ban stays lifted
+    /// until the server stops).
+    pub fn remove(&mut self, id: &str) -> Option<(String, io::Result<()>)> {
+        let ban = self.bans.remove(id)?;
+        Some((ban.name, self.save()))
+    }
+
+    /// An id no ban has: 16 hexadecimal digits from the system's random source.
+    fn new_id(&self) -> String {
+        let mut counter = u64::try_from(self.bans.len()).unwrap_or(u64::MAX);
+        loop {
+            let value = getrandom::u64().unwrap_or_else(|_| {
+                counter = counter.wrapping_add(1);
+                counter
+            });
+            let id = format!("{value:016x}");
+            if !self.bans.contains_key(&id) {
+                return id;
+            }
+        }
+    }
+
+    fn save(&mut self) -> io::Result<()> {
+        let Some(path) = &self.path else { return Ok(()) };
+        self.stamp = write_whole(path, &self.text())?;
+        Ok(())
+    }
+
+    fn text(&self) -> String {
+        if self.bans.is_empty() {
+            return "{}\n".into();
+        }
+        let mut text = String::from("{\n");
+        for (index, (id, ban)) in self.bans.iter().enumerate() {
+            let _ = writeln!(text, "  {}: {{", json::quote(id));
+            let _ = writeln!(text, "    \"name\": {},", json::quote(&ban.name));
+            if let Some(address) = ban.address {
+                let _ = writeln!(text, "    \"address\": {},", json::quote(&address.to_string()));
+            }
+            text.push_str("    \"hardware\": [");
+            for (position, digest) in ban.digests.iter().enumerate() {
+                let separator = if position + 1 < ban.digests.len() { "," } else { "" };
+                let _ = write!(text, "\n      \"{}\"{separator}", hardware::hex(digest));
+            }
+            text.push_str(if ban.digests.is_empty() { "]\n" } else { "\n    ]\n" });
+            let separator = if index + 1 < self.bans.len() { "," } else { "" };
+            let _ = writeln!(text, "  }}{separator}");
+        }
+        text.push_str("}\n");
+        text
+    }
+}
+
+/// Adds `ids` to the ban, which holds at most [`MAX_BAN_IDS`]: how many were new.
+fn take_ids(ban: &mut HardwareBan, ids: &[HardwareId]) -> usize {
+    let before = ban.digests.len();
+    for hardware in ids {
+        if ban.digests.len() >= MAX_BAN_IDS {
+            break;
+        }
+        ban.digests.insert(hardware.digest);
+    }
+    ban.digests.len() - before
+}
+
+/// A hardware ban file's bans, and how many of its entries hold no hardware ID; `None` for text
+/// that is no JSON object.
+fn parse_hardware(text: &str) -> Option<(BTreeMap<String, HardwareBan>, usize)> {
+    let mut bans = BTreeMap::new();
+    let mut unread = 0;
+    for (id, value) in json::object(text)? {
+        let Value::Object(fields) = value else {
+            unread += 1;
+            continue;
+        };
+        let field = |name: &str| fields.iter().find(|(field, _)| field == name).map(|(_, value)| value);
+        let name = match field("name") {
+            Some(Value::Text(name)) => name.clone(),
+            _ => String::new(),
+        };
+        let from = match field("address") {
+            Some(Value::Text(text)) => text.trim().parse::<IpAddr>().ok().map(address),
+            _ => None,
+        };
+        let digests: BTreeSet<[u8; DIGEST_BYTES]> = match field("hardware") {
+            Some(Value::List(values)) => values
+                .iter()
+                .filter_map(|value| match value {
+                    Value::Text(text) => hardware::from_hex(text),
+                    _ => None,
+                })
+                .take(MAX_BAN_IDS)
+                .collect(),
+            _ => BTreeSet::new(),
+        };
+        if digests.is_empty() {
+            unread += 1;
+            continue;
+        }
+        bans.insert(id, HardwareBan { name, address: from, digests });
     }
     Some((bans, unread))
 }
@@ -275,9 +523,79 @@ fn parse(text: &str) -> Option<(BTreeMap<IpAddr, String>, usize)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::hardware::kind;
 
     fn ip(text: &str) -> IpAddr {
         text.parse().unwrap()
+    }
+
+    /// A machine's hardware IDs: a machine id and a baseboard serial number.
+    fn machine(serial: &str) -> Vec<HardwareId> {
+        vec![HardwareId::of(kind::MACHINE_ID, &format!("{serial}-0123456789abcdef")), HardwareId::of(kind::BOARD_SERIAL, serial)]
+    }
+
+    #[test]
+    fn a_hardware_ban_reads_back_what_it_writes_and_takes_the_ids_its_machine_comes_back_with() {
+        let path = std::env::temp_dir().join(format!("skate2-net-hwid-bans-{}.json", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let mut bans = HardwareBans::from_file(path.clone());
+        assert_eq!(bans.refresh(), None, "no file: no bans");
+        let troll = machine("TROLL-PF2ABC12");
+        let HardwareBanned::New(id, written) = bans.insert("Troll \"1\"", ip("::ffff:203.0.113.7"), &troll) else { panic!("a new ban") };
+        assert!(written.is_ok());
+        assert_eq!(bans.matching(&troll[1..]).map(|(ban, matched)| (ban.to_owned(), matched)), Some((id.clone(), troll[1])));
+        assert!(bans.matching(&machine("SOMEONE-MBX1H5T9")).is_none());
+        // A new system install: a new machine id, the same baseboard.
+        let reinstalled = vec![HardwareId::of(kind::MACHINE_ID, "fresh-install-0123456789abcdef"), troll[1]];
+        assert_eq!(bans.matching(&reinstalled).map(|(ban, _)| ban.to_owned()), Some(id.clone()));
+        assert_eq!(bans.absorb(&id, ip("198.51.100.4"), &reinstalled).map(|(added, written)| (added, written.is_ok())), Some((1, true)));
+        assert!(bans.absorb(&id, ip("198.51.100.4"), &reinstalled).is_none(), "nothing new");
+        assert!(matches!(bans.insert("Again", ip("198.51.100.4"), &reinstalled), HardwareBanned::Already(already) if already == id));
+        let mut read = HardwareBans::from_file(path.clone());
+        assert!(read.refresh().unwrap().contains(": 1 hardware bans"));
+        let held: Vec<(String, HardwareBan)> = read.iter().map(|(id, ban)| (id.to_owned(), ban.clone())).collect();
+        assert_eq!(held.len(), 1);
+        let (held_id, ban) = &held[0];
+        assert_eq!((held_id, ban.name.as_str()), (&id, "Troll \"1\""));
+        assert_eq!(ban.address, Some(ip("198.51.100.4")), "the address its game last came from");
+        assert_eq!(ban.digests.len(), 3);
+        assert!(read.matching(&reinstalled[..1]).is_some(), "the new install's machine id is banned too");
+        let (name, written) = bans.remove(&id).unwrap();
+        assert_eq!((name.as_str(), written.is_ok()), ("Troll \"1\"", true));
+        assert!(bans.remove(&id).is_none());
+        assert!(read.refresh().is_some());
+        assert!(read.is_empty(), "a lift reaches the other reader");
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(read.refresh(), None, "a file gone with no bans in it says nothing");
+    }
+
+    #[test]
+    fn a_hardware_ban_holds_a_bounded_number_of_ids() {
+        let mut bans = HardwareBans::default();
+        let many: Vec<HardwareId> = (0..MAX_BAN_IDS + 8).map(|index| HardwareId::of(kind::DISK, &format!("ata-Disk_{index:08}"))).collect();
+        let HardwareBanned::New(id, _) = bans.insert("Hoarder", ip("192.0.2.9"), &many[..4]) else { panic!("a new ban") };
+        assert_eq!(bans.absorb(&id, ip("192.0.2.9"), &many).map(|(added, _)| added), Some(MAX_BAN_IDS - 4));
+        assert_eq!(bans.iter().next().map(|(_, ban)| ban.digests.len()), Some(MAX_BAN_IDS));
+    }
+
+    #[test]
+    fn a_hand_written_hardware_ban_applies_and_a_broken_edit_changes_nothing() {
+        let path = std::env::temp_dir().join(format!("skate2-net-hwid-bans-edit-{}.json", std::process::id()));
+        let disk = HardwareId::of(kind::DISK, "ata-Disk_S3Z1NB0K123456X");
+        let text = format!(
+            "\u{feff}{{\n  \"mine\": {{\"name\": \"Hand\", \"hardware\": [\"{}\", \"not a digest\"]}},\n  \"none\": {{\"name\": \"Nothing\", \"hardware\": []}},\n  \"flat\": \"x\"\n}}\n",
+            hardware::hex(&disk.digest).to_uppercase()
+        );
+        std::fs::write(&path, text).unwrap();
+        let mut bans = HardwareBans::from_file(path.clone());
+        let read = bans.refresh().unwrap();
+        assert!(read.contains(": 1 hardware bans") && read.contains("2 of its entries"), "{read}");
+        assert_eq!(bans.matching(&[disk]).map(|(ban, _)| ban), Some("mine"));
+        assert_eq!(bans.iter().map(|(_, ban)| (ban.name.as_str(), ban.address)).collect::<Vec<_>>(), [("Hand", None)]);
+        std::fs::write(&path, "{\"mine\": {").unwrap();
+        assert!(bans.refresh().unwrap().contains("the 1 bans in force stay"));
+        assert_eq!(bans.len(), 1);
+        std::fs::remove_file(&path).unwrap();
     }
 
     #[test]

@@ -37,6 +37,9 @@ pub(super) struct Hub {
     /// The sign-in's popup or a notice over a single player game, the hub or a screen over it
     /// (`FrontEndManager::OpenPopup`), which takes the input while it is up.
     popup: Option<Popup>,
+    /// The lobby code Copy Code asks the game to put on the system's clipboard (PC port
+    /// addition).
+    copy: Option<u32>,
 }
 
 impl Hub {
@@ -530,6 +533,7 @@ impl<T, C> SelectedLiveSession<T, C> {
                 self.close_online_hub()?;
             }
             Action::ActivitySignUp(key) => self.online_open_activity_signup(key),
+            Action::CopyCode(code) => self.online.hub.copy = Some(code),
         }
         Ok(())
     }
@@ -619,5 +623,18 @@ impl<T, C> SelectedLiveSession<T, C> {
 
     pub(in super::super) fn take_online_hub_sounds(&mut self) -> Vec<FeSoundRequest> {
         std::mem::take(&mut self.online.hub.sounds)
+    }
+
+    /// The lobby code the hub's Copy Code asks to put on the system's clipboard (PC port
+    /// addition).
+    pub fn take_online_code_copy(&mut self) -> Option<u32> {
+        self.online.hub.copy.take()
+    }
+
+    /// The lobby code is on the system's clipboard: the hub's Copy Code says so.
+    pub fn online_code_copied(&mut self, code: u32) {
+        if let Some(hub) = self.online.hub.menu.as_mut() {
+            hub.code_copied(code);
+        }
     }
 }

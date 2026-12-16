@@ -4088,15 +4088,10 @@ impl<T, C> SelectedLiveSession<T, C> {
         Some(hz)
     }
 
-    /// Online Speed applies to this game: picked in Gameplay Settings and not online.
+    /// Online Speed applies to this game: picked in Gameplay Settings, offline or online.
     #[must_use]
     pub fn online_speed_pacing(&self) -> bool {
-        let pacing = || -> Option<bool> {
-            let world = self.inner.world_handle()?.lock().ok()?;
-            let pacing = world.sim_rate.lock().ok()?.online_speed_pacing();
-            Some(pacing)
-        };
-        pacing().unwrap_or(false)
+        self.inner.world_handle().is_some() && crate::ui::gameplay_modes::online_speed()
     }
 
     /// Read the current generated Action and Motion states and raw PhysOut

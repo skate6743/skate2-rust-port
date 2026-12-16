@@ -4,6 +4,7 @@
 
 use crate::crypto::{Build, Handshake, PROOF_BYTES, Session};
 use crate::frames::{FrameReceiver, FrameSender, NetFrame};
+use crate::hardware::{self, HardwareId};
 use crate::protocol::{ClientMessage, FactsNotes, ServerMessage};
 use crate::transport::{self, Endpoint, kind, read_header};
 use std::collections::HashMap;
@@ -74,9 +75,10 @@ pub struct ClientCore {
 }
 
 impl ClientCore {
-    /// A client of `build` connecting.
+    /// A client of `build` connecting. `hardware`: the machine's hardware IDs its sign-in carries
+    /// (PC port addition, [`crate::hardware`]), without which no server takes it.
     #[must_use]
-    pub fn new(nonce: u64, nickname: &str, game_version: &str, build: Build, now: Instant) -> Self {
+    pub fn new(nonce: u64, nickname: &str, game_version: &str, hardware: Vec<HardwareId>, build: Build, now: Instant) -> Self {
         let (state, events) = match Handshake::new() {
             Some(handshake) => (State::Connecting { nonce, next_attempt: now, deadline: now + CONNECT_TIMEOUT, handshake: Box::new(handshake) }, Vec::new()),
             None => (State::Closed, vec![ClientEvent::Disconnected(Disconnect::Network("no system random source".to_owned()))]),
@@ -84,7 +86,7 @@ impl ClientCore {
         Self {
             state,
             build,
-            hello: ClientMessage::Hello { nickname: nickname.to_owned(), game_version: game_version.to_owned() },
+            hello: ClientMessage::Hello { nickname: nickname.to_owned(), game_version: game_version.to_owned(), hardware },
             events,
             outgoing: Vec::new(),
             own_frames: FrameSender::default(),
@@ -465,7 +467,7 @@ fn run_client(server: &str, nickname: &str, game_version: &str, commands: &Recei
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0x5eed, |time| u64::from(time.subsec_nanos()) ^ time.as_secs().rotate_left(32))
         | 1;
-    let mut core = ClientCore::new(nonce, nickname, game_version, Build::current(), Instant::now());
+    let mut core = ClientCore::new(nonce, nickname, game_version, hardware::local(), Build::current(), Instant::now());
     let mut impairment = Impairment::from_env(nonce);
     let mut buffer = [0_u8; 2048];
     let mut loading: Option<Instant> = None;

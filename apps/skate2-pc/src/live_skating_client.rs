@@ -474,6 +474,7 @@ pub(crate) fn run(root: &std::path::Path) -> RenderResult<()> {
         skate3,
         song_picker: crate::song_picker::SongPicker::default(),
         custom_songs: 0,
+        clipboard: crate::clipboard::Clipboard::default(),
         trick_guide_previous:None,
         pedestrian_approach_stick: [0, i16::MAX],
         ollie_tweak_left,
@@ -577,6 +578,8 @@ struct LiveSkatingClient {
     /// given (`custom_songs::generation`).
     song_picker: crate::song_picker::SongPicker,
     custom_songs: u64,
+    /// PC: the system's clipboard, which the online hub's Copy Code puts the lobby code on.
+    clipboard: crate::clipboard::Clipboard,
     trick_guide_previous:Option<Instant>,
     pedestrian_approach_stick: [i16; 2],
     ollie_hold: u64,
@@ -3778,6 +3781,12 @@ impl LiveSkatingClient {
         }
         let (lobby_states, lobby_title) = self.session.take_online_lobby_hud();
         view.update_online_lobby_hud(&lobby_states, &lobby_title)?;
+        if let Some(code) = self.session.take_online_code_copy() {
+            match self.clipboard.copy(&skate2_core::ui::online_hub::lobby_code_text(code)) {
+                Ok(()) => self.session.online_code_copied(code),
+                Err(error) => eprintln!("the lobby code could not go on the clipboard: {error}"),
+            }
+        }
         let (hub_opened, hub_calls) = self.session.take_online_hub_calls();
         let hub = self.session.online_hub_snapshot();
         let hub_screen = self.session.online_hub_match_snapshot();

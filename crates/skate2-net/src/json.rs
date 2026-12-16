@@ -1,45 +1,31 @@
 //! The little JSON the dedicated server's own files hold (`server-config.json` and the ban
-//! lists): one object of strings and numbers, read and written without a library.
+//! lists): one object of strings, numbers, lists and objects, read and written without a library.
 
 use std::fmt::Write as _;
 
-/// A value of the object: a string, a number as written, or anything else (passed over).
+/// A value of the object: a string, a number as written, a list, an object's fields in order, or
+/// `true`, `false` or `null`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Value {
     Text(String),
     Number(String),
+    List(Vec<Value>),
+    Object(Vec<(String, Value)>),
     Other,
 }
+
+/// How deep lists and objects nest at most: a file nested deeper does not read.
+const MAX_DEPTH: usize = 16;
 
 /// The top-level object's fields in order; `None` for text that is not one JSON object. A byte
 /// order mark before it (Notepad writes one) is passed over.
 pub(crate) fn object(text: &str) -> Option<Vec<(String, Value)>> {
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let mut reader = Reader { bytes: text.as_bytes(), at: 0 };
-    let mut fields = Vec::new();
-    reader.expect(b'{')?;
-    if reader.peek()? == b'}' {
-        reader.at += 1;
-    } else {
-        loop {
-            let key = reader.string()?;
-            reader.expect(b':')?;
-            let value = match reader.peek()? {
-                b'"' => Value::Text(reader.string()?),
-                b'-' | b'0'..=b'9' => Value::Number(reader.number()?.to_owned()),
-                _ => {
-                    reader.skip_value()?;
-                    Value::Other
-                }
-            };
-            fields.push((key, value));
-            match reader.next()? {
-                b',' => {}
-                b'}' => break,
-                _ => return None,
-            }
-        }
+    if reader.peek()? != b'{' {
+        return None;
     }
+    let Value::Object(fields) = reader.value(0)? else { return None };
     // Nothing but white space may follow the object.
     reader.peek().is_none().then_some(fields)
 }
@@ -159,35 +145,45 @@ impl<'a> Reader<'a> {
         std::str::from_utf8(&bytes[start..self.at]).ok().filter(|number| number.parse::<f64>().is_ok())
     }
 
-    fn skip_value(&mut self) -> Option<()> {
+    /// The next value, `depth` lists and objects deep.
+    fn value(&mut self, depth: usize) -> Option<Value> {
         match self.peek()? {
-            b'"' => self.string().map(drop),
-            b'-' | b'0'..=b'9' => self.number().map(drop),
+            b'"' => self.string().map(Value::Text),
+            b'-' | b'0'..=b'9' => self.number().map(|number| Value::Number(number.to_owned())),
             open @ (b'{' | b'[') => {
+                if depth >= MAX_DEPTH {
+                    return None;
+                }
                 self.at += 1;
-                let close = if open == b'{' { b'}' } else { b']' };
+                let object = open == b'{';
+                let close = if object { b'}' } else { b']' };
+                let mut fields = Vec::new();
                 if self.peek()? == close {
                     self.at += 1;
-                    return Some(());
-                }
-                loop {
-                    if open == b'{' {
-                        self.string()?;
-                        self.expect(b':')?;
+                } else {
+                    loop {
+                        let key = if object {
+                            let key = self.string()?;
+                            self.expect(b':')?;
+                            key
+                        } else {
+                            String::new()
+                        };
+                        fields.push((key, self.value(depth + 1)?));
+                        match self.next()? {
+                            b',' => {}
+                            byte if byte == close => break,
+                            _ => return None,
+                        }
                     }
-                    self.skip_value()?;
-                    match self.next()? {
-                        b',' => {}
-                        byte if byte == close => return Some(()),
-                        _ => return None,
-                    }
                 }
+                Some(if object { Value::Object(fields) } else { Value::List(fields.into_iter().map(|(_, value)| value).collect()) })
             }
             _ => {
                 for word in [&b"true"[..], b"false", b"null"] {
                     if self.bytes[self.at..].starts_with(word) {
                         self.at += word.len();
-                        return Some(());
+                        return Some(Value::Other);
                     }
                 }
                 None
@@ -212,11 +208,19 @@ mod tests {
         assert_eq!(object("\u{feff}{}"), Some(Vec::new()), "a byte order mark is passed over");
         assert_eq!(object(r#"{"x": "🛹 é"}"#), Some(vec![("x".into(), Value::Text("\u{1f6f9} \u{e9}".into()))]));
         assert_eq!(
-            object(r#"{"a": [1, {"b": null}], "c": true, "d": -1.5e3}"#),
-            Some(vec![("a".into(), Value::Other), ("c".into(), Value::Other), ("d".into(), Value::Number("-1.5e3".into()))])
+            object(r#"{"a": [1, {"b": null}, []], "c": true, "d": -1.5e3, "e": {}}"#),
+            Some(vec![
+                ("a".into(), Value::List(vec![Value::Number("1".into()), Value::Object(vec![("b".into(), Value::Other)]), Value::List(Vec::new())])),
+                ("c".into(), Value::Other),
+                ("d".into(), Value::Number("-1.5e3".into())),
+                ("e".into(), Value::Object(Vec::new())),
+            ])
         );
-        for broken in ["", "[]", "{", r#"{"a" 1}"#, r#"{"a": 1,}"#, r#"{"a": "b"} x"#, "{\"a\": \"line\nbreak\"}", r#"{"a": "\ud83d"}"#, r#"{"a": tru}"#] {
+        for broken in ["", "[]", "{", r#"{"a" 1}"#, r#"{"a": 1,}"#, r#"{"a": "b"} x"#, "{\"a\": \"line\nbreak\"}", r#"{"a": "\ud83d"}"#, r#"{"a": tru}"#, r#"{"a": [1,]}"#, r#"{"a": [1 2]}"#] {
             assert_eq!(object(broken), None, "{broken:?}");
         }
+        let nested = |depth: usize| format!("{{\"a\": {}{}}}", "[".repeat(depth), "]".repeat(depth));
+        assert!(object(&nested(MAX_DEPTH - 1)).is_some());
+        assert_eq!(object(&nested(MAX_DEPTH)), None, "nested too deep");
     }
 }

@@ -164,9 +164,10 @@ pub fn puddle_physics() -> bool {
     current().puddle_physics
 }
 
-/// Online Speed is picked: offline play runs at the online lockstep's usual pace, without slow
-/// motion, as `OnlineNetwork::UpdateInputRate` 0x8278e4b8 kept a connected game between 61 and
-/// 62 Hz.
+/// Online Speed is picked: offline and online games run at the original online lockstep's usual
+/// pace, without slow motion, as `OnlineNetwork::UpdateInputRate` 0x8278e4b8 kept a connected
+/// game between 61 and 62 Hz. Each player's own setting paces their game; the other players'
+/// skaters play out at their senders' pace, and a round at its pacing players'.
 #[must_use]
 pub fn online_speed() -> bool {
     ONLINE_SPEED.load(Ordering::Relaxed)

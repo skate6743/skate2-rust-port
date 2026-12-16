@@ -13,5 +13,9 @@ hmac = "=0.12.1"
 sha2 = "=0.10.9"
 x25519-dalek = { version = "=2.0.1", default-features = false, features = ["precomputed-tables", "static_secrets", "zeroize"] }
 
+# The registry's machine GUID and SMBIOS table, for the hardware IDs (`src/hardware.rs`).
+[target.'cfg(windows)'.dependencies]
+winreg = { version = "=0.55.0", default-features = false }
+
 [lints]
 workspace = true

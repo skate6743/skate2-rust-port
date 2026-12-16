@@ -7,6 +7,7 @@
 
 use crate::codec::{DecodeError, DecodeResult, Reader, Writer};
 use crate::frames::{EncodedRun, MAX_RUN};
+use crate::hardware::{self, HardwareId};
 use std::time::Duration;
 
 /// How long a participant of a challenge in play may send neither a replay frame nor `Busy`
@@ -538,8 +539,9 @@ impl FactsNotes {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum ClientMessage {
-    /// Sign-in: the player's nickname and build.
-    Hello { nickname: String, game_version: String },
+    /// Sign-in: the player's nickname and build, and its machine's hardware IDs (PC port addition,
+    /// `crate::hardware`), at most `hardware::MAX_IDS`.
+    Hello { nickname: String, game_version: String, hardware: Vec<HardwareId> },
     PlayNow(PlayNow),
     /// `StateOnlinePlayNow::CancelPlayNow` 0x82748f40.
     CancelPlayNow,
@@ -727,10 +729,15 @@ impl ClientMessage {
     pub fn encode(&self) -> Vec<u8> {
         let mut w = Writer::new();
         match self {
-            Self::Hello { nickname, game_version } => {
+            Self::Hello { nickname, game_version, hardware } => {
                 w.u8(0);
                 w.string(nickname);
                 w.string(game_version);
+                w.varint(hardware.len() as u64);
+                for id in hardware {
+                    w.u8(id.kind);
+                    w.raw(&id.digest);
+                }
             }
             Self::PlayNow(play) => {
                 w.u8(1);
@@ -853,7 +860,19 @@ impl ClientMessage {
     pub fn decode(bytes: &[u8]) -> DecodeResult<Self> {
         let mut r = Reader::new(bytes);
         let message = match r.u8()? {
-            0 => Self::Hello { nickname: r.string(MAX_NAME)?, game_version: r.string(MAX_NAME)? },
+            0 => {
+                let nickname = r.string(MAX_NAME)?;
+                let game_version = r.string(MAX_NAME)?;
+                let count = r.len(hardware::MAX_IDS)?;
+                let hardware = (0..count)
+                    .map(|_| {
+                        let kind = r.u8()?;
+                        let digest = <[u8; hardware::DIGEST_BYTES]>::try_from(r.raw(hardware::DIGEST_BYTES)?).map_err(|_| DecodeError("hardware id"))?;
+                        Ok(HardwareId { kind, digest })
+                    })
+                    .collect::<DecodeResult<_>>()?;
+                Self::Hello { nickname, game_version, hardware }
+            }
             1 => {
                 let mode = match r.u8()? {
                     0 => PlayNowMode::Quick,
@@ -1230,7 +1249,12 @@ mod tests {
     #[test]
     fn client_messages_round_trip() {
         let messages = vec![
-            ClientMessage::Hello { nickname: "Skater99".into(), game_version: "v1".into() },
+            ClientMessage::Hello { nickname: "Skater99".into(), game_version: "v1".into(), hardware: Vec::new() },
+            ClientMessage::Hello {
+                nickname: "Skater99".into(),
+                game_version: "v1".into(),
+                hardware: vec![HardwareId::of(hardware::kind::MACHINE_ID, "3f2a9c0e7b2d4a6f8e1d5c3b2a190807"), HardwareId::of(hardware::kind::BOARD_SERIAL, "MBX-1H5T9")],
+            },
             ClientMessage::PlayNow(PlayNow {
                 mode: PlayNowMode::Custom,
                 ranked: false,
@@ -1389,5 +1413,21 @@ mod tests {
         assert!(ServerMessage::decode(&long).is_err(), "a listing past the most lobbies");
         assert!(ServerMessage::decode(&[3, 1]).is_err());
         assert!(ClientMessage::decode(&[1, 0, 0, 99]).is_err());
+    }
+
+    #[test]
+    fn a_sign_in_carries_at_most_sixteen_hardware_ids_whole() {
+        let hello = |count: usize| ClientMessage::Hello {
+            nickname: "Rob".into(),
+            game_version: "v1".into(),
+            hardware: (0..count).map(|index| HardwareId::of(hardware::kind::DISK, &format!("ata-Disk_{index:08}"))).collect(),
+        };
+        assert!(ClientMessage::decode(&hello(hardware::MAX_IDS).encode()).is_ok());
+        assert!(ClientMessage::decode(&hello(hardware::MAX_IDS + 1).encode()).is_err(), "more IDs than a game sends");
+        let whole = hello(1).encode();
+        assert!(ClientMessage::decode(&whole[..whole.len() - 1]).is_err(), "a digest cut short");
+        let mut longer = whole;
+        longer.push(0);
+        assert!(ClientMessage::decode(&longer).is_err(), "bytes past the last ID");
     }
 }

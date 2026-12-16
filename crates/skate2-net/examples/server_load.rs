@@ -10,6 +10,7 @@
 use skate2_net::client::{ClientCore, ClientEvent};
 use skate2_net::crypto::Build;
 use skate2_net::frames::{BONE_LANES, HEADER_WORDS, INTERVAL, MAX_RUN, NetFrame};
+use skate2_net::hardware::{self, HardwareId};
 use skate2_net::protocol::{ClientMessage, PlayNow, PlayNowMode, ServerMessage, challenge};
 use skate2_net::server::ServerCore;
 use std::collections::{HashMap, VecDeque};
@@ -157,9 +158,10 @@ impl Simulation {
             .map(|index| {
                 let [a, b] = u16::try_from(index + 1).unwrap_or(u16::MAX).to_be_bytes();
                 let number = index as u64;
+                let machine = vec![HardwareId::of(hardware::kind::MACHINE_ID, &format!("load-{number:032x}"))];
                 Player {
                     addr: SocketAddr::from(([10, 1, a, b], 4000)),
-                    core: ClientCore::new(number + 1, &format!("Skater{index}"), VERSION, Build::DEVELOPMENT, origin),
+                    core: ClientCore::new(number + 1, &format!("Skater{index}"), VERSION, machine, Build::DEVELOPMENT, origin),
                     game: index / settings.game_size,
                     user_id: None,
                     joined: false,

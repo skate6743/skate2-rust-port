@@ -8,6 +8,7 @@ pub mod client;
 pub mod codec;
 pub mod crypto;
 pub mod frames;
+pub mod hardware;
 mod json;
 pub mod moderation;
 pub mod panel;

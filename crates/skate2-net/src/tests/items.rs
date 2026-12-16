@@ -2,7 +2,7 @@
 //! speak the transport themselves: a Skate 3 Community Edition client (which asks for the
 //! extension at connect) and a plain one (a Skate 2 game).
 
-use super::play;
+use super::{machine, play};
 use crate::ce_items::tests::{Item, Texture};
 use crate::ce_items::{self, CHUNK, FEATURE_ITEMS, Grant, Hash, ItemClientMessage, ItemRef, ItemServerMessage, MAX_PENDING_REQUESTS};
 use crate::codec::Writer;
@@ -114,7 +114,7 @@ impl World {
     fn game(&mut self, ce: &[bool]) -> Vec<usize> {
         let peers: Vec<usize> = ce.iter().map(|&ce| self.connect(ce)).collect();
         for &peer in &peers {
-            let hello = ClientMessage::Hello { nickname: format!("Peer{peer}"), game_version: "test".into() };
+            let hello = ClientMessage::Hello { nickname: format!("Peer{peer}"), game_version: "test".into(), hardware: machine(&format!("PEER-PC-{peer}")) };
             self.send(peer, &hello);
             self.run(100);
             self.peers[peer].signed = true;
@@ -267,7 +267,7 @@ fn a_server_with_the_cache_at_zero_grants_nothing() {
     assert_eq!(peer.accept, old);
     assert_eq!(peer.grant, None);
     // Without the grant its item messages do not decode.
-    world.send(ce, &ClientMessage::Hello { nickname: "Ce".into(), game_version: "test".into() });
+    world.send(ce, &ClientMessage::Hello { nickname: "Ce".into(), game_version: "test".into(), hardware: machine("CE-PC-1") });
     world.run(100);
     world.peers[ce].signed = true;
     world.item(ce, &ItemClientMessage::Manifest(Vec::new()));
@@ -333,7 +333,7 @@ fn manifests_reach_the_members_that_have_the_extension_and_no_other() {
     let late_ce = world.connect(true);
     let late_plain = world.connect(false);
     for late in [late_ce, late_plain] {
-        world.send(late, &ClientMessage::Hello { nickname: format!("Late{late}"), game_version: "test".into() });
+        world.send(late, &ClientMessage::Hello { nickname: format!("Late{late}"), game_version: "test".into(), hardware: machine(&format!("LATE-PC-{late}")) });
         world.run(100);
         world.peers[late].signed = true;
         world.send(late, &play(PlayNowMode::Custom, false, None));

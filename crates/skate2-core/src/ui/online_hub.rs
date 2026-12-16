@@ -14,8 +14,9 @@
 //!
 //! PC port additions (user request): Host Options' Challenge Options (18) in a challenge game,
 //! with the settings of the game's challenge type (a Spot Battle's Infinite Rounds), the host's
-//! End Challenge at the top of its menu while a battle without a last round plays, and the
-//! game's lobby code at the bottom of the host's menu, which shows the code and does nothing.
+//! End Challenge at the top of its menu while a battle without a last round plays, and Copy
+//! Code at the bottom of the host's menu, which puts the game's lobby code on the system's
+//! clipboard.
 
 use super::FeSoundRequest;
 use super::pause_menu::PauseMenuInput;
@@ -161,10 +162,16 @@ pub const END_CHALLENGE: &str = "End Challenge";
 /// The host's player menu item that hands the game to the player (PC port addition).
 pub const MAKE_HOST: &str = "Make Host";
 
-/// The host's last item (PC port addition): the game's lobby code, which friends join it with.
+/// The host's last item (PC port addition): A puts the game's lobby code, which friends join it
+/// with, on the system's clipboard.
+pub const COPY_CODE: &str = "Copy Code";
+/// Copy Code as it reads once the code is on the clipboard, while the hub stays open.
+pub const CODE_COPIED: &str = "Copied to Clipboard";
+
+/// A lobby code as the clipboard takes it and Join By Code types it: its six digits.
 #[must_use]
-pub fn lobby_code_title(code: u32) -> String {
-    format!("Code: {code:06}")
+pub fn lobby_code_text(code: u32) -> String {
+    format!("{code:06}")
 }
 
 /// What an item does when selected.
@@ -194,7 +201,7 @@ enum Target {
     RoundLock,
     /// The host's End Challenge (PC port addition).
     EndChallenge,
-    /// The host's lobby code (PC port addition): shown, not acted on.
+    /// The host's Copy Code (PC port addition).
     LobbyCode,
     KickPlayer,
     PublicFreeskate,
@@ -316,6 +323,9 @@ pub enum Action {
     SetRoundLock(u32),
     /// End Challenge, confirmed (PC port addition): the battle in play ends, then Exit.
     EndChallenge,
+    /// Copy Code (PC port addition): the game puts the lobby code on the system's clipboard and
+    /// tells the hub (`code_copied`); the menu stays.
+    CopyCode(u32),
     /// `GoToFreeskateActivityCIC` 0x82661a98: FE state 67 over the hub, to propose the activity.
     ActivitySignUp(u64),
     /// `GoToFreeSkateHere` 0x8267bee8: a public free skate where the skater is
@@ -342,6 +352,8 @@ pub struct Controller {
     popup: Option<Popup>,
     calls: Vec<ScreenCall>,
     sounds: Vec<FeSoundRequest>,
+    /// The lobby code the game put on the clipboard since the hub opened (PC port addition).
+    copied: Option<u32>,
     /// The screen's intro completed: `StateManagerFrontEnd::ReceiveInput` passes input on.
     pub ready: bool,
 }
@@ -354,7 +366,7 @@ impl Controller {
     pub fn open(lobby: Lobby) -> Self {
         let root = Self::root(&lobby);
         let mut hub =
-            Self { lobby, menus: BTreeMap::new(), stack: vec![root], peer: None, activity_type: None, popup: None, calls: Vec::new(), sounds: Vec::new(), ready: false };
+            Self { lobby, menus: BTreeMap::new(), stack: vec![root], peer: None, activity_type: None, popup: None, calls: Vec::new(), sounds: Vec::new(), copied: None, ready: false };
         hub.setup_menus();
         hub.calls.push(ScreenCall::Initialize);
         hub
@@ -397,6 +409,15 @@ impl Controller {
         self.lobby = lobby;
         self.setup_menus();
         self.calls.push(ScreenCall::Initialize);
+    }
+
+    /// The game put lobby code `code` on the system's clipboard (PC port addition): Copy Code
+    /// reads Copied to Clipboard while the game keeps that code.
+    pub fn code_copied(&mut self, code: u32) {
+        if self.lobby.code == Some(code) && self.copied != Some(code) {
+            self.copied = Some(code);
+            self.setup_menus();
+        }
     }
 
     pub fn take_calls(&mut self) -> Vec<ScreenCall> {
@@ -541,9 +562,10 @@ impl Controller {
             if !lobby.ranked {
                 root.items.push(host_options);
             }
-            // PC port: the game's lobby code, last.
+            // PC port: Copy Code, last.
             if let Some(code) = lobby.code.filter(|_| !lobby.ranked) {
-                root.items.push(Item { title: Title::Literal(lobby_code_title(code)), enabled: true, target: Target::LobbyCode });
+                let title = if self.copied == Some(code) { CODE_COPIED } else { COPY_CODE };
+                root.items.push(Item { title: Title::Literal(title.to_owned()), enabled: true, target: Target::LobbyCode });
             }
         } else {
             if !lobby.ranked {
@@ -928,7 +950,8 @@ impl Controller {
                 Action::None
             }
             Target::Activity(key) => Action::ActivitySignUp(key),
-            Target::SendFriendInvite | Target::LobbyCode | Target::NotPorted => Action::None,
+            Target::LobbyCode => self.lobby.code.map_or(Action::None, Action::CopyCode),
+            Target::SendFriendInvite | Target::NotPorted => Action::None,
         }
     }
 }
@@ -981,12 +1004,14 @@ mod tests {
     }
 
     #[test]
-    fn the_host_sees_the_lobby_code_last_and_pressing_it_does_nothing() {
+    fn the_host_s_copy_code_is_last_and_copies_the_lobby_code() {
+        let copy = |title: &Title| matches!(title, Title::Literal(text) if text == COPY_CODE || text == CODE_COPIED);
         let coded = Lobby { code: Some(48_213), ..lobby(true, 1) };
         let mut hub = Controller::open(coded.clone());
         hub.ready = true;
         let root = hub.snapshot().stack[0].clone();
-        assert_eq!(root.items.last(), Some(&(Title::Literal("Code: 048213".into()), true)));
+        assert_eq!(root.items.last(), Some(&(Title::Literal(COPY_CODE.into()), true)));
+        assert_eq!(lobby_code_text(48_213), "048213");
         for _ in 0..root.items.len() {
             if hub.snapshot().stack[0].selected == root.items.len() - 1 {
                 break;
@@ -994,12 +1019,24 @@ mod tests {
             hub.update(press(|input| input.down = true));
         }
         assert_eq!(hub.snapshot().stack[0].selected, root.items.len() - 1);
-        assert_eq!(hub.update(press(|input| input.select = true)), Action::None);
+        assert_eq!(hub.update(press(|input| input.select = true)), Action::CopyCode(48_213));
         assert_eq!(hub.snapshot().stack.len(), 1, "no menu opens");
+        assert_eq!(hub.snapshot().stack[0].items.last(), Some(&(Title::Literal(COPY_CODE.into()), true)), "nothing is copied until the game says so");
+        hub.code_copied(48_213);
+        let root = hub.snapshot().stack[0].clone();
+        assert_eq!(root.items.last(), Some(&(Title::Literal(CODE_COPIED.into()), true)));
+        assert_eq!(root.selected, root.items.len() - 1, "the selection stays on it");
+        assert_eq!(hub.update(press(|input| input.select = true)), Action::CopyCode(48_213), "it copies again");
+        hub.refresh(Lobby { code: Some(512_007), ..coded.clone() });
+        assert_eq!(hub.snapshot().stack[0].items.last(), Some(&(Title::Literal(COPY_CODE.into()), true)), "a new code is not copied yet");
+        hub.code_copied(48_213);
+        assert_eq!(hub.snapshot().stack[0].items.last(), Some(&(Title::Literal(COPY_CODE.into()), true)), "nor by the old one");
+        let reopened = Controller::open(coded.clone());
+        assert_eq!(reopened.snapshot().stack[0].items.last(), Some(&(Title::Literal(COPY_CODE.into()), true)), "the hub opens on Copy Code");
         let client = Controller::open(Lobby { code: None, ..lobby(false, 1) });
-        assert!(!titles(&client.snapshot().stack[0]).iter().any(|title| matches!(title, Title::Literal(text) if text.starts_with("Code:"))));
+        assert!(!titles(&client.snapshot().stack[0]).iter().any(copy));
         let ranked = Controller::open(Lobby { ranked: true, ..coded });
-        assert!(!titles(&ranked.snapshot().stack[0]).iter().any(|title| matches!(title, Title::Literal(text) if text.starts_with("Code:"))));
+        assert!(!titles(&ranked.snapshot().stack[0]).iter().any(copy));
     }
 
     #[test]

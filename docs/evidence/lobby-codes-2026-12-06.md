@@ -1,7 +1,7 @@
 # Lobby codes and Join By Code — December 6, 2026
 
-PC port addition. Every online game has a six-digit lobby code. Its host sees the code in the
-online hub, and anyone who has it joins the game from the Online options, private or not.
+PC port addition. Every online game has a six-digit lobby code. Its host copies the code from
+the online hub, and anyone who has it joins the game from the Online options, private or not.
 
 ## Server
 
@@ -37,8 +37,14 @@ online hub, and anyone who has it joins the game from the Online options, privat
   so; a code starting with 0 is no lobby code. Esc closes it.
 - Enter sends `JoinByCode` and shows the Online options' loading popup ("Joining the lobby...")
   until the game is joined or a notice says why not (`OnlineNotice::CodeJoinFailed`).
-- Online hub: the host's menu ends with `Code: XXXXXX` (`ui/online_hub.rs`, `Target::LobbyCode`).
-  Pressing it does nothing. A ranked game shows no code.
+- Online hub: the host's menu ends with **Copy Code** (`ui/online_hub.rs`, `Target::LobbyCode`).
+  A puts the code's six digits on the system's clipboard (`Action::CopyCode`;
+  `apps/skate2-pc/src/clipboard.rs`, the `arboard` crate), and the item then reads **Copied to
+  Clipboard** until the hub closes or the game's code changes. A copy that fails leaves it as it
+  was. A ranked game has no Copy Code.
+- The clipboard: Windows' own. On Linux the game hands the text to each paste, so it stays on the
+  clipboard while the game runs (a clipboard manager keeps it after); Wayland's goes through the
+  compositor's data control protocol where it has one, otherwise through X11 (XWayland).
 
 ## Tests
 
@@ -48,4 +54,4 @@ online hub, and anyone who has it joins the game from the Online options, privat
   `lobby_code_tries_are_few`.
 - `crates/skate2-net/src/protocol.rs`: both new messages round-trip.
 - `ui/profile_name.rs`: `the_lobby_code_prompt_takes_six_digits_alone`.
-- `ui/online_hub.rs`: `the_host_sees_the_lobby_code_last_and_pressing_it_does_nothing`.
+- `ui/online_hub.rs`: `the_host_s_copy_code_is_last_and_copies_the_lobby_code`.

@@ -23,7 +23,7 @@ use std::{error::Error, sync::Arc};
 /// once. Returns whether any changed.
 pub(crate) fn sync(scene: &mut PresentationScene, mounts: &MountSet, hulls: &[HullPresentation]) -> Result<bool, Box<dyn Error>> {
     let mut held = std::mem::take(&mut scene.hulls);
-    let mut registered = Vec::new();
+    let mut registered: Vec<PresentationCollection> = Vec::new();
     let mut changed = false;
     for hull in hulls {
         let paths = StreamPaths::derive(CONTENT_STREAM_DIRECTORY, &hull.file_name, StreamKind::Presentation)

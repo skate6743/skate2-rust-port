@@ -7,7 +7,8 @@ use crate::protocol::{
     ClientMessage, FactsNotes, GameAttributes, GameResult, LobbyInfo, MAX_PLAYERS, Phase, PlayNow, PlayNowMode, ServerMessage, challenge, leave, option,
     play_now, proposal, refuse, request, reset,
 };
-use crate::moderation::BanList;
+use crate::hardware::{self, HardwareId};
+use crate::moderation::{BanList, HardwareBans};
 use crate::panel::{Action, Request};
 use crate::server::ServerCore;
 use crate::transport::{self, Endpoint, kind};
@@ -53,8 +54,19 @@ impl Net {
         self.add_at(name, build, SocketAddr::from(([10, 0, 0, host], 4000)))
     }
 
+    /// Each client's game runs on a machine of its own.
     fn add_at(&mut self, name: &str, build: Build, addr: SocketAddr) -> usize {
-        let core = ClientCore::new(self.clients.len() as u64 + 100, name, "test", build, self.now);
+        let hardware = machine(&format!("TEST-MACHINE-{}", self.clients.len()));
+        self.add_client(name, build, addr, hardware)
+    }
+
+    /// A client whose game signs in with these hardware IDs.
+    fn add_machine(&mut self, name: &str, addr: SocketAddr, hardware: Vec<HardwareId>) -> usize {
+        self.add_client(name, Build::DEVELOPMENT, addr, hardware)
+    }
+
+    fn add_client(&mut self, name: &str, build: Build, addr: SocketAddr, hardware: Vec<HardwareId>) -> usize {
+        let core = ClientCore::new(self.clients.len() as u64 + 100, name, "test", hardware, build, self.now);
         self.clients.push((addr, core, Vec::new()));
         self.clients.len() - 1
     }
@@ -1263,7 +1275,7 @@ impl Raw {
 #[test]
 fn nothing_comes_before_the_hello() {
     let mut net = Net::new();
-    let hello = ClientMessage::Hello { nickname: "Polite".into(), game_version: "test".into() };
+    let hello = ClientMessage::Hello { nickname: "Polite".into(), game_version: "test".into(), hardware: machine("POLITE-PC-1") };
     let mut polite = Raw::connect(&mut net, 1);
     let (messages, closed) = polite.send(&mut net, &hello, true);
     assert_eq!(closed, None);
@@ -1285,7 +1297,7 @@ fn nothing_comes_before_the_hello() {
 fn a_message_that_does_not_decode_drops_the_connection() {
     let mut net = Net::new();
     let mut player = Raw::connect(&mut net, 1);
-    let (messages, _) = player.send(&mut net, &ClientMessage::Hello { nickname: "Fuzzer".into(), game_version: "test".into() }, true);
+    let (messages, _) = player.send(&mut net, &ClientMessage::Hello { nickname: "Fuzzer".into(), game_version: "test".into(), hardware: machine("FUZZER-PC-1") }, true);
     assert!(messages.iter().any(|message| matches!(message, ServerMessage::Welcome { .. })));
     assert_eq!(player.send_bytes(&mut net, vec![15, 1], false).1, Some(leave::LOST_CONNECTION), "a ping cut short");
     assert_eq!(net.server.players(), 0);
@@ -1371,7 +1383,7 @@ fn a_packet_capture_reads_no_message() {
 
 #[test]
 fn an_unreachable_server_times_out() {
-    let mut core = ClientCore::new(1, "Alone", "test", Build::DEVELOPMENT, Instant::now());
+    let mut core = ClientCore::new(1, "Alone", "test", machine("ALONE-PC-1"), Build::DEVELOPMENT, Instant::now());
     let start = Instant::now();
     core.update(start);
     assert_eq!(core.take_outgoing().len(), 1);
@@ -2085,7 +2097,7 @@ fn the_lobby_browser_asks_only_after_the_hello() {
     let mut joiner = Raw::connect(&mut net, 2);
     assert_eq!(joiner.send(&mut net, &ClientMessage::JoinLobby { game: 1 }, true).1, Some(leave::KICKED_BEFORE_SIGN_IN));
     let mut player = Raw::connect(&mut net, 3);
-    player.send(&mut net, &ClientMessage::Hello { nickname: "Browser".into(), game_version: "test".into() }, true);
+    player.send(&mut net, &ClientMessage::Hello { nickname: "Browser".into(), game_version: "test".into(), hardware: machine("BROWSER-PC-1") }, true);
     let (messages, closed) = player.send(&mut net, &ClientMessage::ListLobbies, true);
     assert_eq!((listing(&messages), closed), (Some(Vec::new()), None));
     assert_eq!(player.send(&mut net, &ClientMessage::ListLobbies, false), (Vec::new(), None), "the game asks on the reliable channel");
@@ -2375,7 +2387,7 @@ fn an_ip_ban_closes_the_address_s_connections_without_a_word_and_a_lift_lets_it_
     assert_eq!(view.players.iter().map(|player| player.name.as_str()).collect::<Vec<_>>(), ["Host"]);
     assert_eq!(view.ip_bans, [(troll_address, "Troll".to_owned())]);
     assert_eq!(
-        ask(&mut net, Action::Lift { chat: vec![troll_address], matchmaking: Vec::new(), ip: vec![troll_address] }),
+        ask(&mut net, Action::Lift { chat: vec![troll_address], matchmaking: Vec::new(), ip: vec![troll_address], hardware: Vec::new() }),
         "A ticked chat shadowban was not in force. The IP ban on Troll is lifted."
     );
     let back = net.add_at("Back", Build::DEVELOPMENT, SocketAddr::from(([10, 0, 0, 2], 4001)));
@@ -2483,7 +2495,7 @@ fn a_matchmaking_shadowban_takes_its_player_out_of_a_shared_game_at_once() {
         "a player alone is left where it is"
     );
     assert_eq!(
-        ask(&mut net, Action::Lift { chat: Vec::new(), matchmaking: vec![troll_address], ip: Vec::new() }),
+        ask(&mut net, Action::Lift { chat: Vec::new(), matchmaking: vec![troll_address], ip: Vec::new(), hardware: Vec::new() }),
         "The matchmaking shadowban on Troll is lifted."
     );
     assert_eq!(public_games(&mut net).len(), 2, "listed again");
@@ -2503,6 +2515,135 @@ fn a_matchmaking_shadowban_written_by_hand_applies_within_a_second() {
     net.run(1_100);
     assert!(net.events(troll).contains(&ClientEvent::Disconnected(Disconnect::Closed(leave::LOST_CONNECTION))));
     assert!(net.messages(host).iter().any(|message| matches!(message, ServerMessage::PlayerLeave { .. })));
+    std::fs::remove_file(&path).unwrap();
+}
+
+/// A machine's hardware IDs, as `hardware::local` reads them: a machine id and a baseboard serial
+/// number.
+fn machine(serial: &str) -> Vec<HardwareId> {
+    vec![HardwareId::of(hardware::kind::MACHINE_ID, &format!("{serial}-0123456789abcdef")), HardwareId::of(hardware::kind::BOARD_SERIAL, serial)]
+}
+
+/// Whether the server met the client's sign-in with silence, as it meets a hardware-banned
+/// machine: nothing after the handshake, so the game times out as against a server that is down.
+fn ignored(net: &mut Net, client: usize) -> bool {
+    let bytes = |net: &Net| net.received_bytes.get(&net.clients[client].0).copied();
+    net.run(500);
+    let handshake = bytes(net);
+    let signed = signed_in(&net.events(client)).is_some();
+    net.run(10_500);
+    !signed && bytes(net) == handshake && net.events(client) == [ClientEvent::Disconnected(Disconnect::TimedOut)]
+}
+
+/// A game signs in only with hardware IDs a game could have read: without any, or with ones that
+/// cannot be, the server meets it with the silence a banned machine gets. A sign-in with no room
+/// for them (an older game's) does not decode.
+#[test]
+fn a_sign_in_without_valid_hardware_ids_is_refused_in_silence() {
+    let mut net = Net::new();
+    let good = machine("GOOD-PF2ABC12");
+    let flawed = [
+        ("none", Vec::new()),
+        ("a kind before the first", vec![HardwareId { kind: 0, ..good[0] }]),
+        ("a kind after the last", vec![good[0], HardwareId { kind: hardware::kind::DISK + 1, ..good[1] }]),
+        ("zeroes", vec![HardwareId { digest: [0; hardware::DIGEST_BYTES], ..good[0] }]),
+        ("one real and one filled in", vec![good[0], HardwareId { digest: [0xab; hardware::DIGEST_BYTES], ..good[1] }]),
+        ("one twice", vec![good[0], good[0]]),
+    ];
+    for (index, (what, hardware)) in flawed.into_iter().enumerate() {
+        let host = u8::try_from(index + 1).expect("few clients");
+        let client = net.add_machine("Flawed", SocketAddr::from(([10, 0, 1, host], 4000)), hardware);
+        assert!(ignored(&mut net, client), "{what}");
+    }
+    let mut older = Raw::connect(&mut net, 1);
+    assert_eq!(older.send_bytes(&mut net, vec![0, 3, b'R', b'o', b'b', 2, b'v', b'1'], true).1, Some(leave::LOST_CONNECTION));
+    assert_eq!(net.server.players(), 0);
+    let client = net.add_machine("Good", SocketAddr::from(([10, 0, 1, 100], 4000)), good);
+    net.run(500);
+    assert!(signed_in(&net.events(client)).is_some());
+}
+
+/// The panel's HWID Ban closes the player's connection at once, without a word, as an IP ban
+/// does; no game signs in from that machine again, under any name or from any address, and none
+/// is told why. A new system install (a new machine id) is caught by the IDs the machine keeps,
+/// and its new ID joins the ban. Another machine behind the same address signs in, and a lift
+/// lets the banned one back.
+#[test]
+fn a_hwid_ban_keeps_a_machine_from_signing_in_until_it_is_lifted() {
+    let mut net = Net::new();
+    let ask = |net: &mut Net, action: Action| {
+        let (reply, answer) = std::sync::mpsc::channel();
+        net.server.moderate(Request::Act(action, reply), net.now);
+        answer.recv().expect("an outcome")
+    };
+    let view = |net: &mut Net| {
+        let (reply, answer) = std::sync::mpsc::channel();
+        net.server.moderate(Request::View(reply), net.now);
+        answer.recv().expect("a view")
+    };
+    let troll_address = IpAddr::from([10, 0, 0, 2]);
+    let host = net.add("Host");
+    let troll = net.add_machine("Troll", SocketAddr::new(troll_address, 4000), machine("TROLL-PF2ABC12"));
+    net.run(100);
+    net.send(host, &play(PlayNowMode::Custom, true, None));
+    net.run(100);
+    net.send(troll, &play(PlayNowMode::Custom, false, None));
+    net.run(100);
+    assert!(joined_game(&net.messages(troll)).is_some_and(|(_, players)| players == 2));
+    net.events(host);
+    let players = view(&mut net).players;
+    assert_eq!(players.iter().map(|player| (player.name.as_str(), player.hardware_ids)).collect::<Vec<_>>(), [("Host", 2), ("Troll", 2)]);
+    assert_eq!(
+        ask(&mut net, Action::HwidBan(vec![(troll_address, "Nobody".into())])),
+        "No sign-in of Nobody from that address is known (the server keeps a day's, since it started): use IP Ban."
+    );
+    assert_eq!(ask(&mut net, Action::HwidBan(vec![(troll_address, "Troll".into())])), "Troll is HWID-banned. 1 connection closed.");
+    let before = net.received_bytes.get(&net.clients[troll].0).copied();
+    net.run(1_000);
+    assert!(net.messages(host).iter().any(|message| matches!(message, ServerMessage::PlayerLeave { reason: leave::LOST_CONNECTION, .. })));
+    assert_eq!(net.received_bytes.get(&net.clients[troll].0).copied(), before, "nothing more reaches the banned machine");
+    net.run(10_000);
+    assert_eq!(net.events(troll), [ClientEvent::Disconnected(Disconnect::TimedOut)], "it is not told");
+    let back = net.add_machine("Back", SocketAddr::from(([10, 0, 0, 7], 4000)), machine("TROLL-PF2ABC12"));
+    assert!(ignored(&mut net, back), "not under another name from another address");
+    let reinstalled = vec![HardwareId::of(hardware::kind::MACHINE_ID, "fresh-install-0123456789abcdef"), machine("TROLL-PF2ABC12")[1]];
+    let fresh = net.add_machine("Fresh", SocketAddr::from(([10, 0, 0, 8], 4000)), reinstalled.clone());
+    assert!(ignored(&mut net, fresh), "nor after a new system install");
+    let new_board = net.add_machine("NewBoard", SocketAddr::from(([10, 0, 0, 9], 4000)), vec![reinstalled[0], HardwareId::of(hardware::kind::BOARD_SERIAL, "NEWBOARD-MBX1H5T9")]);
+    assert!(ignored(&mut net, new_board), "the new install's machine id joined the ban");
+    let other = net.add_machine("Other", SocketAddr::new(troll_address, 4001), machine("SOMEONE-W1N4A0"));
+    net.run(500);
+    assert!(signed_in(&net.events(other)).is_some(), "another machine behind the troll's address signs in");
+    let bans = view(&mut net).hardware_bans;
+    assert_eq!(bans.iter().map(|ban| (ban.name.as_str(), ban.address)).collect::<Vec<_>>(), [("Troll", Some(IpAddr::from([10, 0, 0, 9])))], "the address it last came from");
+    assert_eq!(ask(&mut net, Action::HwidBan(vec![(troll_address, "Troll".into())])), "Troll was HWID-banned already.", "its sign-in is remembered");
+    assert_eq!(view(&mut net).hardware_bans, bans, "and the ban keeps the address it last came from");
+    let lift = |ban: &str| Action::Lift { chat: Vec::new(), matchmaking: Vec::new(), ip: Vec::new(), hardware: vec![ban.to_owned()] };
+    assert_eq!(ask(&mut net, lift(&bans[0].id)), "The HWID ban on Troll is lifted.");
+    assert_eq!(ask(&mut net, lift(&bans[0].id)), "A ticked HWID ban was not in force.");
+    let lifted = net.add_machine("Lifted", SocketAddr::from(([10, 0, 0, 7], 4001)), machine("TROLL-PF2ABC12"));
+    net.run(500);
+    assert!(signed_in(&net.events(lifted)).is_some(), "the machine signs in again");
+}
+
+/// A hardware ban written into its file by hand closes its machine's connection within a second,
+/// without a word.
+#[test]
+fn a_hwid_ban_written_by_hand_applies_within_a_second() {
+    let path = std::env::temp_dir().join(format!("skate2-net-hwid-bans-server-{}.json", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    let mut net = Net::new();
+    net.server.set_hardware_bans(HardwareBans::from_file(path.clone()));
+    net.add("Host");
+    let troll_machine = machine("TROLL-PF2ABC12");
+    let troll = net.add_machine("Troll", SocketAddr::from(([10, 0, 0, 2], 4000)), troll_machine.clone());
+    net.run(100);
+    assert!(signed_in(&net.events(troll)).is_some());
+    std::fs::write(&path, format!("{{\"by-hand\": {{\"name\": \"Troll\", \"hardware\": [\"{}\"]}}}}", hardware::hex(&troll_machine[1].digest))).unwrap();
+    net.run(1_100);
+    assert_eq!(net.server.players(), 1);
+    net.run(11_000);
+    assert_eq!(net.events(troll), [ClientEvent::Disconnected(Disconnect::TimedOut)]);
     std::fs::remove_file(&path).unwrap();
 }
 

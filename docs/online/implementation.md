@@ -66,6 +66,7 @@ the netcode and the Lobby Browser are the port's own.
 | Session: Online options screens, Lobby Browser, in-game hub, lobby board | `crates/skate2-core/src/session/online/{online_menu,lobby_browser,online_hub,lobby_hud}.rs` |
 | Session: freeskate activities, spectating | `crates/skate2-core/src/session/online/{activity,spectate}.rs`, `crates/skate2-core/src/online/activities.rs` |
 | Server statistics | `crates/skate2-net/src/stats.rs`, `crates/skate2-net/data/challenge_names.json` |
+| Moderation: ban lists, panel, hardware IDs | `crates/skate2-net/src/{moderation,panel,hardware}.rs` |
 | Front-end controllers | `crates/skate2-core/src/ui/{skate_reel,online_match,lobby_browser,online_hub}.rs` |
 | Movies | `apps/skate2-pc/src/marker_ui/{online_eventlog,online_match,lobby_browser,online_hub,online_results,spectator,activity_overlay,activity_signup}_movie.rs`, `results_list.rs` (`OnlineList`) |
 
@@ -114,7 +115,10 @@ game's state:
   hello within 10 seconds of the handshake drops the connection (`leave::KICKED_BEFORE_SIGN_IN`,
   `KICKED_FOR_NICKNAME`), and so does any message, reliable or not, that does not decode. The game
   shows "Nickname not permitted." for `KICKED_FOR_NICKNAME`, and its nickname prompt takes only
-  those characters.
+  those characters. From protocol 20 the `Hello` also carries the machine's hardware IDs (below),
+  which the server requires; it meets a sign-in without valid ones, or from a hardware-banned
+  machine, with silence (below), so its game's EA Nation sign-in fails as against a server that is
+  down, with no word of a ban or of the check.
 - **Word list** (`crates/skate2-net/src/words.rs`): `badwords.txt`, private to the server's host
   (git ignores it, no release zip carries it and an update never replaces it), beside the
   server's executable or, when only that one exists, in its working directory. One word or
@@ -125,6 +129,33 @@ game's state:
   dropped, spaces too; each run of one letter cut to one. A text holding an entry anywhere is
   caught; an entry that reads as fewer than two letters is ignored. Without the file nothing is
   filtered.
+- **Hardware IDs** (PC port addition, protocol 20, `crates/skate2-net/src/hardware.rs`): the game
+  reads its machine's IDs once, on the connection's own thread, and signs in with at most 16 of
+  them. On Windows: `MachineGuid` (`HKLM\SOFTWARE\Microsoft\Cryptography`), and from the SMBIOS
+  table Windows keeps in the registry (`HKLM\SYSTEM\CurrentControlSet\Services\mssmbios\Data`,
+  `SMBiosData`, readable without administrator rights) the system UUID, the system serial number
+  and the first baseboard's serial number. On Linux: `/etc/machine-id` (else
+  `/var/lib/dbus/machine-id`), `product_uuid`, `product_serial` and `board_serial` in
+  `/sys/class/dmi/id` where the player may read them (most systems keep them for root), and each
+  fixed ATA or NVMe disk's `/dev/disk/by-id` name (its model and serial number; partitions,
+  removable disks and virtual machines' disks left out). On macOS: `IOPlatformUUID` and
+  `IOPlatformSerialNumber`, as `/usr/sbin/ioreg` prints them. Values that firmware and virtual
+  machines give many machines alike are passed over: serial numbers such as "To be filled by
+  O.E.M.", "Default string", "System Serial Number", "0123456789" or one character repeated, or
+  with fewer than 4 letters and digits or 3 different ones; UUIDs of one byte repeated, the
+  counting pattern `03000200-0400-0500-0006-000700080009` (every byte below 16) or fewer than 4
+  different bytes; machine ids of fewer than 16 hexadecimal digits or one digit repeated. Not
+  read: MAC addresses, the processor and graphics card, volume serial numbers and removable
+  drives. Each ID leaves the machine only as HMAC-SHA-256 under the key `skate2-pc hardware id
+  v1`, over its kind (a byte: 1 machine id, 2 system UUID, 3 system serial, 4 baseboard serial, 5
+  disk) and its value (NULs dropped, white space trimmed and each run one space, letters in
+  uppercase; a UUID in its text form, the first three fields little-endian from SMBIOS 2.6, as
+  Linux's `product_uuid` reads), and it travels inside the session's encryption. The server
+  stores and compares only these digests; the panel shows how many a player sent, never them.
+  A sign-in needs at least one, each of a kind above, none twice and each a digest's bytes
+  (`hardware::flaw`: at least 16 of the 32 different); without that the connection is forgotten
+  as a banned machine's is, and the console says why. The server cannot tell a digest a changed
+  game made up from a machine's own.
 - **Bans** (PC port addition, `crates/skate2-net/src/moderation.rs`): three lists of IP addresses,
   each a JSON object of `"address": "name"` pairs (the nickname the address was banned under).
   `chat-shadowbans.json`: a member's chat line from one of its addresses comes back to that member
@@ -143,19 +174,38 @@ game's state:
   restart; a file that no longer reads as such a list leaves the bans in force, and a deleted one
   lifts its bans. A ban holds an address, not a nickname, so it covers every player behind that
   address (a household's router, a mobile network's shared address).
+  `hwid-bans.json` (hardware bans): a JSON object of bans, each under an id of its own (16
+  hexadecimal digits from the system's random source), `{"name": ..., "address": ..., "hardware":
+  [<64 hexadecimal digits>, ...]}`, the address being the one its machine's game last came from.
+  A sign-in carrying any one of a ban's hardware IDs, under any nickname and from any address,
+  is forgotten without a word, and the IDs it carried that the ban lacked join it (at most 64 a
+  ban), so a ban outlives a new system install or one changed part. The handshake has been
+  answered by then (the IDs travel inside its encryption), but nothing after it is: what the
+  game still sends finds no connection, and it times out (`Disconnect::TimedOut`) and shows the
+  notice of a server that never answered, as an IP-banned player does. A player signed in on the
+  machine when it is banned, from the panel or by a hand edit, is closed the same way, and the
+  other members of its game see it leave as a lost connection. The file is read again when it
+  changes, as the lists above are. Hardware IDs are read by the game itself, so a
+  changed game that makes new ones up is held only by an IP ban, and a disk moved to another
+  machine takes its ban there.
 - **Moderation panel** (PC port addition, `crates/skate2-net/src/panel.rs`): with
   `"moderation_panel_port": <port>` in `server-config.json` and a key in `moderation-key.txt`
   (16 to 256 letters, digits, `-`, `_`, `.` or `~`, on one line), the server serves
   `http://<server>:<port>/moderationpanel?key=<key>` at its own address. The page lists the
-  signed-in players (name, game, time online, version, chat and matchmaking shadowbans), each
-  with a box to tick, with Chat Shadowban, Matchmaking Shadowban and IP Ban beside them, and under
-  them the bans in force, a row each, with Lift Ban and the same three bans, which then ban the
-  ticked bans' players (a player ticked twice under one name is banned once); an action adds to
-  or removes from the lists above and shows its outcome once. The page shows no
-  IP address, not even in its source: a box sends a reference drawn from the address with a
-  secret the panel makes at each start, which the panel maps back for an hour after the page last
-  listed it (a form from an older page is asked to be refreshed). The ban lists' files and the
-  server's console still name the addresses.
+  signed-in players (name, game, time online, version, how many hardware IDs its game sent, chat
+  and matchmaking shadowbans), each with a box to tick, with Chat Shadowban, Matchmaking
+  Shadowban, IP Ban and HWID Ban beside them, and under them the bans in force, a row each, with
+  Lift Ban and the same four bans, which then ban the ticked bans' players (a hardware ban's
+  player at the address its machine's game last came from; a player ticked twice under one name
+  is banned once); an action adds to or removes from the lists above and shows its outcome once.
+  HWID Ban bans the machine of each player shown under that name at that address: the hardware
+  IDs of its connection, and of its sign-ins the server remembers (the last 1024, for a day, since
+  it started), so a player who has gone can still be banned; a player on two machines has both
+  banned. The page shows no IP address and no hardware ID, not even in its source: a box sends
+  a reference drawn from the address (or the hardware ban's id) with a secret the panel makes at
+  each start, which the panel maps back for an hour after the page last listed it (a form from
+  an older page is asked to be refreshed). The ban lists' files and the server's console still
+  name the addresses.
   Without the key, every request is answered as one for a page that does not exist; an address
   that sends 10 wrong keys within 15 minutes is answered so for the rest of those 15 minutes,
   whatever key it sends. The key is compared by its SHA-256 hash, in time that does not depend on
@@ -174,7 +224,7 @@ game's state:
   runs or shows its results) and `players`, its members' nicknames in join order. It names no
   address, no private game and no game with a matchmaking-shadowbanned member, and is made at
   most once a second.
-- **The server's files**: `server-config.json`, `moderation-key.txt` and the three ban lists sit
+- **The server's files**: `server-config.json`, `moderation-key.txt` and the four ban lists sit
   together in the folder of `server-config.json` (beside the server's executable or, when only it
   holds one, the working directory). Like `badwords.txt`, git ignores them, no release zip
   carries them and an update never replaces them.
@@ -793,8 +843,8 @@ to the lobby:
   challenge game Challenge Options with the challenge type's settings: a Spot Battle's Infinite
   Rounds, and a 1-Up's Round Lock, whose popup lists Off and each of the 1-Up's rounds), End
   Challenge at the top of the host's menu while any challenge plays, from its load until every
-  participant has completed it, with its own confirmation, and the game's lobby code at the
-  bottom of the host's menu (PC port additions);
+  participant has completed it, with its own confirmation, and Copy Code at the bottom of the
+  host's menu, which puts the game's lobby code on the system's clipboard (PC port additions);
   Start Challenge only in a challenge lobby with another player, outside a challenge and a
   change. The original closes Host Options while a game is on and offers Kick Player only with
   no challenge on; the port keeps both open to the host while a challenge runs (PC port

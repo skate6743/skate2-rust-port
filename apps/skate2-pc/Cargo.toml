@@ -23,6 +23,7 @@ chrono = { version = "=0.4.45", default-features = false, features = ["clock"] }
 sdl3 = { version = "=0.20.0", features = ["build-from-source-static"] }
 rfd = { version = "=0.17.2", default-features = false }
 log = "=0.4.34"
+arboard = { version = "=3.7.0", default-features = false }
 
 [build-dependencies]
 ed25519-dalek = "=2.2.0"
@@ -41,3 +42,6 @@ rustix = { version = "=1.1.4", features = ["net"] }
 [target.'cfg(target_os = "linux")'.dependencies]
 rfd = { version = "=0.17.2", default-features = false, features = ["xdg-portal"] }
 sdl3 = { version = "=0.20.0", features = ["build-from-source-static", "build-from-source-unix-console"] }
+# The clipboard: X11's through x11rb and Wayland's data control through wl-clipboard-rs, both
+# without system development files.
+arboard = { version = "=3.7.0", default-features = false, features = ["wayland-data-control"] }
