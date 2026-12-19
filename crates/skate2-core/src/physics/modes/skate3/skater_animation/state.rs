@@ -76,6 +76,12 @@ impl AnimationState {
         self.flags &= !(0x0001_0000 | 0x0000_8000 | 0x0010_0000);
     }
 
+    ///Actor825910C8..82591128 passes SkaterAnim82B975F4 the low cut-off only
+    ///for the local player outside a network game and the ghost system.
+    pub fn set_low_blend_cull(&mut self, low: bool) {
+        self.flags = (self.flags & !0x0800_0000) | (u32::from(low) << 27);
+    }
+
     ///SkaterAnim virtual172/82B98078, selected by local-player bit27.
     pub fn cull_threshold(&self) -> f32 {
         f32::from_bits(if self.flags & 0x0800_0000 != 0 {

@@ -1,8 +1,2 @@
-Added Clean/Sketchy indicators for Skate 3 physics mode
-Added an Enter Challenge button to join back after leaving one
-Added board scraping sounds
-1-Ups can now be joined in progress
-Fixed LOD bugs in Skate 3 Party Play challenges
-LB+B hotkey can be used to instantly restart a Party Play challenge
-Control Settings now has an option to take input without being tabbed into game window
-Pressing Y in Lobby Browser shows players in the lobby
+Custom cosmetics from Skate 3 Community Edition now get synced in online
+Serverside fixes

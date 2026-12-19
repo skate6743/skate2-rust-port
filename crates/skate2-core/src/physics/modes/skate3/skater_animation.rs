@@ -85,6 +85,12 @@ pub(crate) struct SkaterAnimation {
 
 impl SkaterAnimation {
     pub(crate) fn gesture_flags(&self)->u32 {self.state.flags}
+    pub(crate) fn set_low_blend_cull(&mut self, low: bool) {
+        self.state.set_low_blend_cull(low);
+        if let Some(flags) = self.motion.animation.skater_animation_flags.as_mut() {
+            *flags = (*flags & !0x0800_0000) | (u32::from(low) << 27);
+        }
+    }
     pub(crate) fn natural_stance(&self) -> i32 { self.state.publication.natural_stance }
     ///82592B68: physical leading foot, including the fakie inversion.
     pub fn checkpoint_stance(&self) -> u32 {
