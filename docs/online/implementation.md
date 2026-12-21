@@ -192,8 +192,9 @@ game's state:
   `"moderation_panel_port": <port>` in `server-config.json` and a key in `moderation-key.txt`
   (16 to 256 letters, digits, `-`, `_`, `.` or `~`, on one line), the server serves
   `http://<server>:<port>/moderationpanel?key=<key>` at its own address. The page lists the
-  signed-in players (name, game, time online, version, how many hardware IDs its game sent, chat
-  and matchmaking shadowbans), each with a box to tick, with Chat Shadowban, Matchmaking
+  signed-in players (name, client (Skate 3 for a Skate 3 Community Edition game, whose connect
+  asks for the custom items extension, else Skate 2), game, time online, version, how many
+  hardware IDs its game sent, chat and matchmaking shadowbans), each with a box to tick, with Chat Shadowban, Matchmaking
   Shadowban, IP Ban and HWID Ban beside them, and under them the bans in force, a row each, with
   Lift Ban and the same four bans, which then ban the ticked bans' players (a hardware ban's
   player at the address its machine's game last came from; a player ticked twice under one name
@@ -304,7 +305,11 @@ game's state:
   `docs/evidence/spot-battle-infinite-rounds-2026-11-22.md`. A 1-Up's Round Lock
   (`option::ROUND_LOCK`, the setting a round's number or 0) starts every round at one of the
   1-Up's round starts; it goes when the game's challenge changes. See
-  `docs/evidence/one-up-round-lock-2026-11-23.md`.
+  `docs/evidence/one-up-round-lock-2026-11-23.md`. Custom Physics (`option::CUSTOM_PHYSICS`,
+  0 or 1) is the game's, set in any phase and kept when the challenge changes: the host lets
+  each player skate with its own physics settings (a Skate 3 Community Edition player's
+  Realistic Mod). Every member hears its state as it joins, off too, so a client offers it only
+  on a server that has it; a Skate 2 game ignores it.
 - **End Challenge** (PC port addition; every challenge type since protocol 18): the host ends
   the challenge in play with `GameRequest(END_CHALLENGE)`, from its load until every participant
   has completed it, once per challenge. A Spot Battle in play gets `ChallengeEnded` to every
