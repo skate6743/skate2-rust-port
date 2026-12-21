@@ -308,7 +308,8 @@ game's state:
   `docs/evidence/one-up-round-lock-2026-11-23.md`. Custom Physics (`option::CUSTOM_PHYSICS`,
   0 or 1) is the game's, set in any phase and kept when the challenge changes: the host lets
   each player skate with its own physics settings (a Skate 3 Community Edition player's
-  Realistic Mod); a Skate 2 game ignores it.
+  Realistic Mod). Every member hears its state as it joins, off too, so a client offers it only
+  on a server that has it; a Skate 2 game ignores it.
 - **End Challenge** (PC port addition; every challenge type since protocol 18): the host ends
   the challenge in play with `GameRequest(END_CHALLENGE)`, from its load until every participant
   has completed it, once per challenge. A Spot Battle in play gets `ChallengeEnded` to every

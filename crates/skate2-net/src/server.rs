@@ -1239,11 +1239,12 @@ impl ServerCore {
         let recipes: Vec<(u64, Arc<Vec<u8>>)> =
             game.members.iter().filter_map(|member| Some((member.user_id, Arc::clone(member.recipe.as_ref()?)))).collect();
         let manifests: Vec<(u64, Vec<ItemRef>)> = game.members.iter().filter_map(|member| Some((member.user_id, member.items.clone()?))).collect();
-        // The options the host set reach the joiner before any challenge it could load.
+        // The options the host set reach the joiner before any challenge it could load. Custom
+        // Physics goes off or on, so a client learns the server has the option and offers it.
         let options: Vec<ServerMessage> = [
             game.infinite_rounds.then_some(ServerMessage::ChallengeOption { option: option::INFINITE_ROUNDS, value: 1 }),
             (game.round_lock != 0).then_some(ServerMessage::ChallengeOption { option: option::ROUND_LOCK, value: game.round_lock }),
-            game.custom_physics.then_some(ServerMessage::ChallengeOption { option: option::CUSTOM_PHYSICS, value: 1 }),
+            Some(ServerMessage::ChallengeOption { option: option::CUSTOM_PHYSICS, value: u32::from(game.custom_physics) }),
         ]
         .into_iter()
         .flatten()

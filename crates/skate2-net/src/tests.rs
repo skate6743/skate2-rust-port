@@ -438,7 +438,8 @@ fn custom_physics_heard(messages: &[ServerMessage]) -> Vec<u32> {
         .collect()
 }
 
-/// The host's Custom Physics is the game's: every member hears each change once, a later joiner
+/// The host's Custom Physics is the game's: every member hears its state as it joins (off too: a
+/// client offers the option only on a server that says so), each change once, a later joiner
 /// hears it on, and the host changes it while a challenge plays too.
 #[test]
 fn the_host_s_custom_physics_reaches_every_member_in_any_phase() {
@@ -466,6 +467,23 @@ fn the_host_s_custom_physics_reaches_every_member_in_any_phase() {
     net.send(host, &custom_physics(false));
     net.run(100);
     assert_eq!(custom_physics_heard(&net.messages(guest)), [0], "while the battle plays");
+}
+
+/// A joiner hears Custom Physics off too.
+#[test]
+fn a_joiner_hears_custom_physics_off_too() {
+    let mut net = Net::new();
+    lobby_with_ids(&mut net, &["Host"], challenge::OWN_THE_SPOT);
+    let late = net.add("Late");
+    net.run(100);
+    net.send(late, &ClientMessage::PlayNow(PlayNow { challenge_type: challenge::OWN_THE_SPOT, ..match play(PlayNowMode::Custom, false, None) {
+        ClientMessage::PlayNow(request) => request,
+        _ => unreachable!("a search"),
+    } }));
+    net.run(100);
+    let heard = net.messages(late);
+    let joined = heard.iter().position(|message| matches!(message, ServerMessage::GameJoined { .. })).expect("the joiner joins in lobby skate");
+    assert_eq!(custom_physics_heard(&heard[joined..]), [0]);
 }
 
 fn round_lock(round: u32) -> ClientMessage {
