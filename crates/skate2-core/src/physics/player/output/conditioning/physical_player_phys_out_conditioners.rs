@@ -89,6 +89,79 @@ pub(crate) fn scorable_id_base(id: i32) -> Option<i32> {
 pub(crate) fn scorable_id_string(id: i32) -> Option<&'static str> {
     scoring_catalog::info(id).map(|entry| entry.name)
 }
+/// Skate 3 physics mode (PC port): the Skate 3-only scorable `id`'s place past the Skate 2 trick
+/// database's tricks. `TrickDatabase::lookup` numbers its trick the database's trick count plus
+/// this; the place comes from TU3's catalog alone, so every console gives the trick the same
+/// index, with or without linked Skate 3 data. `None` for any other scorable.
+pub(crate) fn skate3_only_trick_offset(id: i32) -> Option<usize> {
+    #[cfg(feature = "skate3-runtime")]
+    {
+        let offset = usize::try_from(id).ok()?.checked_sub(scoring_catalog::SCORABLES.len())?;
+        skate3_catalog::only(offset).map(|_| offset)
+    }
+    #[cfg(not(feature = "skate3-runtime"))]
+    {
+        let _ = id;
+        None
+    }
+}
+/// `TrickScoringSettings::GetTrickName` of the Skate 3-only trick at `offset`
+/// (`skate3_only_trick_offset`): its scorable's name.
+pub(crate) fn skate3_only_trick_name(offset: usize) -> Option<&'static str> {
+    #[cfg(feature = "skate3-runtime")]
+    {
+        skate3_catalog::only(offset).map(|entry| entry.name)
+    }
+    #[cfg(not(feature = "skate3-runtime"))]
+    {
+        let _ = offset;
+        None
+    }
+}
+/// `TrickScoringSettings::mTrickNameHal` of the Skate 3-only trick at `offset`: its record's
+/// label in the linked Skate 3 data. Without the data it is the scorable's name, which no
+/// language has a string for, so two such tricks still read as different ones.
+pub(crate) fn skate3_only_trick_hal(offset: usize) -> Option<String> {
+    #[cfg(feature = "skate3-runtime")]
+    {
+        let name = skate3_catalog::only(offset)?.name;
+        Some(skate3_catalog::label(name).unwrap_or_else(|| name.to_owned()))
+    }
+    #[cfg(not(feature = "skate3-runtime"))]
+    {
+        let _ = offset;
+        None
+    }
+}
+/// `skate3_only_trick_hal` of the Skate 3-only trick whose ended tricks carry the attribute key
+/// `key` (`TrickAttribKey`: the hash of its scorable's name).
+pub(crate) fn skate3_only_trick_hal_by_key(key: u64) -> Option<String> {
+    #[cfg(feature = "skate3-runtime")]
+    {
+        let offset = skate3_catalog::entries()
+            .iter()
+            .position(|entry| entry.id >= scoring_catalog::SCORABLES.len() as i32 && skate2_formats::attrib::string_hash64(entry.name) == key)?;
+        skate3_only_trick_hal(offset)
+    }
+    #[cfg(not(feature = "skate3-runtime"))]
+    {
+        let _ = key;
+        None
+    }
+}
+/// The gesture name `ABDHUDData::SetTrickRefresh` (TU3 `0x8266ab18`) reads for the Skate 3-only
+/// trick at `offset`; empty without linked Skate 3 data.
+pub(crate) fn skate3_only_trick_gesture(offset: usize) -> Option<&'static str> {
+    #[cfg(feature = "skate3-runtime")]
+    {
+        skate3_catalog::only(offset).map(|entry| skate3_catalog::gesture(entry.name))
+    }
+    #[cfg(not(feature = "skate3-runtime"))]
+    {
+        let _ = offset;
+        None
+    }
+}
 /// The audio fields of a Skate 3-only scorable (past Skate 2's catalog), which exist only in the
 /// linked Skate 3 data. Records without a retained lookup (replays, remote skaters) use this.
 #[cfg(feature = "skate3-runtime")]

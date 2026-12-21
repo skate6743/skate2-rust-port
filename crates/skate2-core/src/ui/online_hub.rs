@@ -17,6 +17,11 @@
 //! End Challenge at the top of its menu while a battle without a last round plays, and Copy
 //! Code at the bottom of the host's menu, which puts the game's lobby code on the system's
 //! clipboard.
+//!
+//! PC port addition (challenge proposals, after Skate 3's Online Challenge Map): a client's
+//! Propose Challenge (19) under its Player List, where the host has Host Options, with the two
+//! screens Host Options changes the game from, which there propose a challenge or a location to
+//! the game's members; and Host Options' Allow or Disable Challenge Proposals.
 
 use super::FeSoundRequest;
 use super::pause_menu::PauseMenuInput;
@@ -37,6 +42,8 @@ pub const OFFLINE: u32 = 15;
 pub const SESSION_ACCESS: u32 = 17;
 /// Host Options' Challenge Options (PC port addition).
 pub const CHALLENGE_OPTIONS: u32 = 18;
+/// A client's Propose Challenge (PC port addition).
+pub const PROPOSE_CHALLENGE: u32 = 19;
 /// The sound `CheckForOnlineHubMenu` plays as it opens the hub and `ReceiveInput` 0x8266c578 as
 /// B leaves a submenu.
 pub const HUB_SOUND: u64 = 0x1A53_83D3_0000_0000;
@@ -136,6 +143,40 @@ pub struct Lobby {
     /// The game's lobby code as the server told the host (PC port addition); `None` for a
     /// player who is not the host.
     pub code: Option<u32>,
+    /// Whether the host lets the members propose challenges, as the server said
+    /// (`option::PROPOSALS`, PC port addition); `None` in a game whose server takes no
+    /// proposals.
+    pub proposals: Option<bool>,
+    /// A challenge is proposed and its vote is open (PC port addition).
+    pub challenge_proposal: bool,
+}
+
+impl Lobby {
+    /// Whether a client's menu holds Propose Challenge (PC port addition): in an unranked game
+    /// whose server takes proposals, while the game's challenge is not on. A member who waits in
+    /// the pre-game lobby while the challenge plays has no such item.
+    #[must_use]
+    pub const fn proposals_offered(&self) -> bool {
+        !self.host && !self.ranked && self.proposals.is_some() && !self.challenge_in_progress
+    }
+
+    /// Why Propose Challenge proposes nothing now (PC port addition), by the reason the server
+    /// would refuse it for (`skate2_net::protocol::challenge_proposal::refusal`) and in its
+    /// order: the host does not allow proposals, the game is changing its challenge, or a
+    /// challenge or an activity is proposed already.
+    #[must_use]
+    pub const fn proposal_refusal(&self) -> Option<u8> {
+        use skate2_net::protocol::challenge_proposal::refusal;
+        if !matches!(self.proposals, Some(true)) {
+            Some(refusal::DISABLED)
+        } else if self.changing_location {
+            Some(refusal::MOVING)
+        } else if self.proposal || self.challenge_proposal {
+            Some(refusal::BUSY)
+        } else {
+            None
+        }
+    }
 }
 
 /// The player menu's item in place of View Gamercard (PC port addition).
@@ -167,6 +208,15 @@ pub const MAKE_HOST: &str = "Make Host";
 pub const COPY_CODE: &str = "Copy Code";
 /// Copy Code as it reads once the code is on the clipboard, while the hub stays open.
 pub const CODE_COPIED: &str = "Copied to Clipboard";
+
+/// A client's item, and its menu, that propose a challenge or a location to the game's members
+/// (PC port addition).
+pub const PROPOSE_CHALLENGE_TITLE: &str = "Propose Challenge";
+/// Host Options' item that turns the members' proposals off, as it reads while they are allowed,
+/// and on, as it reads while they are not (PC port addition; Skate 3's
+/// `ID_CROSSBAR_DENY_PROPOSALS` and `ID_CROSSBAR_ALLOW_PROPOSALS` in English).
+pub const DISABLE_PROPOSALS: &str = "Disable Challenge Proposals";
+pub const ALLOW_PROPOSALS: &str = "Allow Challenge Proposals";
 
 /// A lobby code as the clipboard takes it and Join By Code types it: its six digits.
 #[must_use]
@@ -203,6 +253,13 @@ enum Target {
     EndChallenge,
     /// The host's Copy Code (PC port addition).
     LobbyCode,
+    /// A client's Propose Challenge (PC port addition): its menu, or why nothing is proposed.
+    ProposeChallenge,
+    /// Propose Challenge's Match Setup and Freeskate Setup (PC port addition).
+    ProposeMatch,
+    ProposeLocation,
+    /// Host Options' Allow or Disable Challenge Proposals (PC port addition).
+    ToggleProposals,
     KickPlayer,
     PublicFreeskate,
     CustomFreeskate,
@@ -326,6 +383,19 @@ pub enum Action {
     /// Copy Code (PC port addition): the game puts the lobby code on the system's clipboard and
     /// tells the hub (`code_copied`); the menu stays.
     CopyCode(u32),
+    /// Propose Challenge's Match Setup (PC port addition): FE state 69 in host mode, whose A
+    /// proposes the challenge chosen.
+    ProposeMatch,
+    /// Propose Challenge's Freeskate Setup (PC port addition): FE state 68 in host mode, whose A
+    /// proposes the location chosen.
+    ProposeLocation,
+    /// Propose Challenge while nothing can be proposed (PC port addition): the game says why, by
+    /// the reason the server would refuse it for
+    /// (`skate2_net::protocol::challenge_proposal::refusal`); the menu stays.
+    CannotPropose(u8),
+    /// Host Options' Allow or Disable Challenge Proposals (PC port addition): the members'
+    /// proposals turned on or off; the menu stays, and reads it once the server says so.
+    SetProposals(bool),
     /// `GoToFreeskateActivityCIC` 0x82661a98: FE state 67 over the hub, to propose the activity.
     ActivitySignUp(u64),
     /// `GoToFreeSkateHere` 0x8267bee8: a public free skate where the skater is
@@ -535,7 +605,10 @@ impl Controller {
         };
         // SetupFreeskateActivitiesMenuItem 0x8268a710: in an online free skate with others and
         // its player list, while no game, proposal or change of location is on.
-        let activities_enabled = lobby.free_skate_type && !lobby.challenge_in_progress && players > 0 && !lobby.proposal && !lobby.changing_location;
+        // PC port: nor while a challenge is proposed, which the server keeps apart from an
+        // activity's proposal.
+        let activities_enabled =
+            lobby.free_skate_type && !lobby.challenge_in_progress && players > 0 && !lobby.proposal && !lobby.challenge_proposal && !lobby.changing_location;
         let activities = Item {
             title: Title::Hal("ID_ONLINE_HUB_FREESTYLE_ACTIVITES"),
             enabled: activities_enabled,
@@ -572,6 +645,10 @@ impl Controller {
                 root.items.push(activities);
             }
             root.items.push(player_list);
+            // PC port: Propose Challenge, where the host has Host Options.
+            if lobby.proposals_offered() {
+                root.items.push(Item { title: Title::Literal(PROPOSE_CHALLENGE_TITLE.to_owned()), enabled: true, target: Target::ProposeChallenge });
+            }
         }
         // OnEvent selects the root's first enabled item. PC port: `refresh` runs on every change
         // of the session, not only the player list's, so the item the player is on stays
@@ -598,6 +675,13 @@ impl Controller {
             Item { title: Title::Hal("ID_ONLINE_HUB_CHANGE_LOCATION"), enabled: setup, target: Target::ChangeLocation },
             Item { title: Title::Hal("ID_ONLINEHUB_SESSIONACCESS"), enabled: true, target: Target::SessionAccess },
         ];
+        // PC port: Allow or Disable Challenge Proposals, in an unranked game whose server takes
+        // proposals; it reads what selecting it does, and the host turns them off or on at any
+        // time.
+        if let Some(allowed) = lobby.proposals.filter(|_| !lobby.ranked) {
+            let title = if allowed { DISABLE_PROPOSALS } else { ALLOW_PROPOSALS };
+            items.push(Item { title: Title::Literal(title.to_owned()), enabled: true, target: Target::ToggleProposals });
+        }
         // PC port: Challenge Options, in a challenge game; on where the game's challenge type has
         // settings.
         let options = Self::challenge_options(lobby, setup);
@@ -612,6 +696,18 @@ impl Controller {
         } else {
             let selected = self.menus.get(&CHALLENGE_OPTIONS).map_or(0, |menu| menu.selected.min(options.len() - 1));
             self.menus.insert(CHALLENGE_OPTIONS, Menu { title: Some(Title::Literal(CHALLENGE_OPTIONS_TITLE.to_owned())), items: options, selected });
+        }
+        // PC port: Propose Challenge's menu, the two screens Host Options changes the game from,
+        // while a challenge can be proposed; it closes back to the root once none can.
+        if lobby.proposals_offered() && lobby.proposal_refusal().is_none() {
+            let items = vec![
+                Item { title: Title::Hal("ID_ONLINE_HUB_NEW_CHALLENGE"), enabled: true, target: Target::ProposeMatch },
+                Item { title: Title::Hal("ID_ONLINE_HUB_CHANGE_LOCATION"), enabled: true, target: Target::ProposeLocation },
+            ];
+            let selected = self.menus.get(&PROPOSE_CHALLENGE).map_or(0, |menu| menu.selected.min(items.len() - 1));
+            self.menus.insert(PROPOSE_CHALLENGE, Menu { title: Some(Title::Literal(PROPOSE_CHALLENGE_TITLE.to_owned())), items, selected });
+        } else {
+            self.menus.remove(&PROPOSE_CHALLENGE);
         }
         self.setup_player_menu();
         self.setup_session_access();
@@ -951,6 +1047,21 @@ impl Controller {
             }
             Target::Activity(key) => Action::ActivitySignUp(key),
             Target::LobbyCode => self.lobby.code.map_or(Action::None, Action::CopyCode),
+            // Skate 3's Online Challenge Map says why its Propose proposes nothing (popups
+            // 0xb0, 177 and 178); else the menu opens.
+            Target::ProposeChallenge => match self.lobby.proposal_refusal() {
+                Some(reason) => Action::CannotPropose(reason),
+                None => {
+                    if self.menus.contains_key(&PROPOSE_CHALLENGE) {
+                        self.stack.push(PROPOSE_CHALLENGE);
+                        self.calls.push(ScreenCall::Push);
+                    }
+                    Action::None
+                }
+            },
+            Target::ProposeMatch => Action::ProposeMatch,
+            Target::ProposeLocation => Action::ProposeLocation,
+            Target::ToggleProposals => self.lobby.proposals.map_or(Action::None, |allowed| Action::SetProposals(!allowed)),
             Target::SendFriendInvite | Target::NotPorted => Action::None,
         }
     }
@@ -1464,6 +1575,165 @@ mod tests {
         assert_eq!(hub.update(press(|input| input.select = true)), Action::SignIn);
         hub.refresh(Lobby { kind: HubKind::SinglePlayer, nickname: "SkaterA".into(), ..Lobby::default() });
         assert_eq!(hub.snapshot().stack[0].id, SINGLE_PLAYER);
+    }
+
+    /// A client of a game whose server takes proposals, the host allowing them.
+    fn proposing(others: usize) -> Lobby {
+        Lobby { proposals: Some(true), ..lobby(false, others) }
+    }
+
+    fn propose_item(hub: &Controller) -> Option<(usize, bool)> {
+        let snapshot = hub.snapshot();
+        snapshot.stack[0].items.iter().enumerate().find(|(_, (title, _))| *title == Title::Literal(PROPOSE_CHALLENGE_TITLE.into())).map(|(index, (_, enabled))| (index, *enabled))
+    }
+
+    /// The root's selection moved to Propose Challenge.
+    fn on_propose_challenge(lobby: Lobby) -> Controller {
+        let mut hub = Controller::open(lobby);
+        hub.ready = true;
+        let (index, _) = propose_item(&hub).expect("Propose Challenge");
+        for _ in 0..hub.snapshot().stack[0].items.len() {
+            if hub.snapshot().stack[0].selected == index {
+                break;
+            }
+            hub.update(press(|input| input.down = true));
+        }
+        assert_eq!(hub.snapshot().stack[0].selected, index);
+        hub
+    }
+
+    #[test]
+    fn a_client_proposes_from_its_menu_where_the_host_has_host_options() {
+        let hub = Controller::open(proposing(1));
+        let root = hub.snapshot().stack[0].clone();
+        assert_eq!(root.id, CLIENT);
+        assert_eq!(root.items.len(), 4);
+        assert_eq!(root.items[3], (Title::Literal(PROPOSE_CHALLENGE_TITLE.into()), true), "under the Player List");
+        assert_eq!(root.selected, 2, "the menu still opens on the Player List");
+        let mut hub = on_propose_challenge(proposing(1));
+        assert_eq!(hub.update(press(|input| input.select = true)), Action::None);
+        let snapshot = hub.snapshot();
+        let menu = &snapshot.stack[1];
+        assert_eq!((menu.id, menu.title.clone()), (PROPOSE_CHALLENGE, Title::Literal(PROPOSE_CHALLENGE_TITLE.into())));
+        assert_eq!(menu.items, vec![(Title::Hal("ID_ONLINE_HUB_NEW_CHALLENGE"), true), (Title::Hal("ID_ONLINE_HUB_CHANGE_LOCATION"), true)], "the host's two screens");
+        assert_eq!(hub.update(press(|input| input.select = true)), Action::ProposeMatch);
+        hub.update(press(|input| input.down = true));
+        assert_eq!(hub.update(press(|input| input.select = true)), Action::ProposeLocation);
+        assert_eq!(hub.snapshot().stack.len(), 2, "the menu stays under the screen");
+        hub.update(press(|input| input.cancel = true));
+        assert_eq!(hub.snapshot().stack.len(), 1);
+        // In a free skate too, under its Freeskate Activities.
+        let free_skate = Lobby { free_skate_type: true, ..proposing(1) };
+        assert_eq!(propose_item(&Controller::open(free_skate)), Some((3, true)));
+    }
+
+    #[test]
+    fn propose_challenge_is_a_client_s_while_no_challenge_is_on() {
+        assert_eq!(propose_item(&Controller::open(lobby(false, 1))), None, "a server that takes no proposals");
+        assert_eq!(propose_item(&Controller::open(Lobby { proposals: Some(true), ..lobby(true, 1) })), None, "the host changes the game itself");
+        assert_eq!(propose_item(&Controller::open(Lobby { ranked: true, ..proposing(1) })), None, "a ranked game stays where it is");
+        let waiting = Lobby { challenge_in_progress: true, ..proposing(1) };
+        assert_eq!(propose_item(&Controller::open(waiting.clone())), None, "waiting in the pre-game lobby while the challenge plays");
+        let playing = Lobby { lobby_mode: false, ..waiting.clone() };
+        assert_eq!(propose_item(&Controller::open(playing)), None, "playing the challenge");
+        // The item goes as the challenge starts, with its menu, and the selection moves on.
+        let mut hub = on_propose_challenge(proposing(1));
+        hub.update(press(|input| input.select = true));
+        assert_eq!(hub.snapshot().stack.len(), 2);
+        hub.refresh(waiting);
+        let snapshot = hub.snapshot();
+        assert_eq!(snapshot.stack.len(), 1, "its menu closes");
+        assert_eq!(propose_item(&hub), None);
+        assert_eq!(snapshot.stack[0].selected, 2, "on the Player List");
+        assert_eq!(hub.update(press(|input| input.select = true)), Action::None, "nothing is proposed");
+        assert_eq!(hub.snapshot().stack[1].id, PLAYER_LIST);
+        // Back in lobby skate it is offered again.
+        hub.refresh(proposing(1));
+        assert_eq!(propose_item(&hub), Some((3, true)));
+    }
+
+    #[test]
+    fn propose_challenge_says_why_nothing_is_proposed() {
+        use skate2_net::protocol::challenge_proposal::refusal;
+        for (blocked, reason) in [
+            (Lobby { proposals: Some(false), ..proposing(1) }, refusal::DISABLED),
+            (Lobby { changing_location: true, ..proposing(1) }, refusal::MOVING),
+            (Lobby { challenge_proposal: true, ..proposing(1) }, refusal::BUSY),
+            (Lobby { proposal: true, free_skate_type: true, ..proposing(1) }, refusal::BUSY),
+            (Lobby { proposals: Some(false), changing_location: true, challenge_proposal: true, ..proposing(1) }, refusal::DISABLED),
+            (Lobby { changing_location: true, challenge_proposal: true, ..proposing(1) }, refusal::MOVING),
+        ] {
+            let mut hub = on_propose_challenge(blocked);
+            assert_eq!(propose_item(&hub).map(|(_, enabled)| enabled), Some(true), "the item stays on, as Skate 3's Propose does");
+            assert_eq!(hub.update(press(|input| input.select = true)), Action::CannotPropose(reason));
+            assert_eq!(hub.snapshot().stack.len(), 1, "no menu opens");
+        }
+        // A proposal made, or the host's word, under the open menu closes it back to the root.
+        for change in [
+            Lobby { challenge_proposal: true, ..proposing(1) },
+            Lobby { proposals: Some(false), ..proposing(1) },
+            Lobby { changing_location: true, ..proposing(1) },
+        ] {
+            let mut hub = on_propose_challenge(proposing(1));
+            hub.update(press(|input| input.select = true));
+            assert_eq!(hub.snapshot().stack.len(), 2);
+            hub.refresh(change);
+            assert_eq!(hub.snapshot().stack.len(), 1);
+            assert!(matches!(hub.update(press(|input| input.select = true)), Action::CannotPropose(_)), "the selection stays on the item");
+        }
+    }
+
+    #[test]
+    fn a_proposed_challenge_holds_the_activities_back_and_not_the_host() {
+        let mut free_skate = Lobby { free_skate_type: true, ..proposing(1) };
+        free_skate.activities = vec![HubActivity { key: 1, kind: crate::online::activities::kind::GAP, title: "ID_GAP_ONE".into(), completed: false }];
+        assert!(Controller::open(free_skate.clone()).snapshot().stack[0].items[1].1);
+        assert!(!Controller::open(Lobby { challenge_proposal: true, ..free_skate }).snapshot().stack[0].items[1].1, "one proposal at a time");
+        // The host's change and start override the proposal: its items stay on.
+        let mut hub = Controller::open(Lobby { proposals: Some(true), challenge_proposal: true, ..lobby(true, 1) });
+        hub.ready = true;
+        assert!(hub.snapshot().stack[0].items[1].1, "Start Challenge");
+        hub.select(Target::Menu(HOST_OPTIONS));
+        let options = &hub.snapshot().stack[1];
+        assert_eq!(options.items[..2].iter().map(|(_, enabled)| *enabled).collect::<Vec<_>>(), vec![true, true], "Match Setup and Change Location");
+    }
+
+    #[test]
+    fn host_options_allow_or_disable_the_members_proposals() {
+        let row = |hub: &Controller| {
+            let snapshot = hub.snapshot();
+            snapshot.stack[1].items.iter().position(|(title, _)| matches!(title, Title::Literal(text) if text == DISABLE_PROPOSALS || text == ALLOW_PROPOSALS))
+        };
+        let allowed = Lobby { proposals: Some(true), ..lobby(true, 1) };
+        let mut hub = Controller::open(allowed.clone());
+        hub.ready = true;
+        hub.select(Target::Menu(HOST_OPTIONS));
+        let options = hub.snapshot().stack[1].clone();
+        assert_eq!(row(&hub), Some(3), "under Session Access, over Challenge Options");
+        assert_eq!(options.items[3], (Title::Literal(DISABLE_PROPOSALS.into()), true));
+        assert_eq!(options.items[4].0, Title::Literal(CHALLENGE_OPTIONS_TITLE.into()));
+        for _ in 0..3 {
+            hub.update(press(|input| input.down = true));
+        }
+        assert_eq!(hub.snapshot().stack[1].selected, 3);
+        assert_eq!(hub.update(press(|input| input.select = true)), Action::SetProposals(false));
+        assert_eq!(hub.snapshot().stack.len(), 2, "the menu stays up");
+        assert_eq!(hub.snapshot().stack[1].items[3].0, Title::Literal(DISABLE_PROPOSALS.into()), "nothing changes until the server says so");
+        // The server's word comes back: the item reads the other way, the selection on it.
+        hub.refresh(Lobby { proposals: Some(false), ..allowed.clone() });
+        let options = hub.snapshot().stack[1].clone();
+        assert_eq!((options.items[3].clone(), options.selected), ((Title::Literal(ALLOW_PROPOSALS.into()), true), 3));
+        assert_eq!(hub.update(press(|input| input.select = true)), Action::SetProposals(true));
+        // The host turns them off or on while a challenge plays too.
+        hub.refresh(Lobby { lobby_mode: false, challenge_in_progress: true, ..allowed.clone() });
+        assert_eq!(hub.snapshot().stack[1].items[3], (Title::Literal(DISABLE_PROPOSALS.into()), true));
+        // A free skate's Host Options end with it; a server that takes no proposals has none.
+        let mut free_skate = Controller::open(Lobby { free_skate_type: true, ..allowed });
+        free_skate.select(Target::Menu(HOST_OPTIONS));
+        assert_eq!((row(&free_skate), free_skate.snapshot().stack[1].items.len()), (Some(3), 4));
+        let mut old = Controller::open(lobby(true, 1));
+        old.select(Target::Menu(HOST_OPTIONS));
+        assert_eq!(row(&old), None);
     }
 
     #[test]

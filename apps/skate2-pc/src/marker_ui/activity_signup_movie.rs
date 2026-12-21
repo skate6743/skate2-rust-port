@@ -5,6 +5,9 @@
 //! sign-up mode (`0x50c4`..`0x5280`), laid out by `UpdatePositions` (`0x3ec4`), and `SetState(0)`'s
 //! `UpdateOnlineSigninTimer` (`0x5288`) of `Online_Signup_GetCurrentTime`. What the natives answer
 //! comes from `skate2_core::online::activities::SignUpView`.
+//!
+//! PC port addition: a proposed challenge's sign-up reads Accept and Decline, as Skate 3's
+//! `challenge_signup` does in its online sign-up state.
 use super::{
     assets::Assets,
     clips::{Child, Clip},
@@ -48,7 +51,7 @@ impl ActivitySignUpMovie {
                         _ => return Err(format!("untranslated activity sign-up callback {call}").into()),
                     }
                 }
-                self.image_request = Some(format!("{}_sm", view.image));
+                self.image_request = Some(skate2_core::skate3::small_location_image(&view.image));
                 self.root = Some(root);
                 self.shown = Some(view.clone());
             }
@@ -144,7 +147,8 @@ fn set_mode_online_signup(info: &mut Clip, assets: &Assets, view: &SignUpView) -
         activity.named(&["mTimer", "timerText"])?.text = Some(view.seconds.to_string().encode_utf16().collect());
         child(info, "mActivity")?.clip.visible = true;
     }
-    let items: [(&str, &str); 2] = if view.accepting { [("A", "ID_COMMON_ACCEPT"), ("B", "ID_COMMON_CANCEL")] } else { [("A", "ID_ONLINE_SIGNUP_PROPOSE"), ("B", "ID_COMMON_CANCEL")] };
+    let cancel = if view.decline { "ID_COMMON_DECLINE" } else { "ID_COMMON_CANCEL" };
+    let items: [(&str, &str); 2] = if view.accepting { [("A", "ID_COMMON_ACCEPT"), ("B", cancel)] } else { [("A", "ID_ONLINE_SIGNUP_PROPOSE"), ("B", cancel)] };
     configure_left_buttons(info.named(&["mView"])?, assets, &items)?;
     // mTitleOffsetX and mTitleOffsetY are the prototype's zeros; the mode's header sits 7 lower.
     let header = child(info, "mHeader")?;

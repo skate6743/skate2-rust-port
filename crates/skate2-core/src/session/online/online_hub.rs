@@ -2,8 +2,11 @@
 //! it (FE states 69 and 68: Host Options' in an online game, the matchmaking ones from a single
 //! player game): what the game knows of the session for the hub's menus, and what the menus ask
 //! of the game.
+//!
+//! PC port addition: a member who is not the host proposes a challenge from the same two screens
+//! (`challenge_proposal`), and a notice says why one cannot be proposed.
 
-use super::online_menu::{MatchScreen, notice_text};
+use super::online_menu::{MatchScreen, ScreenState, notice_text};
 use super::{CHALLENGE_NAME, CHALLENGES, MatchRequest, SelectedLiveError, SelectedLiveSession, SignIn, error, trace};
 use crate::challenge::hud::CentralMessage;
 use crate::challenge::invisible_boundary::InvisibleBoundaries;
@@ -72,6 +75,8 @@ impl<T, C> SelectedLiveSession<T, C> {
             spectatable: game.remotes.keys().copied().filter(|&user_id| self.online_can_spectate(user_id)).collect(),
             activities: self.online_hub_activities(),
             proposal: self.online_proposal_pending(),
+            proposals: self.online.proposals.allowed,
+            challenge_proposal: self.online_challenge_vote().is_some(),
             spot_battle: game.attributes.challenge_type == challenge::OWN_THE_SPOT,
             infinite_rounds: game.infinite_rounds,
             end_offered: game.end_offered(),
@@ -142,9 +147,20 @@ impl<T, C> SelectedLiveSession<T, C> {
         let input = self.update_online_popup(input, focused)?;
         let lobby = if playing { self.online_hub_lobby() } else { self.single_player_hub_lobby()? };
         let Some(lobby) = lobby else {
+            self.online.proposals.notice = None;
             self.close_online_hub()?;
             return Ok(input);
         };
+        if self.update_online_proposal_notice(&lobby, input, focused)? {
+            return Ok(PauseMenuInput::default());
+        }
+        // PC port addition: the screens Propose Challenge opened are a member's who may propose.
+        // One who became the host, or whose game's challenge started, is back at the hub.
+        if self.online.hub.screen.as_ref().is_some_and(MatchScreen::proposing) && !lobby.proposals_offered() {
+            trace(format_args!("the propose screen closes: nothing is proposed from here now"));
+            self.online.hub.screen = None;
+            self.reopen_online_hub(lobby.clone());
+        }
         // FE state 67, over the hub or up on its own from the activity overlay, holds the front
         // end's pause as the hub does (`gFEStateInfo[67].mbPause`).
         if self.online.activity.sign_up.is_some() {
@@ -182,6 +198,33 @@ impl<T, C> SelectedLiveSession<T, C> {
         self.online.hub.sounds.extend(sounds);
         self.online_hub_action(action)?;
         Ok(PauseMenuInput::default())
+    }
+
+    /// PC port addition: the notice of a challenge proposal that went nowhere, or of a proposed
+    /// challenge this console lacks (`FrontEndManager::OpenPopup`, as popup 177 and its like are
+    /// in Skate 3), over the game, the hub or a screen over it. It takes the input until its OK
+    /// and holds the front end's pause as the hub does, so that the skater takes none either;
+    /// under the StartHub, which holds that pause itself, it only takes the input. A challenge
+    /// that starts closes it. Whether it is up.
+    fn update_online_proposal_notice(&mut self, lobby: &Lobby, input: PauseMenuInput, focused: bool) -> Result<bool, SelectedLiveError> {
+        if self.online.proposals.notice.is_none() {
+            return Ok(false);
+        }
+        if lobby.challenge_in_progress {
+            self.online.proposals.notice = None;
+            return Ok(false);
+        }
+        if !self.pause_menu.snapshot().visible {
+            self.set_online_hub_paused(true)?;
+        }
+        if focused && input.select {
+            self.online.proposals.notice = None;
+            self.online.hub.sounds.push(FeSoundRequest::Play("FE_SOUND_CORE_A_BUTTON"));
+            if !self.online_hub_open() {
+                self.set_online_hub_paused(false)?;
+            }
+        }
+        Ok(true)
     }
 
     /// `SKATE2_DIAGNOSTIC_ONLINE_HUB_MAKE_HOST=<updates>`: once the host's game has shown every
@@ -474,13 +517,13 @@ impl<T, C> SelectedLiveSession<T, C> {
                 None => self.open_online_popup(Popup::Notice("ID_ONLINE_MATCHMAKING_NOSERVER".to_owned())),
             },
             Action::CustomFreeskate => {
-                let screen = self.online_freeskate_screen(None)?;
+                let screen = self.online_freeskate_screen(ScreenState::Search)?;
                 self.online.hub.menu = None;
                 self.online.hub.screen = Some(MatchScreen::Freeskate(screen));
             }
             Action::QuickMatch => self.online_hub_search(Self::online_quick_match),
             Action::CustomMatch => {
-                let screen = self.online_custom_screen(None)?;
+                let screen = self.online_custom_screen(ScreenState::Search)?;
                 self.online.hub.menu = None;
                 self.online.hub.screen = Some(MatchScreen::Custom(screen));
             }
@@ -498,16 +541,33 @@ impl<T, C> SelectedLiveSession<T, C> {
             Action::StartChallenge => self.online_start_challenge(),
             Action::MatchSetup => {
                 let private = self.online.game.as_ref().is_some_and(|game| game.attributes.private);
-                let screen = self.online_custom_screen(Some(private))?;
+                let screen = self.online_custom_screen(ScreenState::Host { private })?;
                 self.online.hub.menu = None;
                 self.online.hub.screen = Some(MatchScreen::Custom(screen));
             }
             Action::ChangeLocation => {
                 let private = self.online.game.as_ref().is_some_and(|game| game.attributes.private);
-                let screen = self.online_freeskate_screen(Some(private))?;
+                let screen = self.online_freeskate_screen(ScreenState::Host { private })?;
                 self.online.hub.menu = None;
                 self.online.hub.screen = Some(MatchScreen::Freeskate(screen));
             }
+            // PC port addition: Propose Challenge's Match Setup and Freeskate Setup, the host's
+            // own two screens, whose A proposes (`update_online_hub_screen`).
+            Action::ProposeMatch => {
+                let private = self.online.game.as_ref().is_some_and(|game| game.attributes.private);
+                let screen = self.online_custom_screen(ScreenState::Proposing { private })?;
+                self.online.hub.menu = None;
+                self.online.hub.screen = Some(MatchScreen::Custom(screen));
+            }
+            Action::ProposeLocation => {
+                let private = self.online.game.as_ref().is_some_and(|game| game.attributes.private);
+                let screen = self.online_freeskate_screen(ScreenState::Proposing { private })?;
+                self.online.hub.menu = None;
+                self.online.hub.screen = Some(MatchScreen::Freeskate(screen));
+            }
+            Action::CannotPropose(reason) => self.online_cannot_propose(reason),
+            // The menu stays, and reads the new setting once the server says it.
+            Action::SetProposals(allowed) => self.online_set_proposals(allowed),
             Action::SetPrivate(private) => {
                 self.online_set_private(private);
                 self.close_online_hub()?;
@@ -541,8 +601,10 @@ impl<T, C> SelectedLiveSession<T, C> {
     /// FE state 69 or 68 over the hub: B (`ReceiveInput` 0x8269b368, `ReturnToPreviousScreen`)
     /// pops back to the hub, whose `OnEnter` starts at its root; A sends the host's change
     /// (`SendUnrankedMatchMessage` 0x826a85a0: `CloseOnlineHubMenu`, `Message_GameRequestChange`),
-    /// or from a single player game the screen's search, as from the Online options.
+    /// or from a single player game the screen's search, as from the Online options. PC port
+    /// addition: A of a screen Propose Challenge opened proposes its choice.
     fn update_online_hub_screen(&mut self, input: PauseMenuInput) -> Result<(), SelectedLiveError> {
+        let proposing = self.online.hub.screen.as_ref().is_some_and(MatchScreen::proposing);
         let Some((action, sounds)) = self.online.hub.screen.as_mut().map(|screen| screen.update(input)) else { return Ok(()) };
         self.online.hub.sounds.extend(sounds.into_iter().map(FeSoundRequest::Play));
         match action {
@@ -554,6 +616,7 @@ impl<T, C> SelectedLiveSession<T, C> {
                 }
             }
             online_match::Action::Start(choice) if self.online.game.is_none() => self.start_match_choice(choice),
+            online_match::Action::Start(choice) if proposing => self.online_propose_challenge(&choice)?,
             online_match::Action::Start(choice) => {
                 if let Some(challenge_key) = choice.challenge_key
                     && self.online_is_host()
@@ -574,9 +637,10 @@ impl<T, C> SelectedLiveSession<T, C> {
         self.online.hub.menu.is_some() || self.online.hub.screen.is_some() || self.online.activity.sign_up.is_some()
     }
 
-    /// Whether the sign-in's popup or a notice is up over the single player game.
+    /// Whether the sign-in's popup or a notice is up over the single player game, or a challenge
+    /// proposal's notice over an online one (PC port addition).
     pub(in super::super) fn online_popup_open(&self) -> bool {
-        self.online.hub.popup.is_some()
+        self.online.hub.popup.is_some() || self.online.proposals.notice.is_some()
     }
 
     /// The hub's menus for its screen, while it is up.
@@ -588,7 +652,8 @@ impl<T, C> SelectedLiveSession<T, C> {
     /// The popup over the game, the hub or a screen over it, for the hub's movie.
     #[must_use]
     pub fn online_hub_popup(&self) -> Option<Popup> {
-        self.online.hub.popup.clone().or_else(|| self.online_activity_popup()).or_else(|| self.online.hub.menu.as_ref().and_then(Controller::popup).cloned())
+        let notice = self.online.proposals.notice.clone().map(Popup::Notice);
+        notice.or_else(|| self.online.hub.popup.clone()).or_else(|| self.online_activity_popup()).or_else(|| self.online.hub.menu.as_ref().and_then(Controller::popup).cloned())
     }
 
     /// The hub's screen opened since the last call, and its `SetScreenState` calls since then.

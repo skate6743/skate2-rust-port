@@ -21,6 +21,16 @@ const SKATE3_IMAGE: &str = crate::skate3::LOCATION_IMAGE;
 /// `LanguageManager`'s English front-end strings the lists sort by.
 const LANGUAGE: &str = "data\\fe\\languages\\english\\LANGUAGE_English";
 
+/// How a matchmaking screen opens: to search, from the Online options or the single player hub;
+/// in its host state from Host Options, with the session's privacy; or in that state for a member
+/// who is not the host to propose from (PC port addition).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ScreenState {
+    Search,
+    Host { private: bool },
+    Proposing { private: bool },
+}
+
 /// The online screen from the Online options.
 pub(super) enum MatchScreen {
     Custom(CustomMatch),
@@ -46,6 +56,16 @@ impl MatchScreen {
             Self::Custom(screen) => screen.ready = true,
             Self::Freeskate(screen) => screen.ready = true,
             Self::Searching => {}
+        }
+    }
+
+    /// Whether the screen is one the hub's Propose Challenge opened, whose A proposes its
+    /// choice (PC port addition).
+    pub(super) const fn proposing(&self) -> bool {
+        match self {
+            Self::Custom(screen) => screen.is_proposing(),
+            Self::Freeskate(screen) => screen.is_proposing(),
+            Self::Searching => false,
         }
     }
 
@@ -221,22 +241,23 @@ impl<T, C> SelectedLiveSession<T, C> {
     }
 
     /// The online free skate screen, with the Map Pool row while Skate 3 data is linked and has
-    /// online maps (its districts', its downloadable content's); `host` opens it in its host
-    /// state, the pool of the game's own location shown.
-    pub(super) fn online_freeskate_screen(&mut self, host: Option<bool>) -> Result<FreeskateMatch, SelectedLiveError> {
+    /// online maps (its districts', its downloadable content's); in its host state, or a
+    /// proposing member's, the pool of the game's own location shown.
+    pub(super) fn online_freeskate_screen(&mut self, state: ScreenState) -> Result<FreeskateMatch, SelectedLiveError> {
         let locations = self.online_challenge_list(challenge::ONLINE_FREE_SKATE)?;
         let (districts, maps) = Self::online_skate3_lists(challenge::ONLINE_FREE_SKATE);
-        let screen = match host {
-            Some(private) => FreeskateMatch::host(locations, private),
-            None => FreeskateMatch::new(locations),
+        let screen = match state {
+            ScreenState::Host { private } => FreeskateMatch::host(locations, private),
+            ScreenState::Proposing { private } => FreeskateMatch::proposing(locations, private),
+            ScreenState::Search => FreeskateMatch::new(locations),
         };
         Ok(screen.with_pools(vec![(SKATE3_POOL, districts), (SKATE3_DLC_POOL, maps)], self.online_game_pool()))
     }
 
     /// The unranked custom match screen, with the Map Pool row while Skate 3 data is linked and
-    /// has online games of its types (at its districts, at its downloadable content's maps);
-    /// `host` opens it in its host state.
-    pub(super) fn online_custom_screen(&mut self, host: Option<bool>) -> Result<CustomMatch, SelectedLiveError> {
+    /// has online games of its types (at its districts, at its downloadable content's maps), in
+    /// the state it opens in.
+    pub(super) fn online_custom_screen(&mut self, state: ScreenState) -> Result<CustomMatch, SelectedLiveError> {
         let mut lists = self.online_match_lists()?;
         let (mut districts, mut maps) = (Vec::new(), Vec::new());
         for &(net_type, _) in &lists {
@@ -251,9 +272,10 @@ impl<T, C> SelectedLiveSession<T, C> {
         // PC port, for now: the game's own 1-Ups stay out until their online play is complete;
         // Skate 3's play Skate 3's own graph.
         lists.retain(|&(net_type, _)| net_type != challenge::ONE_UP);
-        let screen = match host {
-            Some(private) => CustomMatch::host(lists, private),
-            None => CustomMatch::new(lists),
+        let screen = match state {
+            ScreenState::Host { private } => CustomMatch::host(lists, private),
+            ScreenState::Proposing { private } => CustomMatch::proposing(lists, private),
+            ScreenState::Search => CustomMatch::new(lists),
         };
         Ok(screen.with_pools(vec![(SKATE3_POOL, districts), (SKATE3_DLC_POOL, maps)], self.online_game_pool()))
     }
@@ -365,8 +387,8 @@ impl<T, C> SelectedLiveSession<T, C> {
     fn open_online_screen(&mut self, action: OnlineAction) -> Result<(), SelectedLiveError> {
         trace(format_args!("online options: {action:?}"));
         self.online.screen = Some(match action {
-            OnlineAction::Freeskate => MatchScreen::Freeskate(self.online_freeskate_screen(None)?),
-            OnlineAction::CustomMatch => MatchScreen::Custom(self.online_custom_screen(None)?),
+            OnlineAction::Freeskate => MatchScreen::Freeskate(self.online_freeskate_screen(ScreenState::Search)?),
+            OnlineAction::CustomMatch => MatchScreen::Custom(self.online_custom_screen(ScreenState::Search)?),
             OnlineAction::QuickMatch => {
                 if let Some(reel) = self.main_menu.as_mut().and_then(|menu| menu.skate_reel.as_mut()) {
                     reel.matching();

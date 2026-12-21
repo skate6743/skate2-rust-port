@@ -6,11 +6,16 @@
 //! does what the original's game host peer did with `Message_GameProposal`: it holds the
 //! proposal, its time and who accepted, and starts the activity once every member it was
 //! proposed to accepted, for every member then in the game's world.
+//!
+//! PC port addition: a proposed challenge (`challenge_proposal`) takes the same overlay and FE
+//! state 67, whose A accepts it and whose B declines it. The server keeps a challenge's proposal
+//! and an activity's apart, so the one proposal here is whichever is open.
 
 use super::{SelectedLiveError, SelectedLiveSession, error, trace};
 use crate::challenge::hud::CentralMessage;
 use crate::edit_skater_profile::{EditSkaterProfileStore, HandedSave};
 use crate::online::activities::{self, Activity, Completed, OverlayView, SignUpView};
+use crate::online::catalog::{self, OnlineChallenge};
 use crate::online::event_log::EventText;
 use crate::ui::FeSoundRequest;
 use crate::ui::online_hub::{HubActivity, Popup};
@@ -23,24 +28,42 @@ use std::time::{Duration, Instant};
 /// `eFinishReason`'s `FINISH_REASON_NORMAL_COMPLETION`.
 pub(super) const NORMAL_COMPLETION: u32 = 1;
 
+/// How long past its time a proposed challenge stays without the server's word of its end.
+const CHALLENGE_VOTE_GRACE: Duration = Duration::from_secs(5);
+
+/// A proposed challenge's vote (PC port addition): the proposal's number, which its votes name,
+/// its challenge, and whether this console has that challenge and so may accept it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct ChallengeVote {
+    pub(super) id: u32,
+    pub(super) challenge_type: u8,
+    pub(super) challenge_key: u64,
+    pub(super) known: bool,
+}
+
 /// What FE state 67 shows of an activity (`SetActivityTypeAndProposerName` 0x8268ed70).
 #[derive(Clone, Debug)]
 struct SignUpData {
+    /// The activity; a proposed challenge's key (PC port addition).
     activity: u64,
     /// `mActivityTypeTitle`: the activity's `Title`.
     title: String,
     /// `mGamerTag`: the proposer's name, `ID_COMMON_UNKNOWN` while proposing.
     gamer_tag: String,
     description: String,
-    /// `mCurrentFreeskateType`.
-    kind: i32,
+    /// `mCurrentFreeskateType`, as `GetActivityTypeHAL` and `GetFreeskateTypeDescription` read it.
+    type_title: &'static str,
+    type_description: &'static str,
     /// `mImageName`: the location's `FELargeImage`.
     image: String,
+    /// PC port addition: the vote of the proposed challenge this shows in place of an activity.
+    vote: Option<ChallengeVote>,
 }
 
 /// `FrontEndState_OnlineHubMenu::sProposal` and its overlay's data
 /// (`FreeskateActivityOverlayHUDData`).
 struct Proposal {
+    /// The activity; a proposed challenge's key (PC port addition).
     activity: u64,
     /// The server's timeout as this console's clock has it.
     deadline: Instant,
@@ -105,15 +128,21 @@ impl<T, C> SelectedLiveSession<T, C> {
             .collect()
     }
 
-    /// Whether an activity is proposed (`sProposal`).
+    /// Whether an activity is proposed (`sProposal`); a proposed challenge is not one
+    /// (`online_challenge_vote`).
     pub(super) fn online_proposal_pending(&self) -> bool {
-        self.online.activity.proposal.is_some()
+        self.online.activity.proposal.as_ref().is_some_and(|proposal| proposal.sign_up.vote.is_none())
+    }
+
+    /// PC port addition: the vote of the challenge proposed, while one is.
+    pub(super) fn online_challenge_vote(&self) -> Option<ChallengeVote> {
+        self.online.activity.proposal.as_ref().and_then(|proposal| proposal.sign_up.vote)
     }
 
     /// Whether the activity proposed starts with the local player: this console proposed or
     /// accepted it (its proposal no longer accepting).
     pub(super) fn online_activity_awaits_local(&self) -> bool {
-        self.online.activity.proposal.as_ref().is_some_and(|proposal| !proposal.accepting)
+        self.online.activity.proposal.as_ref().is_some_and(|proposal| proposal.sign_up.vote.is_none() && !proposal.accepting)
     }
 
     /// The activity of the location the round plays, by key.
@@ -134,9 +163,24 @@ impl<T, C> SelectedLiveSession<T, C> {
             title: activity.title,
             gamer_tag,
             description: activity.description,
-            kind: activity.kind,
+            type_title: activities::type_title(activity.kind),
+            type_description: activities::type_description(activity.kind),
             image: activities::location_image(db, game.attributes.challenge_key),
+            vote: None,
         })
+    }
+
+    /// The name the overlay and FE state 67 show for a proposer: the local player's, that of a
+    /// player of the game, else `ID_COMMON_UNKNOWN`.
+    fn online_proposer_name(&self, proposer: u64) -> String {
+        let known = self.online.game.as_ref().filter(|game| game.players.iter().any(|player| player.user_id == proposer));
+        if self.online.user_id == Some(proposer) {
+            self.online.nickname.clone()
+        } else if let Some(game) = known {
+            game.name(proposer)
+        } else {
+            "ID_COMMON_UNKNOWN".to_owned()
+        }
     }
 
     /// The profile's completed activities, as a game is joined (`OnlineBackEnd::LoadData`
@@ -183,7 +227,11 @@ impl<T, C> SelectedLiveSession<T, C> {
             }
             proposal::BROADCAST => self.online_proposal_broadcast(activity, user_id, timeout)?,
             proposal::TIMEOUT => {
-                self.online_reset_proposal()?;
+                // PC port addition: the server answers this way too an activity proposed while a
+                // challenge's proposal is open, which is no activity's and stays.
+                if self.online_challenge_vote().is_none() {
+                    self.online_reset_proposal()?;
+                }
                 if entered {
                     self.online.event_log.add(EventText::plain("ID_EVENTLOG_FSA_PROPOSAL_FAILURE_1"));
                     self.online.event_log.add(EventText::plain("ID_EVENTLOG_FSA_PROPOSAL_FAILURE_2"));
@@ -207,14 +255,7 @@ impl<T, C> SelectedLiveSession<T, C> {
     fn online_proposal_broadcast(&mut self, activity: u64, proposer: u64, timeout: u32) -> Result<(), SelectedLiveError> {
         let Some(game) = self.online.game.as_ref() else { return Ok(()) };
         let local = self.online.user_id == Some(proposer);
-        let known = game.players.iter().any(|player| player.user_id == proposer);
-        let proposer_name = if local {
-            self.online.nickname.clone()
-        } else if known {
-            game.name(proposer)
-        } else {
-            "ID_COMMON_UNKNOWN".to_owned()
-        };
+        let proposer_name = self.online_proposer_name(proposer);
         let entered = game.entered;
         let Some(sign_up) = self.online_activity_data(activity, proposer_name.clone()) else {
             trace(format_args!("proposed activity {activity:016x} is not one of the game's location"));
@@ -234,7 +275,7 @@ impl<T, C> SelectedLiveSession<T, C> {
         self.online.activity.proposal = Some(Proposal {
             activity,
             deadline: Instant::now() + Duration::from_millis(u64::from(timeout)),
-            type_title: activities::type_title(sign_up.kind),
+            type_title: sign_up.type_title,
             proposer_name,
             accepting: !local,
             opened: false,
@@ -243,6 +284,65 @@ impl<T, C> SelectedLiveSession<T, C> {
         });
         self.online.activity.log_hidden = true;
         Ok(())
+    }
+
+    /// PC port addition: a challenge is proposed to the game's members (`challenge_proposal`'s
+    /// `BROADCAST`), `challenge` what this console's data has of it. It takes the overlay and FE
+    /// state 67 of an activity's proposal: to the proposer the waiting overlay, to everyone else
+    /// `OnlineFeManager::Exit`, the proposer's name as a central message, the accepting overlay
+    /// and FE state 67's data, which shows the challenge's title over its location's image, its
+    /// type and the type's description. The overlay has no type icon (`SetActivityIcon` loads
+    /// none for a type it does not know), as Skate 3's has none.
+    pub(super) fn online_open_challenge_proposal(&mut self, vote: ChallengeVote, challenge: Option<OnlineChallenge>, proposer: u64, timeout: u32) -> Result<(), SelectedLiveError> {
+        let Some(game) = self.online.game.as_ref() else { return Ok(()) };
+        let local = self.online.user_id == Some(proposer);
+        let proposer_name = self.online_proposer_name(proposer);
+        let entered = game.entered;
+        let (title, image) = challenge.map_or_else(|| ("ID_COMMON_UNKNOWN".to_owned(), "default".to_owned()), |challenge| (challenge.title, challenge.image));
+        let sign_up = SignUpData {
+            activity: vote.challenge_key,
+            title,
+            gamer_tag: proposer_name.clone(),
+            description: catalog::challenge_title(vote.challenge_type).to_owned(),
+            type_title: "#",
+            type_description: catalog::challenge_description(vote.challenge_type),
+            image,
+            vote: Some(vote),
+        };
+        if !local {
+            self.close_online_hub()?;
+        }
+        if entered {
+            let (hal_id, name) = if local { (super::challenge_proposal::PROPOSED, String::new()) } else { (super::challenge_proposal::PROPOSED_BY, proposer_name.clone()) };
+            self.online.hub.central_messages.push(CentralMessage { hal_id: hal_id.to_owned(), colour: 0, args: [name, String::new(), String::new(), String::new()], audio_hook: 0 });
+        }
+        self.online.activity.proposal = Some(Proposal {
+            activity: vote.challenge_key,
+            deadline: Instant::now() + Duration::from_millis(u64::from(timeout)),
+            type_title: sign_up.type_title,
+            proposer_name,
+            accepting: !local,
+            opened: false,
+            overlay: true,
+            sign_up,
+        });
+        self.online.activity.log_hidden = true;
+        Ok(())
+    }
+
+    /// PC port addition: the proposed challenge's vote is over, passed or not. Its overlay and
+    /// an FE state 67 accepting it go and the event log shows again; the hub stays as it is, its
+    /// menus following the game. Whether one was open.
+    pub(super) fn online_end_challenge_proposal(&mut self) -> bool {
+        if self.online_challenge_vote().is_none() {
+            return false;
+        }
+        self.online.activity.proposal = None;
+        self.online.activity.log_hidden = false;
+        if self.online.activity.sign_up.as_ref().is_some_and(|sign_up| sign_up.accepting) {
+            self.online.activity.sign_up = None;
+        }
+        true
     }
 
     /// `ResetFSAProposal(true)` 0x826721c0: the overlay goes, the event log shows again, the hub
@@ -302,12 +402,22 @@ impl<T, C> SelectedLiveSession<T, C> {
             self.online_reset_overlay();
             self.online.activity.sign_up = None;
         }
+        // PC port addition: the server tells every voter how a proposed challenge ended; one
+        // still here a while past its time goes by itself, so that another can be proposed.
+        let stale = self.online.activity.proposal.as_ref().is_some_and(|proposal| proposal.sign_up.vote.is_some() && now >= proposal.deadline + CHALLENGE_VOTE_GRACE);
+        if stale {
+            trace(format_args!("the proposed challenge ended unheard"));
+            self.online_end_challenge_proposal();
+        }
     }
 
     /// FE state 67's `ReceiveInput` (0x826a5648), after popup 51's OK:
     /// - proposing, A runs `GoToStartFreeskateActivity`; B returns to the hub;
     /// - accepting, A sends the acceptance and, in time, the overlay waits for the others; B in
     ///   time shows the accepting overlay again; past the time either resets the overlay.
+    ///
+    /// PC port addition: a proposed challenge's B, in time, declines it (`ID_COMMON_DECLINE`, as
+    /// Skate 3's sign-up reads), and the overlay waits for the others as after A: a vote stands.
     pub(super) fn update_online_activity_signup(&mut self, input: PauseMenuInput) -> Result<(), SelectedLiveError> {
         let Some(sign_up) = self.online.activity.sign_up.as_mut() else { return Ok(()) };
         if sign_up.popup {
@@ -321,13 +431,18 @@ impl<T, C> SelectedLiveSession<T, C> {
             return Ok(());
         }
         let expired = sign_up.deadline.is_some_and(|deadline| Instant::now() >= deadline);
-        let (accepting, activity) = (sign_up.accepting, sign_up.data.activity);
+        let (accepting, activity, vote) = (sign_up.accepting, sign_up.data.activity, sign_up.data.vote);
         if input.select {
             if !accepting {
                 return self.online_start_activity(activity);
             }
-            trace(format_args!("accepting activity {activity:016x}"));
-            self.online.send(ClientMessage::GameProposal { kind: proposal::ACCEPT, activity });
+            match vote {
+                Some(vote) => self.online_send_challenge_vote(true, vote),
+                None => {
+                    trace(format_args!("accepting activity {activity:016x}"));
+                    self.online.send(ClientMessage::GameProposal { kind: proposal::ACCEPT, activity });
+                }
+            }
             self.online.activity.sign_up = None;
             if expired {
                 self.online_reset_overlay();
@@ -349,6 +464,12 @@ impl<T, C> SelectedLiveSession<T, C> {
             self.online.activity.sign_up = None;
             if expired {
                 self.online_reset_overlay();
+            } else if let Some(vote) = vote {
+                self.online_send_challenge_vote(false, vote);
+                if let Some(proposal) = self.online.activity.proposal.as_mut() {
+                    proposal.accepting = false;
+                    self.online.activity.log_hidden = true;
+                }
             } else if let Some(proposal) = self.online.activity.proposal.as_mut() {
                 proposal.opened = false;
                 self.online.activity.log_hidden = true;
@@ -388,6 +509,9 @@ impl<T, C> SelectedLiveSession<T, C> {
     /// `FreeskateActivityOverlayHUD::UpdateInput` 0x826bf050: D-pad up on the accepting overlay
     /// opens FE state 67 to accept the proposal (`OnlineFeManager::Swap(67)`), the overlay hiding
     /// until it closes. The HUD input left over.
+    ///
+    /// PC port addition: a proposed challenge this console lacks is not one it can accept, and
+    /// D-pad up says so in its place (`online_challenge_lacked`), as Skate 3's accept does.
     pub(in super::super) fn online_activity_input(&mut self, mut dpad: [bool; 5]) -> [bool; 5] {
         if !dpad[0] || self.online_activity_overlay().is_none() {
             return dpad;
@@ -396,10 +520,14 @@ impl<T, C> SelectedLiveSession<T, C> {
         if proposal.opened || !proposal.accepting {
             return dpad;
         }
+        dpad[0] = false;
+        if proposal.sign_up.vote.is_some_and(|vote| !vote.known) {
+            self.online_challenge_lacked();
+            return dpad;
+        }
         proposal.opened = true;
         trace(format_args!("activity {:016x} sign-up opens to accept", proposal.activity));
         self.online.activity.sign_up = Some(SignUp { data: proposal.sign_up.clone(), accepting: true, deadline: Some(proposal.deadline), ready: false, popup: false });
-        dpad[0] = false;
         dpad
     }
 
@@ -420,6 +548,7 @@ impl<T, C> SelectedLiveSession<T, C> {
             proposer: proposal.proposer_name.clone(),
             seconds: seconds_left(proposal.deadline, Instant::now()),
             accepting: proposal.accepting,
+            title: proposal.sign_up.vote.map(|_| activities::CHALLENGE_PROPOSED),
         })
     }
 
@@ -432,10 +561,11 @@ impl<T, C> SelectedLiveSession<T, C> {
             title: data.title.clone(),
             description: data.description.clone(),
             gamer_tag: data.gamer_tag.clone(),
-            type_description: activities::type_description(data.kind),
+            type_description: data.type_description,
             image: data.image.clone(),
             accepting: sign_up.accepting,
             seconds: sign_up.deadline.map_or(0, |deadline| seconds_left(deadline, Instant::now())),
+            decline: sign_up.accepting && data.vote.is_some(),
         })
     }
 
@@ -467,6 +597,7 @@ impl<T, C> SelectedLiveSession<T, C> {
         let index = parts.next().and_then(|index| index.parse::<usize>().ok()).unwrap_or(0);
         if let Some(proposal) = self.online.activity.proposal.as_mut()
             && proposal.accepting
+            && proposal.sign_up.vote.is_none()
         {
             let activity = proposal.activity;
             proposal.accepting = false;

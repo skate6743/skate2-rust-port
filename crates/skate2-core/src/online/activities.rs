@@ -31,7 +31,14 @@ pub struct OverlayView {
     pub seconds: u64,
     /// `mCurrentMode == eFreeskateActivityModes_Accepting`: D-pad up opens the sign-up.
     pub accepting: bool,
+    /// PC port addition: the title of a proposed challenge's overlay ([`CHALLENGE_PROPOSED`]),
+    /// in place of the movie's own `Activity Proposed!`; none for an activity's.
+    pub title: Option<&'static str>,
 }
+
+/// PC port addition: what the overlay of a proposed challenge is titled, Skate 3's
+/// `ID_ONLINE_OVERLAY_CHALLENGE_PROPOSED` in English.
+pub const CHALLENGE_PROPOSED: &str = "Challenge Proposed!";
 
 /// FE state 67's data as screen 108's `challenge_info` reads it (`GameCmdTranslator`'s
 /// `Online_Signup_GetData` 0x82622680, `GetCurrentTime` 0x82622700 and `GetCurrentMode`
@@ -50,6 +57,9 @@ pub struct SignUpView {
     pub accepting: bool,
     /// `GetTime`: the whole seconds left.
     pub seconds: u64,
+    /// PC port addition: a proposed challenge's sign-up, whose B declines the proposal
+    /// (`ID_COMMON_DECLINE`) where an activity's leaves the screen (`ID_COMMON_CANCEL`).
+    pub decline: bool,
 }
 
 /// `Sk8::Challenge::eFreeskateType`.

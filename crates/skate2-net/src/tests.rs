@@ -4,8 +4,8 @@ use crate::client::{ClientCore, ClientEvent, Disconnect};
 use crate::crypto::{Build, Handshake, Session};
 use crate::frames::{HEADER_WORDS, INTERVAL, NetFrame};
 use crate::protocol::{
-    ClientMessage, FactsNotes, GameAttributes, GameResult, LobbyInfo, MAX_PLAYERS, Phase, PlayNow, PlayNowMode, ServerMessage, challenge, leave, option,
-    play_now, proposal, refuse, request, reset,
+    ClientMessage, FactsNotes, GameAttributes, GameResult, LobbyInfo, MAX_PLAYERS, Phase, PlayNow, PlayNowMode, ServerMessage, challenge, challenge_proposal,
+    leave, option, play_now, proposal, refuse, request, reset,
 };
 use crate::hardware::{self, HardwareId};
 use crate::moderation::{BanList, HardwareBans};
@@ -2907,6 +2907,526 @@ fn an_accepted_activity_waits_a_little_for_a_member_on_its_way_in() {
     let participants = activity_reset(&net.messages(host), reset::LOAD_CHALLENGE).expect("then starts without it");
     assert_eq!(participants.len(), 2);
     assert!(proposals(&net.messages(late)).iter().any(|&(kind, ..)| kind == proposal::MISSED), "the joiner missed it");
+}
+
+/// A challenge the tests' games are not at.
+const PROPOSED: u64 = 0x5150;
+
+fn propose(challenge_key: u64) -> ClientMessage {
+    ClientMessage::ChallengeProposal { kind: challenge_proposal::PROPOSE, id: 0, challenge_type: challenge::SKATE, challenge_key }
+}
+
+/// `ACCEPT` or `DECLINE` of the proposal `id` names, or `READY`.
+fn vote(kind: u8, id: u32) -> ClientMessage {
+    ClientMessage::ChallengeProposal { kind, id, challenge_type: 0, challenge_key: 0 }
+}
+
+fn allow_proposals(on: bool) -> ClientMessage {
+    ClientMessage::GameRequest { request: request::SET_CHALLENGE_OPTION, value: u64::from(option::PROPOSALS) | u64::from(on) << 8 }
+}
+
+fn allowed_heard(messages: &[ServerMessage]) -> Vec<u32> {
+    messages
+        .iter()
+        .filter_map(|message| match message {
+            ServerMessage::ChallengeOption { option: option::PROPOSALS, value } => Some(*value),
+            _ => None,
+        })
+        .collect()
+}
+
+/// What a client heard of challenge proposals: each message's type, proposal, member and value.
+fn challenge_proposals(messages: &[ServerMessage]) -> Vec<(u8, u32, u64, u32)> {
+    messages
+        .iter()
+        .filter_map(|message| match *message {
+            ServerMessage::ChallengeProposal { kind, id, user_id, value, .. } => Some((kind, id, user_id, value)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The proposal a client heard broadcast.
+fn broadcast_id(messages: &[ServerMessage]) -> Option<u32> {
+    challenge_proposals(messages).into_iter().find(|&(kind, ..)| kind == challenge_proposal::BROADCAST).map(|(_, id, ..)| id)
+}
+
+/// Why the proposals a client made were refused.
+fn refusals(messages: &[ServerMessage]) -> Vec<u8> {
+    challenge_proposals(messages)
+        .into_iter()
+        .filter(|&(kind, ..)| kind == challenge_proposal::REFUSED)
+        .map(|(.., value)| u8::try_from(value).expect("a refusal's reason"))
+        .collect()
+}
+
+fn changes(messages: &[ServerMessage]) -> Vec<(u8, u64)> {
+    messages
+        .iter()
+        .filter_map(|message| match *message {
+            ServerMessage::GameChange { challenge_type, challenge_key, .. } => Some((challenge_type, challenge_key)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Signs every name in and puts them in one S.K.A.T.E. game, the first its host, each in the
+/// game's world. Every game but those of `old` (by index) says it takes challenge proposals.
+fn proposal_lobby(net: &mut Net, names: &[&str], old: &[usize]) -> Vec<(usize, u64)> {
+    let players = lobby_with_ids(net, names, challenge::SKATE);
+    for (index, &(client, _)) in players.iter().enumerate() {
+        enter(net, client);
+        if !old.contains(&index) {
+            net.send(client, &vote(challenge_proposal::READY, 0));
+        }
+    }
+    net.run(100);
+    for &(client, _) in &players {
+        net.events(client);
+    }
+    players
+}
+
+/// Whether the host allows proposals is the game's: every member hears it as it joins, on from
+/// the game's making, and each change once, in any phase.
+#[test]
+fn every_member_hears_whether_the_host_allows_proposals() {
+    let mut net = Net::new();
+    let host = net.add("Host");
+    net.run(100);
+    net.send(host, &play(PlayNowMode::Custom, true, None));
+    net.run(100);
+    let heard = net.messages(host);
+    let joined = heard.iter().position(|message| matches!(message, ServerMessage::GameJoined { .. })).expect("the host's game");
+    assert_eq!(allowed_heard(&heard[joined..]), [1], "on from the game's making");
+    let guest = net.add("Guest");
+    net.run(100);
+    net.send(guest, &play(PlayNowMode::Custom, false, None));
+    net.run(100);
+    assert_eq!(allowed_heard(&net.messages(guest)), [1]);
+    net.send(host, &allow_proposals(false));
+    net.send(host, &allow_proposals(false));
+    net.run(100);
+    assert_eq!(allowed_heard(&net.messages(host)), [0]);
+    assert_eq!(allowed_heard(&net.messages(guest)), [0]);
+    let late = net.add("Late");
+    net.run(100);
+    net.send(late, &play(PlayNowMode::Custom, false, None));
+    net.run(100);
+    assert_eq!(allowed_heard(&net.messages(late)), [0], "a later joiner hears it off");
+    challenge(&mut net, &[host, guest, late]);
+    net.send(host, &allow_proposals(true));
+    net.run(100);
+    assert_eq!(allowed_heard(&net.messages(guest)), [1], "while the challenge plays");
+}
+
+/// A challenge proposed in a game of three: every member hears it with its proposer and the time
+/// left, the proposer has accepted, and the first other member to accept makes it more than
+/// half: the game changes as by its host's change.
+#[test]
+fn a_proposal_more_than_half_of_the_members_accept_changes_the_game() {
+    let mut net = Net::new();
+    let players = proposal_lobby(&mut net, &["Host", "Guest", "Third"], &[]);
+    let (host, guest, third) = (players[0].0, players[1].0, players[2].0);
+    net.send(guest, &propose(PROPOSED));
+    net.run(100);
+    let mut id = None;
+    for &(client, _) in &players {
+        let heard = net.messages(client);
+        let (_, proposal, proposer, left) =
+            challenge_proposals(&heard).into_iter().find(|&(kind, ..)| kind == challenge_proposal::BROADCAST).expect("every member hears the proposal");
+        assert_eq!(proposer, players[1].1, "with its proposer");
+        assert!(left > 9_000 && left <= 10_000, "and the ten seconds to vote: {left}");
+        assert!(changes(&heard).is_empty(), "one of three is not more than half");
+        id = Some(proposal);
+    }
+    let id = id.expect("a proposal");
+    net.send(third, &vote(challenge_proposal::ACCEPT, id));
+    net.run(100);
+    for &(client, _) in &players {
+        let heard = net.messages(client);
+        assert!(challenge_proposals(&heard).contains(&(challenge_proposal::ACCEPT, id, players[2].1, 0)), "every member hears who accepted");
+        assert_eq!(changes(&heard), [(challenge::SKATE, PROPOSED)], "two of three: the game changes");
+    }
+    // The proposal is over: the host's accept is about nothing.
+    net.send(host, &vote(challenge_proposal::ACCEPT, id));
+    net.run(2_100);
+    let heard = net.messages(host);
+    assert!(challenge_proposals(&heard).is_empty());
+    assert!(heard.iter().any(|message| matches!(message, ServerMessage::GameAttributes(attributes) if attributes.challenge_key == PROPOSED)), "the game is at the proposed challenge");
+}
+
+/// In a game of two the other member has to accept: alone, the proposer is half. Unaccepted, the
+/// proposal ends when its ten seconds are up, and the next can then be made.
+#[test]
+fn in_a_game_of_two_the_other_member_has_to_accept() {
+    let mut net = Net::new();
+    let players = proposal_lobby(&mut net, &["Host", "Guest"], &[]);
+    let (host, guest) = (players[0].0, players[1].0);
+    net.send(guest, &propose(PROPOSED));
+    net.run(9_800);
+    let heard = net.messages(host);
+    let id = broadcast_id(&heard).expect("the host hears the proposal");
+    assert!(!challenge_proposals(&heard).iter().any(|&(kind, ..)| kind == challenge_proposal::TIMEOUT), "still open");
+    net.run(300);
+    for &(client, _) in &players {
+        let heard = net.messages(client);
+        assert!(challenge_proposals(&heard).contains(&(challenge_proposal::TIMEOUT, id, 0, 0)), "it ends unpassed");
+        assert!(changes(&heard).is_empty());
+    }
+    // An accept of the proposal that ended counts for nothing, nor for the next one.
+    net.send(host, &vote(challenge_proposal::ACCEPT, id));
+    net.send(host, &propose(PROPOSED));
+    net.run(100);
+    let next = broadcast_id(&net.messages(guest)).expect("the host's own proposal");
+    assert_ne!(next, id);
+    assert!(changes(&net.messages(host)).is_empty(), "the proposer alone is half of two");
+    net.send(guest, &vote(challenge_proposal::ACCEPT, next));
+    net.run(100);
+    assert_eq!(changes(&net.messages(host)), [(challenge::SKATE, PROPOSED)], "both accepted");
+}
+
+/// Of four members three have to accept. A member who declines is heard by every voter, a vote
+/// stands, and once too few are left to make it more than half the proposal ends at once.
+#[test]
+fn four_members_need_three_and_declines_end_a_proposal_early() {
+    let mut net = Net::new();
+    let players = proposal_lobby(&mut net, &["Host", "Guest", "Third", "Fourth"], &[]);
+    let clients: Vec<usize> = players.iter().map(|&(client, _)| client).collect();
+    net.send(clients[1], &propose(PROPOSED));
+    net.run(100);
+    let id = broadcast_id(&net.messages(clients[0])).expect("proposed");
+    net.send(clients[2], &vote(challenge_proposal::ACCEPT, id));
+    net.run(100);
+    assert!(changes(&net.messages(clients[0])).is_empty(), "two of four are not more than half");
+    net.send(clients[3], &vote(challenge_proposal::ACCEPT, id));
+    net.run(100);
+    assert_eq!(changes(&net.messages(clients[0])), [(challenge::SKATE, PROPOSED)], "three of four are");
+
+    let mut net = Net::new();
+    let players = proposal_lobby(&mut net, &["Host", "Guest", "Third", "Fourth"], &[]);
+    let clients: Vec<usize> = players.iter().map(|&(client, _)| client).collect();
+    net.send(clients[1], &propose(PROPOSED));
+    net.run(100);
+    let id = broadcast_id(&net.messages(clients[3])).expect("proposed");
+    net.send(clients[0], &vote(challenge_proposal::DECLINE, id));
+    net.run(100);
+    let heard = challenge_proposals(&net.messages(clients[3]));
+    assert_eq!(heard, [(challenge_proposal::DECLINE, id, players[0].1, 0)], "every voter hears who declined; two could still accept");
+    net.send(clients[0], &vote(challenge_proposal::ACCEPT, id));
+    net.send(clients[2], &vote(challenge_proposal::DECLINE, id));
+    net.run(100);
+    let heard = net.messages(clients[3]);
+    assert_eq!(
+        challenge_proposals(&heard),
+        [(challenge_proposal::DECLINE, id, players[2].1, 0), (challenge_proposal::TIMEOUT, id, 0, 0)],
+        "the host's decline stands, and the one voter left cannot make three"
+    );
+    assert!(changes(&heard).is_empty());
+}
+
+/// One challenge is proposed at a time: a second is refused, its proposer hearing so.
+#[test]
+fn one_challenge_is_proposed_at_a_time() {
+    use challenge_proposal::refusal;
+    let mut net = Net::new();
+    let players = proposal_lobby(&mut net, &["Host", "Guest", "Third"], &[]);
+    let (host, guest, third) = (players[0].0, players[1].0, players[2].0);
+    net.send(guest, &propose(0));
+    net.run(100);
+    assert_eq!(refusals(&net.messages(guest)), [refusal::INVALID], "a proposal of no challenge");
+    net.send(guest, &propose(PROPOSED));
+    net.send(third, &propose(0x77));
+    net.run(100);
+    assert_eq!(refusals(&net.messages(third)), [refusal::BUSY]);
+    assert_eq!(challenge_proposals(&net.messages(host)).len(), 1, "the first alone is proposed");
+}
+
+/// No challenge is proposed while the game is about to change, of where the game is, nor out of
+/// lobby skate.
+#[test]
+fn no_proposal_while_the_game_changes_or_plays() {
+    use challenge_proposal::refusal;
+    let mut net = Net::new();
+    let players = proposal_lobby(&mut net, &["Host", "Guest"], &[]);
+    let (host, guest) = (players[0].0, players[1].0);
+    net.send(host, &ClientMessage::RequestChange { challenge_type: challenge::SKATE, challenge_key: 0x99 });
+    net.send(guest, &propose(PROPOSED));
+    net.run(100);
+    assert_eq!(refusals(&net.messages(guest)), [refusal::MOVING]);
+    net.run(2_100);
+    net.send(guest, &propose(0x99));
+    net.run(100);
+    assert_eq!(refusals(&net.messages(guest)), [refusal::ALREADY_THERE]);
+    net.send(host, &ClientMessage::GameRequest { request: request::START_GAME, value: 0 });
+    net.run(100);
+    net.send(guest, &propose(PROPOSED));
+    net.run(100);
+    assert_eq!(refusals(&net.messages(guest)), [refusal::IN_CHALLENGE], "as the challenge loads");
+    for &(client, _) in &players {
+        net.send(client, &ClientMessage::ChallengeLoaded);
+    }
+    net.run(100);
+    net.send(guest, &propose(PROPOSED));
+    net.run(100);
+    assert_eq!(refusals(&net.messages(guest)), [refusal::IN_CHALLENGE], "and as it plays");
+}
+
+/// A member's next proposal waits twenty seconds from its last, so that another member gets a
+/// turn; another member's does not wait.
+#[test]
+fn a_member_s_next_proposal_waits_for_the_others() {
+    use challenge_proposal::refusal;
+    let mut net = Net::new();
+    let players = proposal_lobby(&mut net, &["Host", "Guest", "Third"], &[]);
+    let (host, guest, third) = (players[0].0, players[1].0, players[2].0);
+    net.send(guest, &propose(PROPOSED));
+    net.run(100);
+    let id = broadcast_id(&net.messages(guest)).expect("proposed");
+    net.send(host, &vote(challenge_proposal::DECLINE, id));
+    net.send(third, &vote(challenge_proposal::DECLINE, id));
+    net.run(100);
+    assert!(challenge_proposals(&net.messages(guest)).contains(&(challenge_proposal::TIMEOUT, id, 0, 0)), "declined by both");
+    net.send(guest, &propose(0x77));
+    net.run(100);
+    assert_eq!(refusals(&net.messages(guest)), [refusal::TOO_SOON]);
+    net.send(third, &propose(0x77));
+    net.run(100);
+    assert!(broadcast_id(&net.messages(guest)).is_some(), "another member's turn");
+    net.run(20_000);
+    net.messages(guest);
+    net.send(guest, &propose(0x88));
+    net.run(100);
+    assert!(broadcast_id(&net.messages(guest)).is_some(), "twenty seconds on");
+}
+
+/// A member whose skater is not yet in the game's world is a voter, but proposes nothing.
+#[test]
+fn a_member_on_its_way_in_votes_but_does_not_propose() {
+    use challenge_proposal::refusal;
+    let mut net = Net::new();
+    let players = lobby_with_ids(&mut net, &["Host", "Guest", "Third"], challenge::SKATE);
+    let (host, guest, third) = (players[0].0, players[1].0, players[2].0);
+    for client in [host, guest] {
+        enter(&mut net, client);
+    }
+    for &(client, _) in &players {
+        net.send(client, &vote(challenge_proposal::READY, 0));
+    }
+    net.run(100);
+    for &(client, _) in &players {
+        net.events(client);
+    }
+    net.send(third, &propose(PROPOSED));
+    net.run(100);
+    assert_eq!(refusals(&net.messages(third)), [refusal::INVALID]);
+    net.send(guest, &propose(PROPOSED));
+    net.run(100);
+    let id = broadcast_id(&net.messages(third)).expect("a member, so a voter");
+    net.send(third, &vote(challenge_proposal::ACCEPT, id));
+    net.run(100);
+    assert_eq!(changes(&net.messages(host)), [(challenge::SKATE, PROPOSED)]);
+}
+
+/// A game that never said it takes challenge proposals (an older build) is sent none of their
+/// messages, which it could not decode. It still counts among the voters: with one of two
+/// members such, no proposal could pass and none is taken; with one of three, the other two
+/// pass theirs, and the older game changes with them.
+#[test]
+fn a_game_that_takes_no_proposals_hears_none_and_still_counts() {
+    use challenge_proposal::refusal;
+    let mut net = Net::new();
+    let players = proposal_lobby(&mut net, &["Host", "Guest"], &[0]);
+    let (old, guest) = (players[0].0, players[1].0);
+    net.send(guest, &propose(PROPOSED));
+    net.run(100);
+    assert_eq!(refusals(&net.messages(guest)), [refusal::TOO_FEW_VOTERS], "the one who could accept is half");
+    assert!(challenge_proposals(&net.messages(old)).is_empty());
+
+    let mut net = Net::new();
+    let players = proposal_lobby(&mut net, &["Host", "Guest", "Third"], &[0]);
+    let (old, guest, third) = (players[0].0, players[1].0, players[2].0);
+    net.send(guest, &propose(PROPOSED));
+    net.run(100);
+    let id = broadcast_id(&net.messages(third)).expect("proposed to the games that take proposals");
+    net.send(third, &vote(challenge_proposal::ACCEPT, id));
+    net.run(100);
+    let heard = net.messages(old);
+    assert!(challenge_proposals(&heard).is_empty(), "nothing an older game cannot decode");
+    assert_eq!(changes(&heard), [(challenge::SKATE, PROPOSED)], "it changes with the game");
+}
+
+/// The host's own change of challenge, its start of the challenge and its turning proposals off
+/// each end the open proposal as overridden.
+#[test]
+fn the_host_overrides_a_proposal() {
+    use challenge_proposal::refusal;
+    let overridden = |heard: &[ServerMessage], id: u32| challenge_proposals(heard).contains(&(challenge_proposal::OVERRIDDEN, id, 0, 0));
+    let mut net = Net::new();
+    let players = proposal_lobby(&mut net, &["Host", "Guest", "Third"], &[]);
+    let (host, guest, third) = (players[0].0, players[1].0, players[2].0);
+    net.send(guest, &propose(PROPOSED));
+    net.run(100);
+    let id = broadcast_id(&net.messages(third)).expect("proposed");
+    net.send(host, &ClientMessage::RequestChange { challenge_type: challenge::SKATE, challenge_key: 0x99 });
+    net.run(100);
+    let heard = net.messages(third);
+    assert!(overridden(&heard, id));
+    assert_eq!(changes(&heard), [(challenge::SKATE, 0x99)], "the host's challenge, not the proposed one");
+    net.send(third, &vote(challenge_proposal::ACCEPT, id));
+    net.run(2_100);
+    assert!(changes(&net.messages(third)).is_empty(), "an accept after it changes nothing");
+
+    let mut net = Net::new();
+    let players = proposal_lobby(&mut net, &["Host", "Guest", "Third"], &[]);
+    let (host, guest, third) = (players[0].0, players[1].0, players[2].0);
+    net.send(guest, &propose(PROPOSED));
+    net.run(100);
+    let id = broadcast_id(&net.messages(third)).expect("proposed");
+    net.send(host, &ClientMessage::GameRequest { request: request::START_GAME, value: 0 });
+    net.run(100);
+    let heard = net.messages(third);
+    assert!(overridden(&heard, id));
+    let ended = heard.iter().position(|message| matches!(message, ServerMessage::ChallengeProposal { .. })).expect("overridden");
+    let load = heard.iter().position(|message| matches!(message, ServerMessage::GameReset { kind: reset::LOAD_CHALLENGE, .. })).expect("the challenge loads");
+    assert!(ended < load, "before the challenge loads");
+
+    let mut net = Net::new();
+    let players = proposal_lobby(&mut net, &["Host", "Guest", "Third"], &[]);
+    let (host, guest, third) = (players[0].0, players[1].0, players[2].0);
+    net.send(guest, &propose(PROPOSED));
+    net.run(100);
+    let id = broadcast_id(&net.messages(third)).expect("proposed");
+    net.send(host, &allow_proposals(false));
+    net.run(100);
+    let heard = net.messages(third);
+    assert!(overridden(&heard, id));
+    assert_eq!(allowed_heard(&heard), [0]);
+    net.send(third, &propose(0x88));
+    net.run(100);
+    assert_eq!(refusals(&net.messages(third)), [refusal::DISABLED]);
+}
+
+/// The voters who leave the game no longer count: two of four accepting are two of three once
+/// another has left, and the game changes. A proposal whose proposer leaves ends.
+#[test]
+fn the_voters_who_leave_no_longer_count() {
+    let mut net = Net::new();
+    let players = proposal_lobby(&mut net, &["Host", "Guest", "Third", "Fourth"], &[]);
+    let clients: Vec<usize> = players.iter().map(|&(client, _)| client).collect();
+    net.send(clients[1], &propose(PROPOSED));
+    net.run(100);
+    let id = broadcast_id(&net.messages(clients[0])).expect("proposed");
+    net.send(clients[2], &vote(challenge_proposal::ACCEPT, id));
+    net.run(100);
+    assert!(changes(&net.messages(clients[0])).is_empty(), "two of four");
+    net.send(clients[3], &ClientMessage::LeaveGame);
+    net.run(100);
+    assert_eq!(changes(&net.messages(clients[0])), [(challenge::SKATE, PROPOSED)], "two of the three still there");
+
+    let mut net = Net::new();
+    let players = proposal_lobby(&mut net, &["Host", "Guest", "Third"], &[]);
+    let (guest, third) = (players[1].0, players[2].0);
+    net.send(guest, &propose(PROPOSED));
+    net.run(100);
+    let id = broadcast_id(&net.messages(third)).expect("proposed");
+    net.send(guest, &ClientMessage::LeaveGame);
+    net.run(100);
+    let heard = net.messages(third);
+    assert!(challenge_proposals(&heard).contains(&(challenge_proposal::TIMEOUT, id, 0, 0)), "it ends with its proposer gone");
+    assert!(changes(&heard).is_empty());
+}
+
+/// A game without the proposed challenge cannot accept it, and where no more than half of the
+/// members have it, it is not proposed at all; nor does a game propose a challenge it lacks.
+#[test]
+fn a_game_without_the_challenge_cannot_accept_it() {
+    use challenge_proposal::refusal;
+    let mut net = Net::new();
+    let players = proposal_lobby(&mut net, &["Host", "Guest", "Third"], &[]);
+    let (host, guest) = (players[0].0, players[1].0);
+    net.send(host, &ClientMessage::Content(vec![0xabc]));
+    net.run(100);
+    net.send(guest, &propose(PROPOSED));
+    net.run(100);
+    let id = broadcast_id(&net.messages(host)).expect("two of three could accept it");
+    net.send(host, &vote(challenge_proposal::ACCEPT, id));
+    net.run(100);
+    let heard = net.messages(guest);
+    assert!(challenge_proposals(&heard).iter().all(|&(kind, ..)| kind == challenge_proposal::BROADCAST), "the accept of a game without it counts for nothing");
+    assert!(changes(&heard).is_empty());
+
+    let mut net = Net::new();
+    let players = proposal_lobby(&mut net, &["Host", "Guest", "Third"], &[]);
+    let (host, guest, third) = (players[0].0, players[1].0, players[2].0);
+    net.send(host, &ClientMessage::Content(vec![0xabc]));
+    net.send(third, &ClientMessage::Content(vec![0xabc]));
+    net.run(100);
+    net.send(guest, &propose(PROPOSED));
+    net.run(100);
+    assert_eq!(refusals(&net.messages(guest)), [refusal::TOO_FEW_VOTERS]);
+    net.send(host, &propose(PROPOSED));
+    net.run(100);
+    assert_eq!(refusals(&net.messages(host)), [refusal::INVALID]);
+}
+
+/// Only the members at the proposal vote on it. A member who joins during the vote hears nothing
+/// of it, and its accept counts for nothing. A voter whose game says only then that it takes
+/// proposals hears the open one with the time left, and votes.
+#[test]
+fn only_the_members_at_the_proposal_vote_on_it() {
+    let mut net = Net::new();
+    let players = proposal_lobby(&mut net, &["Host", "Guest", "Third"], &[2]);
+    let (host, guest, third) = (players[0].0, players[1].0, players[2].0);
+    net.send(guest, &propose(PROPOSED));
+    net.run(100);
+    let id = broadcast_id(&net.messages(host)).expect("proposed");
+    assert!(challenge_proposals(&net.messages(third)).is_empty(), "its game has not said it takes proposals");
+    let late = net.add("Late");
+    net.run(100);
+    net.send(late, &play(PlayNowMode::Custom, false, None));
+    net.run(100);
+    net.send(late, &vote(challenge_proposal::READY, 0));
+    net.send(late, &vote(challenge_proposal::ACCEPT, id));
+    net.run(100);
+    assert!(challenge_proposals(&net.messages(late)).is_empty(), "the joiner is no voter");
+    assert!(changes(&net.messages(host)).is_empty(), "nor does its accept count");
+    net.send(third, &vote(challenge_proposal::READY, 0));
+    net.run(100);
+    let heard = challenge_proposals(&net.messages(third));
+    let &(_, _, proposer, left) = heard.iter().find(|&&(kind, proposal, ..)| kind == challenge_proposal::BROADCAST && proposal == id).expect("the open proposal");
+    assert_eq!(proposer, players[1].1);
+    assert!(left < 10_000, "with the time left: {left}");
+    net.send(third, &vote(challenge_proposal::ACCEPT, id));
+    net.run(100);
+    assert_eq!(changes(&net.messages(host)), [(challenge::SKATE, PROPOSED)], "two of the three voters");
+}
+
+/// A proposed challenge and a proposed freeskate activity are never open together.
+#[test]
+fn a_challenge_and_an_activity_are_not_proposed_together() {
+    use challenge_proposal::refusal;
+    let location = |challenge_key| ClientMessage::ChallengeProposal { kind: challenge_proposal::PROPOSE, id: 0, challenge_type: challenge::ONLINE_FREE_SKATE, challenge_key };
+    let mut net = Net::new();
+    let clients = free_skate_lobby(&mut net, &["Host", "Guest"]);
+    let (host, guest) = (clients[0], clients[1]);
+    for &client in &clients {
+        net.send(client, &vote(challenge_proposal::READY, 0));
+    }
+    net.send(guest, &location(0x99));
+    net.run(100);
+    assert!(broadcast_id(&net.messages(host)).is_some(), "a location is proposed as a challenge is");
+    net.send(host, &ClientMessage::GameProposal { kind: proposal::PROPOSE, activity: ACTIVITY });
+    net.run(100);
+    assert_eq!(proposals(&net.messages(host)), vec![(proposal::TIMEOUT, ACTIVITY, 0)], "no activity during the vote");
+    net.run(10_000);
+    net.messages(host);
+    net.send(host, &ClientMessage::GameProposal { kind: proposal::PROPOSE, activity: ACTIVITY });
+    net.run(100);
+    assert!(proposals(&net.messages(guest)).iter().any(|&(kind, ..)| kind == proposal::BROADCAST));
+    net.send(host, &location(0x99));
+    net.run(100);
+    assert_eq!(refusals(&net.messages(host)), [refusal::BUSY], "no challenge while an activity is proposed");
 }
 
 mod items;

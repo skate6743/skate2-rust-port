@@ -118,6 +118,18 @@ group 17's, which TU3 moved from the board to the ragdoll.
 - **Vault layouts**: the shared Skate 2 code reads Skate 3 vault values at Skate 2 layout offsets
   on purpose (`ScoringAttributes`, `skate3_catalog`; Hall of Meat by field hash). Changing an
   offset to its TU3 value reads a different field. New Skate 3-only fields are read by key.
+- **Skate 3-only tricks**: a scorable only Skate 3 has (a darkcatch, an underflip) gets the id
+  "Skate 2's scorable count + its TU3 id", and its trick the index "Skate 2's trick count + its
+  TU3 id" (`TrickDatabase::lookup`, `skate3_catalog::only`). Both come from TU3's catalog alone,
+  so every console numbers them alike, with or without linked Skate 3 data. The challenge system
+  must use the same index, because the trick a script sets is matched by a skater's scoring:
+  `Trick.GetTrickIndexFromScorableID`, `Trick.GetTrickName` and the S.K.A.T.E. HUD
+  (`challenge/skate.rs`, `skate3_only_index`). The HUD's name and gesture are the trick's Skate 3
+  record's, as TU3's `ABDHUDData::SetTrickRefresh` (0x8266ab18) reads them: `mTrickNameHal`, and
+  the first `TrickButtonInputs` gesture named by TU3's `gFETrickGuideGestures` (0x830273c8),
+  whose order is not Skate 2's. Until 2026-12-21 the challenge system looked only in Skate 2's
+  `scoring_trick` collections: a Skate 3-only trick set in S.K.A.T.E. had index -1, so the HUD
+  showed its spin without a name and no copy could match it.
 - **Mirrored stance**: on board with a mirrored stance the effective root negates X and Z
   (`FrameOutput::effective_root_transform`); markers and checkpoints go through the same Actor
   teleport (0x825926f8, no adjust) in TU3.

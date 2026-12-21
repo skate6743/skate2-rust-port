@@ -16,7 +16,7 @@ use crate::panel;
 use crate::protocol::{
     ClientMessage, GameAttributes, GameResult, IDLE_INACTIVITY, INACTIVITY, LobbyInfo, MAX_LOBBIES, MAX_PLAYERS, Phase, PlayNow, PlayNowMode, PlayerInfo,
     PlayerStats,
-    ServerMessage, challenge, leave, lobby_code, option, play_now, proposal, refuse, request, reset, timer, valid_chat, valid_nickname,
+    ServerMessage, challenge, challenge_proposal, leave, lobby_code, option, play_now, proposal, refuse, request, reset, timer, valid_chat, valid_nickname,
 };
 use crate::stats;
 use crate::transport::{self, Endpoint, PROTOCOL_VERSION, kind, read_header};
@@ -71,6 +71,10 @@ const PROPOSAL_TIME: Duration = Duration::from_secs(15);
 /// How long an accepted activity waits for the members still on their way into the game's world
 /// (who joined during the proposal), so that it starts with them.
 const ARRIVAL_WAIT: Duration = Duration::from_secs(5);
+/// How long the members a challenge is proposed to have to vote on it, and how long after a
+/// member's challenge proposal the server takes its next (PC port additions).
+const CHALLENGE_PROPOSAL_TIME: Duration = challenge_proposal::TIME;
+const CHALLENGE_PROPOSAL_SPACING: Duration = challenge_proposal::SPACING;
 /// The chat flood limit: the lines a member's chat may relay in any `CHAT_WINDOW`; more are
 /// dropped.
 const CHAT_LINES: usize = 5;
@@ -225,6 +229,10 @@ struct Connection {
     /// Its connect asked for the custom items extension, which only a Skate 3 Community Edition
     /// game does: the moderation panel lists it as a Skate 3 client (PC port addition).
     skate3: bool,
+    /// Its game takes challenge proposals (`challenge_proposal::READY`, PC port addition): the
+    /// server sends `ServerMessage::ChallengeProposal`, which an older game cannot decode, to no
+    /// other.
+    proposals: bool,
 }
 
 #[derive(Debug)]
@@ -252,6 +260,8 @@ struct Member {
     /// The custom items it announced (PC port addition), and when the server took them.
     items: Option<Vec<ItemRef>>,
     items_at: Option<Instant>,
+    /// When it last proposed a challenge (PC port addition, [`CHALLENGE_PROPOSAL_SPACING`]).
+    proposed_at: Option<Instant>,
 }
 
 #[derive(Debug)]
@@ -278,6 +288,26 @@ struct Proposal {
     /// When every member it was proposed to had accepted: the start waits from then, at most
     /// [`ARRIVAL_WAIT`], for the members still on their way into the game's world.
     accepted_at: Option<Instant>,
+}
+
+/// A challenge proposed to the game's members (`ClientMessage::ChallengeProposal`, PC port
+/// addition), as Skate 3's game server keeps one (TU3 `Proposal`, made at 0x82dc54b0).
+#[derive(Debug)]
+struct ChallengeProposal {
+    /// Which of the game's proposals it is: a vote names it, so one sent for a proposal that has
+    /// ended counts for no later one.
+    id: u32,
+    challenge_type: u8,
+    challenge_key: u64,
+    proposer: u64,
+    /// The members in the game's world as it was proposed, whose votes decide it; one who leaves
+    /// the game no longer counts.
+    voters: BTreeSet<u64>,
+    /// The voters who accepted it, its proposer from the start, and those who declined it. A
+    /// vote stands: no voter is in both.
+    accepted: BTreeSet<u64>,
+    declined: BTreeSet<u64>,
+    deadline: Instant,
 }
 
 #[derive(Debug)]
@@ -310,6 +340,14 @@ struct Game {
     round_lock: u32,
     /// The host's Custom Physics (`option::CUSTOM_PHYSICS`, PC port addition).
     custom_physics: bool,
+    /// Whether the host lets the members propose challenges (`option::PROPOSALS`, PC port
+    /// addition): on from the game's making, as Skate 3's `allow_proposals` is.
+    proposals: bool,
+    /// The challenge proposed and neither passed nor ended (PC port addition). Lobby skate's:
+    /// never with a change of challenge counting down, nor with a freeskate activity proposed.
+    challenge_proposal: Option<ChallengeProposal>,
+    /// How many challenges its members have proposed: the last proposal's id.
+    proposed: u32,
     /// The session of the challenge the host ended (`request::END_CHALLENGE`), told once.
     ended: Option<u32>,
     /// The session of the Spot Battle or 1-Up whose participants were told a player waits to
@@ -681,6 +719,7 @@ impl ServerCore {
                 lobby_list: Bucket::full(LOBBY_LIST_RATE, now),
                 items: grant.map(|_| items::ItemConnection::new(now)),
                 skate3: features.is_some(),
+                proposals: false,
             },
         );
         self.by_addr.insert(addr, id);
@@ -840,6 +879,15 @@ impl ServerCore {
             ClientMessage::Busy => self.mark_alive(id, user_id, now),
             ClientMessage::FrameAcks(acks) if !reliable => self.frame_acks(id, user_id, &acks),
             message if reliable => {
+                // Only a game that takes challenge proposals sends one of their messages
+                // (`challenge_proposal::READY` the first): from then on the server sends it
+                // theirs, starting with the proposal its game has open.
+                if matches!(message, ClientMessage::ChallengeProposal { .. })
+                    && let Some(connection) = self.connections.get_mut(&id)
+                    && !std::mem::replace(&mut connection.proposals, true)
+                {
+                    self.tell_open_challenge_proposal(id, user_id, now);
+                }
                 let Some(game) = self.game_of(id) else { return };
                 self.game_message(game, user_id, message, now);
             }
@@ -1025,6 +1073,9 @@ impl ServerCore {
                         infinite_rounds: false,
                         round_lock: 0,
                         custom_physics: false,
+                        proposals: true,
+                        challenge_proposal: None,
+                        proposed: 0,
                         ended: None,
                         joining: None,
                         left_challenge: BTreeSet::new(),
@@ -1226,6 +1277,7 @@ impl ServerCore {
             bad_frames_logged: false,
             items: None,
             items_at: None,
+            proposed_at: None,
         });
         let joined = ServerMessage::GameJoined {
             game: game_id,
@@ -1240,11 +1292,14 @@ impl ServerCore {
             game.members.iter().filter_map(|member| Some((member.user_id, Arc::clone(member.recipe.as_ref()?)))).collect();
         let manifests: Vec<(u64, Vec<ItemRef>)> = game.members.iter().filter_map(|member| Some((member.user_id, member.items.clone()?))).collect();
         // The options the host set reach the joiner before any challenge it could load. Custom
-        // Physics goes off or on, so a client learns the server has the option and offers it.
+        // Physics goes off or on, so a client learns the server has the option and offers it;
+        // so do Proposals, after which a game that takes challenge proposals says so
+        // (`challenge_proposal::READY`).
         let options: Vec<ServerMessage> = [
             game.infinite_rounds.then_some(ServerMessage::ChallengeOption { option: option::INFINITE_ROUNDS, value: 1 }),
             (game.round_lock != 0).then_some(ServerMessage::ChallengeOption { option: option::ROUND_LOCK, value: game.round_lock }),
             Some(ServerMessage::ChallengeOption { option: option::CUSTOM_PHYSICS, value: u32::from(game.custom_physics) }),
+            Some(ServerMessage::ChallengeOption { option: option::PROPOSALS, value: u32::from(game.proposals) }),
         ]
         .into_iter()
         .flatten()
@@ -1367,22 +1422,24 @@ impl ServerCore {
                 }
             }
             // No change of location while a freeskate activity is proposed (`HubStateOnlineHost::
-            // OnEvent` offers Host Options only without a proposal).
+            // OnEvent` offers Host Options only without a proposal). The host's change overrides
+            // a challenge its members vote on, as Skate 3's game server has it
+            // (`challenge_proposal::OVERRIDDEN`).
             ClientMessage::RequestChange { challenge_type, challenge_key } => {
-                let Some(game) = self.games.get_mut(&game_id) else { return };
+                let Some(game) = self.games.get(&game_id) else { return };
                 if game.host() != Some(user_id) || !matches!(game.phase, GamePhase::LobbySkate) || game.change.is_some() || game.proposal.is_some() {
                     return;
                 }
-                // The Round Lock is one 1-Up's: each member lets it go with this change, as here.
-                if (challenge_type, challenge_key) != (game.attributes.challenge_type, game.attributes.challenge_key) {
-                    game.round_lock = 0;
-                }
-                game.change = Some((challenge_type, challenge_key, now + CHANGE_DELAY));
-                let delay = millis(CHANGE_DELAY);
-                self.broadcast(game_id, &ServerMessage::GameChange { challenge_type, challenge_key, delay }, None);
+                self.end_challenge_proposal(game_id, challenge_proposal::OVERRIDDEN);
+                self.begin_change(game_id, challenge_type, challenge_key, now);
             }
             ClientMessage::GameProposal { kind: proposal::PROPOSE, activity } => self.propose_activity(game_id, user_id, activity, now),
             ClientMessage::GameProposal { kind: proposal::ACCEPT, activity } => self.accept_activity(game_id, user_id, activity, now),
+            ClientMessage::ChallengeProposal { kind: challenge_proposal::PROPOSE, challenge_type, challenge_key, .. } => {
+                self.propose_challenge(game_id, user_id, challenge_type, challenge_key, now);
+            }
+            ClientMessage::ChallengeProposal { kind: challenge_proposal::ACCEPT, id, .. } => self.vote_on_challenge(game_id, user_id, id, true, now),
+            ClientMessage::ChallengeProposal { kind: challenge_proposal::DECLINE, id, .. } => self.vote_on_challenge(game_id, user_id, id, false, now),
             ClientMessage::ChallengeLoaded => {
                 if let Some(GamePhase::Loading { participants, loaded, .. }) = self.games.get_mut(&game_id).map(|game| &mut game.phase)
                     && participants.contains(&user_id)
@@ -1634,9 +1691,10 @@ impl ServerCore {
             // FrontEndState_OnlineHubMenu::GoToStartChallenge 0x826617a0: two participants (one
             // for Spot Battle, Hall of Meat and Death Race, `challenge::min_participants`), the members in the
             // game's world; one still on its way in stays in lobby skate, apart. No challenge
-            // starts while the location changes.
+            // starts while the location changes. The start overrides a challenge the members
+            // vote on (`challenge_proposal::OVERRIDDEN`), which is lobby skate's.
             request::START_GAME => {
-                let Some(game) = self.games.get_mut(&game_id) else { return };
+                let Some(game) = self.games.get(&game_id) else { return };
                 let participants: Vec<u64> = game.members.iter().filter(|member| member.in_world).map(|member| member.user_id).collect();
                 if !matches!(game.phase, GamePhase::LobbySkate)
                     || participants.len() < challenge::min_participants(game.attributes.challenge_type)
@@ -1645,6 +1703,8 @@ impl ServerCore {
                 {
                     return;
                 }
+                self.end_challenge_proposal(game_id, challenge_proposal::OVERRIDDEN);
+                let Some(game) = self.games.get_mut(&game_id) else { return };
                 let seed = self.random.next_u32();
                 game.session = game.session.wrapping_add(1);
                 game.left_challenge.clear();
@@ -1690,8 +1750,8 @@ impl ServerCore {
             request::SET_CHALLENGE_OPTION => {
                 let Some(game) = self.games.get_mut(&game_id) else { return };
                 let (kind, setting) = (u8::try_from(value & 0xff).unwrap_or(0), value >> 8);
-                // Custom Physics is the game's: the host sets it in any phase.
-                if kind != option::CUSTOM_PHYSICS && !matches!(game.phase, GamePhase::LobbySkate) {
+                // Custom Physics and Proposals are the game's: the host sets them in any phase.
+                if !matches!(kind, option::CUSTOM_PHYSICS | option::PROPOSALS) && !matches!(game.phase, GamePhase::LobbySkate) {
                     return;
                 }
                 let told = match kind {
@@ -1724,8 +1784,22 @@ impl ServerCore {
                         (self.log)(&format!("game {game_id}'s host turned custom physics {}", if on { "on" } else { "off" }));
                         u32::from(on)
                     }
+                    // Skate 3's `GameRequest` 0xC ("Changing AllowProposals").
+                    option::PROPOSALS => {
+                        let on = setting != 0;
+                        if game.proposals == on {
+                            return;
+                        }
+                        game.proposals = on;
+                        (self.log)(&format!("game {game_id}'s host turned challenge proposals {}", if on { "on" } else { "off" }));
+                        u32::from(on)
+                    }
                     _ => return,
                 };
+                // Turned off, the proposal open ends with them.
+                if kind == option::PROPOSALS && told == 0 {
+                    self.end_challenge_proposal(game_id, challenge_proposal::OVERRIDDEN);
+                }
                 self.broadcast(game_id, &ServerMessage::ChallengeOption { option: kind, value: told }, None);
             }
             // PC port addition: the host ends the challenge in play, of any type, once. A Spot
@@ -1790,9 +1864,10 @@ impl ServerCore {
 
     /// `GoToStartFreeskateActivity` 0x8266c728's `Message_GameProposal(PT_Propose)` (PC port
     /// addition: the original's game server is not in the game): in an online free skate's lobby
-    /// skate, with no change of location counting down, no activity proposed and at least two
-    /// members in its world, the proposer one of them, the activity is proposed to every member in
-    /// its world (`PT_Broadcast`, with the time left to accept), the proposer having accepted.
+    /// skate, with no change of location counting down, no activity or challenge proposed and at
+    /// least two members in its world, the proposer one of them, the activity is proposed to
+    /// every member in its world (`PT_Broadcast`, with the time left to accept), the proposer
+    /// having accepted.
     fn propose_activity(&mut self, game_id: u32, user_id: u64, activity: u64, now: Instant) {
         let Some(game) = self.games.get_mut(&game_id) else { return };
         let invited: BTreeSet<u64> = game.in_world().into_iter().collect();
@@ -1802,6 +1877,7 @@ impl ServerCore {
         if game.attributes.challenge_type != challenge::ONLINE_FREE_SKATE
             || !matches!(game.phase, GamePhase::LobbySkate)
             || game.change.is_some()
+            || game.challenge_proposal.is_some()
             || activity == 0
             || !invited.contains(&user_id)
             || invited.len() < 2
@@ -1888,6 +1964,196 @@ impl ServerCore {
         for connection in missed {
             self.send(connection, &ServerMessage::GameProposal { kind: proposal::MISSED, activity, user_id: 0, timeout: 0 });
         }
+    }
+
+    /// `GameChange`: the game moves to the challenge once its countdown ends, as every member
+    /// hears.
+    fn begin_change(&mut self, game_id: u32, challenge_type: u8, challenge_key: u64, now: Instant) {
+        let Some(game) = self.games.get_mut(&game_id) else { return };
+        // The Round Lock is one 1-Up's: each member lets it go with this change, as here.
+        if (challenge_type, challenge_key) != (game.attributes.challenge_type, game.attributes.challenge_key) {
+            game.round_lock = 0;
+        }
+        game.change = Some((challenge_type, challenge_key, now + CHANGE_DELAY));
+        let delay = millis(CHANGE_DELAY);
+        self.broadcast(game_id, &ServerMessage::GameChange { challenge_type, challenge_key, delay }, None);
+    }
+
+    /// Whether the member on `connection` could accept a proposal of the challenge: its game
+    /// takes challenge proposals and has the challenge (every challenge, before it has said
+    /// which it has).
+    fn can_accept(&self, connection: u32, challenge_key: u64) -> bool {
+        self.connections.get(&connection).is_some_and(|connection| {
+            connection.proposals && connection.user.as_ref().and_then(|user| user.content.as_ref()).is_none_or(|content| content.contains(&challenge_key))
+        })
+    }
+
+    /// A message about the game's proposed challenge, to its voters whose game takes such
+    /// messages; the others, who cannot vote, hear nothing of it.
+    fn tell_voters(&mut self, game_id: u32, voters: &BTreeSet<u64>, message: &ServerMessage) {
+        let Some(game) = self.games.get(&game_id) else { return };
+        let targets: Vec<u32> = game.members.iter().filter(|member| voters.contains(&member.user_id)).map(|member| member.connection).collect();
+        let bytes = message.encode();
+        for target in targets {
+            if let Some(connection) = self.connections.get_mut(&target).filter(|connection| connection.proposals) {
+                connection.endpoint.send_reliable(&bytes);
+            }
+        }
+    }
+
+    /// The game's open challenge proposal, to a voter whose game has only now said it takes
+    /// challenge proposals (its `READY` crossed the broadcast): the broadcast, with the time left.
+    fn tell_open_challenge_proposal(&mut self, id: u32, user_id: u64, now: Instant) {
+        let Some(pending) = self.game_of(id).and_then(|game| self.games.get(&game)).and_then(|game| game.challenge_proposal.as_ref()) else { return };
+        if !pending.voters.contains(&user_id) {
+            return;
+        }
+        let message = ServerMessage::ChallengeProposal {
+            kind: challenge_proposal::BROADCAST,
+            id: pending.id,
+            challenge_type: pending.challenge_type,
+            challenge_key: pending.challenge_key,
+            user_id: pending.proposer,
+            value: millis(pending.deadline.saturating_duration_since(now)),
+        };
+        self.send(id, &message);
+    }
+
+    /// A member proposes a challenge or location for the game to move to (PC port addition, as
+    /// Skate 3's Online Challenge Map does: its game server's `Message_GameProposal(PT_Propose)`,
+    /// TU3 0x82dcb190 and 0x82dc54b0). In lobby skate, while the host allows proposals, with no
+    /// change of challenge counting down and nothing else proposed, it is proposed to the game's
+    /// members (`BROADCAST`, with the time left to vote), the proposer having accepted: they are
+    /// its voters, and it passes once more than half of them have accepted
+    /// (`advance_challenge_proposal`). Any other is refused, the proposer hearing why
+    /// (`REFUSED`): so is one that more than half of the voters could never accept, and one too
+    /// soon after the member's last.
+    fn propose_challenge(&mut self, game_id: u32, user_id: u64, challenge_type: u8, challenge_key: u64, now: Instant) {
+        use challenge_proposal::refusal;
+        let Some(game) = self.games.get(&game_id) else { return };
+        let Some(member) = game.member(user_id) else { return };
+        let (connection, name) = (member.connection, member.name.clone());
+        let voters: BTreeSet<u64> = game.members.iter().map(|member| member.user_id).collect();
+        let able = game.members.iter().filter(|member| self.can_accept(member.connection, challenge_key)).count();
+        let refused = if !matches!(game.phase, GamePhase::LobbySkate) {
+            Some(refusal::IN_CHALLENGE)
+        } else if !game.proposals {
+            Some(refusal::DISABLED)
+        } else if game.change.is_some() {
+            Some(refusal::MOVING)
+        } else if game.challenge_proposal.is_some() || game.proposal.is_some() {
+            Some(refusal::BUSY)
+        } else if game.attributes.ranked || challenge_key == 0 || !member.in_world || !self.can_accept(connection, challenge_key) {
+            Some(refusal::INVALID)
+        } else if (challenge_type, challenge_key) == (game.attributes.challenge_type, game.attributes.challenge_key) {
+            Some(refusal::ALREADY_THERE)
+        } else if member.proposed_at.is_some_and(|at| now.saturating_duration_since(at) < CHALLENGE_PROPOSAL_SPACING) {
+            Some(refusal::TOO_SOON)
+        } else if able <= voters.len() / 2 {
+            Some(refusal::TOO_FEW_VOTERS)
+        } else {
+            None
+        };
+        if let Some(reason) = refused {
+            let message = ServerMessage::ChallengeProposal { kind: challenge_proposal::REFUSED, id: 0, challenge_type, challenge_key, user_id, value: u32::from(reason) };
+            self.send(connection, &message);
+            return;
+        }
+        let Some(game) = self.games.get_mut(&game_id) else { return };
+        game.proposed = game.proposed.wrapping_add(1);
+        let id = game.proposed;
+        if let Some(member) = game.member_mut(user_id) {
+            member.proposed_at = Some(now);
+        }
+        game.challenge_proposal = Some(ChallengeProposal {
+            id,
+            challenge_type,
+            challenge_key,
+            proposer: user_id,
+            voters: voters.clone(),
+            accepted: BTreeSet::from([user_id]),
+            declined: BTreeSet::new(),
+            deadline: now + CHALLENGE_PROPOSAL_TIME,
+        });
+        (self.log)(&format!("{name} proposed the challenge {} in game {game_id} to its {} members", stats::challenge_name(challenge_key), voters.len()));
+        let message = ServerMessage::ChallengeProposal { kind: challenge_proposal::BROADCAST, id, challenge_type, challenge_key, user_id, value: millis(CHALLENGE_PROPOSAL_TIME) };
+        self.tell_voters(game_id, &voters, &message);
+        // A proposer alone in the game is more than half of its voters.
+        self.advance_challenge_proposal(game_id, now);
+    }
+
+    /// A voter's `ACCEPT` or `DECLINE` of the proposal `id` names, while it is open: every voter
+    /// hears who voted, and the proposal passes or ends as the votes then stand. A vote stands,
+    /// and a game without the challenge cannot accept it.
+    fn vote_on_challenge(&mut self, game_id: u32, user_id: u64, id: u32, accept: bool, now: Instant) {
+        let Some(game) = self.games.get(&game_id) else { return };
+        let Some(pending) = game.challenge_proposal.as_ref().filter(|pending| pending.id == id) else { return };
+        let Some(connection) = game.member(user_id).map(|member| member.connection) else { return };
+        if now >= pending.deadline || !pending.voters.contains(&user_id) || pending.accepted.contains(&user_id) || pending.declined.contains(&user_id) {
+            return;
+        }
+        let (challenge_type, challenge_key, voters) = (pending.challenge_type, pending.challenge_key, pending.voters.clone());
+        if accept && !self.can_accept(connection, challenge_key) {
+            return;
+        }
+        let Some(pending) = self.games.get_mut(&game_id).and_then(|game| game.challenge_proposal.as_mut()) else { return };
+        let kind = if accept {
+            pending.accepted.insert(user_id);
+            challenge_proposal::ACCEPT
+        } else {
+            pending.declined.insert(user_id);
+            challenge_proposal::DECLINE
+        };
+        self.tell_voters(game_id, &voters, &ServerMessage::ChallengeProposal { kind, id, challenge_type, challenge_key, user_id, value: 0 });
+        self.advance_challenge_proposal(game_id, now);
+    }
+
+    /// The proposed challenge in lobby skate (PC port addition; Skate 3's game server counts the
+    /// votes the same way, TU3 0x82dc57a0 and 0x82dcddf8). The voters who left the game no
+    /// longer count. Once more than half of its voters have accepted it, the game changes to it
+    /// as by its host's change (`GameChange`). It ends unpassed (`TIMEOUT`) once its time runs
+    /// out, its proposer leaves, or too few of the voters yet to vote could accept it for it to
+    /// pass.
+    fn advance_challenge_proposal(&mut self, game_id: u32, now: Instant) {
+        let Some(game) = self.games.get_mut(&game_id) else { return };
+        let Some(pending) = game.challenge_proposal.as_mut() else { return };
+        pending.voters.retain(|voter| game.members.iter().any(|member| member.user_id == *voter));
+        let voters = pending.voters.clone();
+        pending.accepted.retain(|voter| voters.contains(voter));
+        pending.declined.retain(|voter| voters.contains(voter));
+        let (challenge_type, challenge_key) = (pending.challenge_type, pending.challenge_key);
+        let needed = voters.len() / 2 + 1;
+        let accepted = pending.accepted.len();
+        let expired = now >= pending.deadline;
+        let proposer_left = !voters.contains(&pending.proposer);
+        let undecided: Vec<u32> = game
+            .members
+            .iter()
+            .filter(|member| voters.contains(&member.user_id) && !pending.accepted.contains(&member.user_id) && !pending.declined.contains(&member.user_id))
+            .map(|member| member.connection)
+            .collect();
+        let reachable = accepted + undecided.iter().filter(|&&connection| self.can_accept(connection, challenge_key)).count();
+        if proposer_left {
+            self.end_challenge_proposal(game_id, challenge_proposal::TIMEOUT);
+        } else if accepted >= needed {
+            if let Some(game) = self.games.get_mut(&game_id) {
+                game.challenge_proposal = None;
+            }
+            (self.log)(&format!("game {game_id}: the proposed challenge {} passed, {accepted} of {} accepting", stats::challenge_name(challenge_key), voters.len()));
+            self.begin_change(game_id, challenge_type, challenge_key, now);
+        } else if expired || reachable < needed {
+            self.end_challenge_proposal(game_id, challenge_proposal::TIMEOUT);
+        }
+    }
+
+    /// Ends the game's proposed challenge unpassed, if one is open: its voters hear `kind`,
+    /// `challenge_proposal::TIMEOUT` or `challenge_proposal::OVERRIDDEN`.
+    fn end_challenge_proposal(&mut self, game_id: u32, kind: u8) {
+        let Some(ended) = self.games.get_mut(&game_id).and_then(|game| game.challenge_proposal.take()) else { return };
+        let why = if kind == challenge_proposal::OVERRIDDEN { "was overridden by the host" } else { "did not pass" };
+        (self.log)(&format!("game {game_id}: the proposed challenge {} {why}", stats::challenge_name(ended.challenge_key)));
+        let message = ServerMessage::ChallengeProposal { kind, id: ended.id, challenge_type: ended.challenge_type, challenge_key: ended.challenge_key, user_id: 0, value: 0 };
+        self.tell_voters(game_id, &ended.voters, &message);
     }
 
     /// A participant left: the barriers stop waiting for them.
@@ -2037,6 +2303,7 @@ impl ServerCore {
                     self.broadcast(game_id, &ServerMessage::GameReset { kind: reset::LOBBY_SKATE, seed: 0, session, participants: [0; MAX_PLAYERS], activity: 0 }, None);
                 }
                 self.advance_proposal(game_id, now);
+                self.advance_challenge_proposal(game_id, now);
             }
         }
     }

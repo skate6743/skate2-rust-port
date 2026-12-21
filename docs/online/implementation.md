@@ -64,7 +64,7 @@ the netcode and the Lobby Browser are the port's own.
 | Session: sign-in, games, frames, remote skaters | `crates/skate2-core/src/session/selected_session_online.rs`, `online/remote_skater.rs` |
 | Session: challenge rounds, results | `crates/skate2-core/src/session/online/online_challenge.rs` |
 | Session: Online options screens, Lobby Browser, in-game hub, lobby board | `crates/skate2-core/src/session/online/{online_menu,lobby_browser,online_hub,lobby_hud}.rs` |
-| Session: freeskate activities, spectating | `crates/skate2-core/src/session/online/{activity,spectate}.rs`, `crates/skate2-core/src/online/activities.rs` |
+| Session: freeskate activities, challenge proposals, spectating | `crates/skate2-core/src/session/online/{activity,challenge_proposal,spectate}.rs`, `crates/skate2-core/src/online/activities.rs` |
 | Server statistics | `crates/skate2-net/src/stats.rs`, `crates/skate2-net/data/challenge_names.json` |
 | Moderation: ban lists, panel, hardware IDs | `crates/skate2-net/src/{moderation,panel,hardware}.rs` |
 | Front-end controllers | `crates/skate2-core/src/ui/{skate_reel,online_match,lobby_browser,online_hub}.rs` |
@@ -348,6 +348,16 @@ game's state:
   activity then runs as a challenge's round does. While a proposal is open the host cannot change
   the location, and while an activity runs the game is in neither matchmaking nor the Lobby
   Browser's list.
+- **Challenge proposals** (PC port addition, after Skate 3's Online Challenge Map): a member
+  proposes a challenge or location (`ChallengeProposal(PROPOSE)`), the game's members at that
+  moment vote (`ACCEPT`, `DECLINE`) for 10 seconds, and once more than half of them have
+  accepted the game changes as by its host's change (`GameChange`). One proposal is open at a
+  time, a challenge's or an activity's, in lobby skate only; the host allows or disables them
+  (`option::PROPOSALS`, on in a new game) and ends an open one by its own change, by starting
+  the challenge or by disabling them (`OVERRIDDEN`). Anything else is refused to its proposer
+  with the reason (`REFUSED`). The messages go only to games that said they take them
+  (`READY`), so the protocol version is unchanged. See
+  [challenge-proposals.md](challenge-proposals.md).
 - **Relays**: each player's replay frames (re-encoded for each receiver against the frames that
   receiver acknowledged), challenge facts, recipes (appearance). From a challenge's load until the
   game is back in lobby skate, its participants receive nothing of the members in lobby skate (who
@@ -898,6 +908,12 @@ to the lobby:
   activity's own board (a place by score, time or distance) with its status lines; finishing it
   saves it in SKATER.P (`online` savable, `completed_fsa`). A remote skater's head, feet and hips
   count for the local skater's "air over skater" goals as a local roster skater's do.
+- **Challenge proposals** (PC port addition): a client's hub has Propose Challenge where the
+  host has Host Options, with Match Setup and Freeskate Setup, the host's two screens, whose A
+  reads Propose. A proposal takes the activity overlay titled "Challenge Proposed!" and the
+  sign-up screen, whose A accepts and whose B declines; votes read as central messages, the end
+  as event log lines, and a proposal that cannot be made as a notice. Host Options has Disable
+  or Allow Challenge Proposals. See [challenge-proposals.md](challenge-proposals.md).
 
 ## Not implemented, or different
 

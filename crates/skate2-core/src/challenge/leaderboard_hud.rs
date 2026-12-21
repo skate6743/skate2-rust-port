@@ -214,14 +214,15 @@ impl Default for AbdHud {
 }
 
 /// A trick's HUD view: `mTrickNameHal`, `GetGestureString` of its first input's gesture and
-/// `180 * |mCompletedAir180Count|`; an empty pattern reads `"#"`, `"none"` and 0.
+/// `180 * |mCompletedAir180Count|`; an empty pattern reads `"#"`, `"none"` and 0. A Skate 3-only
+/// trick (Skate 3 physics mode) reads its Skate 3 record's name and gesture.
 fn trick_view(world: &World, item: &AlreadyBeenDone) -> (String, String, i32) {
     if item.pattern.length <= 0 {
         return ("#".to_owned(), "none".to_owned(), 0);
     }
     let index = item.pattern.items[0].1;
     let hal = skate::trick_name_hal(&world.db, index).unwrap_or_default();
-    let gesture = super::tutorial_hud::gesture_string(skate::trick_gesture(&world.db, index)).to_owned();
+    let gesture = skate::trick_gesture_string(&world.db, index).to_owned();
     (hal, gesture, 180 * item.completed_air_180_count.abs())
 }
 
@@ -513,7 +514,8 @@ fn abd_refresh_trick_list(_: &mut Lua<World>, world: &mut World, call: &NativeCa
 
 /// `HUD2.ABDHUDRefreshFilmTrickList(group, objectiveGroup)` (`0x8289a088`): the first five of the
 /// objective group's completed unique tricks (`GetUniqueTrickData`) through `SetListRefresh(index,
-/// scoring_trick)` (`0x826b68c8`): the trick's `mTrickNameHal` and no spin.
+/// scoring_trick)` (`0x826b68c8`): the trick's `mTrickNameHal` and no spin. A Skate 3-only trick
+/// (Skate 3 physics mode) has no collection here and reads its Skate 3 record's name.
 fn abd_refresh_film_trick_list(lua: &mut Lua<World>, world: &mut World, call: &NativeCall) -> R {
     let group = get_string(call, 0).unwrap_or_default();
     let objective_group = world
@@ -527,8 +529,17 @@ fn abd_refresh_film_trick_list(lua: &mut Lua<World>, world: &mut World, call: &N
         .objectives
         .group_index(objective_group)
         .map_or_else(Vec::new, |g| world.objectives.groups[g].completed_unique_tricks.iter().take(5).copied().collect::<Vec<u64>>());
-    let names: Vec<String> =
-        tricks.iter().map(|&trick| world.db.layout_text(skate::TRICK_CLASS, trick, 0).unwrap_or_default().to_owned()).collect();
+    let names: Vec<String> = tricks
+        .iter()
+        .map(|&trick| {
+            world
+                .db
+                .layout_text(skate::TRICK_CLASS, trick, 0)
+                .map(str::to_owned)
+                .or_else(|| crate::physical_player_phys_out::conditioners::skate3_only_trick_hal_by_key(trick))
+                .unwrap_or_default()
+        })
+        .collect();
     if let Some(data) = world.hud.group_mut(&group).and_then(|g| g.abd.as_mut()) {
         for (index, name) in (0..).zip(names) {
             data.set_list_item(index, &name, 0);

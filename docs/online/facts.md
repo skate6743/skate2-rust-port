@@ -68,6 +68,12 @@ set over the gap (five distinct flips from five flick paths), a follower's match
 missed copies spelling S.K.A.T.E., repeated tricks refused (`AddTrickToAlreadyBeenDoneList`), and
 the win, every state at the same tick on both consoles.
 
+A trick only Skate 3 has (set in Skate 3 physics mode, or by a Skate 3 Community Edition player)
+reaches the script as its scorable id in `cMsgAirCompleted`. `Trick.GetTrickIndexFromScorableID`
+gives it the index "Skate 2's trick count + its TU3 scorable id" on every console, the index the
+Community Edition uses too; consoles that numbered such tricks differently would disagree on
+which set tricks repeat. See `docs/skate-3-physics/04-shared-skate2-skate3.md`, Traps.
+
 ## Coding
 
 `FactsCoder` codes each frame against the player's previous one, losslessly:

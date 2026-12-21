@@ -85,6 +85,57 @@ pub(super) fn is_grind_grab(name: &str) -> Result<bool, String> {
         .is_some_and(|definition| definition.is_grind_grab))
 }
 
+/// The Skate 3-only scorable at `offset` in TU3's catalog, whose trick `TrickDatabase` numbers
+/// its own trick count plus `offset`. `None` for a scorable Skate 2 has too: that one keeps its
+/// Skate 2 trick.
+pub(super) fn only(offset: usize) -> Option<&'static ScorableInfo> {
+    entries().get(offset).filter(|entry| entry.id >= SCORABLES.len() as i32)
+}
+
+/// `TrickScoringSettings::mTrickNameHal` of the Skate 3 trick `name`: its record's label in the
+/// linked Skate 3 data, `None` without the data or the record.
+pub(super) fn label(name: &str) -> Option<String> {
+    data()
+        .ok()?
+        .definitions
+        .iter()
+        .find(|definition| definition.identifier.eq_ignore_ascii_case(name))
+        .map(|definition| definition.label.clone())
+}
+
+/// TU3's `gFETrickGuideGestures` (`0x830273c8`, its `eSk8ControllerGesture` order, which is not
+/// Skate 2's: the late and underflip gestures sit before `ollie`).
+const GESTURES: [&str; 58] = [
+    "", "grind_5_0_Grind", "grind_fs_5_0", "grind_fs_bluntslide", "grind_fs_boardslide", "grind_fs_crooks",
+    "grind_fs_lipslide", "grind_fs_noseblunt", "grind_fs_overcrooks", "grind_fs_salad", "grind_fs_noseslide",
+    "grind_fs_tailslide", "grind_nose_grind", "grind_fs_feeble", "grind_fs_smith", "grind_fs_willie",
+    "grind_fs_overwillie", "nollie", "nollie_360_flip", "nollie_360_hardflip", "nollie_360_heelflip",
+    "nollie_360_inward_heel", "nollie_360popshuvit", "nollie_fs_360popshuvit", "nollie_fs_popshuvit",
+    "nollie_hardflip", "nollie_heelflip", "nollie_inward_heelflip", "nollie_kickflip", "nollie_popshuvit",
+    "nollie_varial_flip", "nollie_varial_heelflip", "nollie_fs_popshuvit_late", "nollie_popshuvit_late",
+    "nollie_underflip_shuv", "nollie_underflip_heelflip", "nollie_underflip_kickflip", "ollie", "ollie_360_flip",
+    "ollie_360_hardflip", "ollie_360_heelflip", "ollie_360_inward_heelflip", "ollie_360popshuvit",
+    "ollie_fs_360popshuvit", "ollie_fs_popshuvit", "ollie_hardflip", "ollie_heelflip", "ollie_inward_heelflip",
+    "ollie_kickflip", "ollie_popshuvit", "ollie_varial_heelflip", "ollie_varial_kickflip",
+    "ollie_underflip_kickflip", "ollie_underflip_shuv", "ollie_fs_popshuvit_late", "ollie_popshuvit_late",
+    "ollie_underflip_heelflip", "revert",
+];
+
+/// The gesture `ABDHUDData::SetTrickRefresh` (TU3 `0x8266ab18`) names for the Skate 3 trick
+/// `name`: the first `TrickButtonInputs` entry's gesture (`0x825e7b40`), 58 and 59 read as 0,
+/// in `gFETrickGuideGestures`. The empty name without the linked data, the record or an input.
+pub(super) fn gesture(name: &str) -> &'static str {
+    const SCORABLE: &str = "Hash_6918469984A8C596";
+    const TRICK_BUTTON_INPUTS: &str = "Hash_03ACC9F200807B87";
+    let gesture = crate::skate3_native::physics::player::stock_collections()
+        .ok()
+        .and_then(|data| data.raw_items(SCORABLE, name, TRICK_BUTTON_INPUTS).ok())
+        .and_then(|inputs| inputs.first().and_then(|input| input.get(..4).map(|word| u32::from_be_bytes([word[0], word[1], word[2], word[3]]))))
+        .filter(|&gesture| !matches!(gesture, 58 | 59))
+        .unwrap_or(0);
+    usize::try_from(gesture).ok().and_then(|gesture| GESTURES.get(gesture)).copied().unwrap_or(GESTURES[0])
+}
+
 pub(super) fn lookup(name: &str, index: u32, settings: &mut TrickSettings) -> Result<bool, String> {
     let Some(definition) = data()?
         .definitions
@@ -260,6 +311,24 @@ mod tests {
         assert!(extra > 0, "no Skate 3-only trick metadata admitted");
         assert_eq!(host_id(0), 0);
         assert!(info(SCORABLES.len()).is_none());
+    }
+
+    /// A Skate 3-only trick is found by its place in TU3's catalog, which is what the challenge
+    /// system adds to Skate 2's trick count for its trick index; a trick Skate 2 has is not.
+    #[test]
+    fn skate3_only_tricks_are_placed_by_their_catalog_entry() {
+        let place = IDENTIFIERS.iter().position(|entry| entry.0 == "laserflip_darkcatch").unwrap();
+        let id = host_id(place as i32);
+        assert_eq!(id, (SCORABLES.len() + place) as i32);
+        assert_eq!(only(place).map(|entry| entry.name), Some("laserflip_darkcatch"));
+        assert_eq!(super::super::skate3_only_trick_offset(id), Some(place));
+        assert_eq!(super::super::skate3_only_trick_name(place), Some("laserflip_darkcatch"));
+        let shared = (0..IDENTIFIERS.len()).find(|&id| host_id(id as i32) < SCORABLES.len() as i32).unwrap();
+        assert!(only(shared).is_none());
+        assert_eq!(super::super::skate3_only_trick_offset(host_id(shared as i32)), None);
+        assert_eq!(super::super::skate3_only_trick_offset(-1), None);
+        assert!(only(IDENTIFIERS.len()).is_none());
+        assert_eq!((GESTURES[0], GESTURES[37], GESTURES[57]), ("", "ollie", "revert"));
     }
 }
 

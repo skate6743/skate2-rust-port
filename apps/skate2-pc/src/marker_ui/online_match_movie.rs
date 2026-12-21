@@ -143,7 +143,7 @@ impl OnlineMatchMovie {
         map_movie::styled_button_items(
             self.root.named(&["mContent", "mButtonHelp"])?,
             assets,
-            &[("B", "ID_COMMON_BACK"), ("A", "ID_COMMON_ACCEPT")],
+            &[("B", "ID_COMMON_BACK"), ("A", snapshot.accept)],
             0xffff_feec,
             false,
             "Marker_streak",

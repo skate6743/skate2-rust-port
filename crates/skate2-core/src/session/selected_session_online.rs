@@ -5,6 +5,8 @@
 
 #[path = "online/activity.rs"]
 mod activity;
+#[path = "online/challenge_proposal.rs"]
+mod challenge_proposal;
 #[path = "online/online_challenge.rs"]
 mod online_challenge;
 #[path = "online/online_dmos.rs"]
@@ -367,6 +369,9 @@ pub(super) struct Online {
     /// The freeskate activity proposed, its overlay and sign-up, and the profile's completed
     /// activities.
     activity: activity::Activities,
+    /// PC port addition: whether the game's members may propose challenges, and the notice of a
+    /// proposal that went nowhere.
+    proposals: challenge_proposal::ChallengeProposals,
     /// PC port: the state the Spot Battle about to load starts from (`ChallengeCarry`), one the
     /// server loads again for a player who joined it in play.
     carry: Option<Vec<u8>>,
@@ -938,6 +943,9 @@ impl<T, C> SelectedLiveSession<T, C> {
             }
             ServerMessage::GameReset { kind, seed, session, participants, activity } => self.online_game_reset(kind, seed, session, &participants, activity)?,
             ServerMessage::GameProposal { kind, activity, user_id, timeout } => self.online_proposal(kind, activity, user_id, timeout)?,
+            ServerMessage::ChallengeProposal { kind, id, challenge_type, challenge_key, user_id, value } => {
+                self.online_challenge_proposal(kind, id, challenge_type, challenge_key, user_id, value)?;
+            }
             ServerMessage::Vote { user_id, score } => self.online_vote(user_id, score),
             ServerMessage::SyncPoint { round } => self.online_sync_point_released(round)?,
             ServerMessage::AllPlayersComplete => self.online_all_players_complete(),
@@ -995,6 +1003,7 @@ impl<T, C> SelectedLiveSession<T, C> {
         self.online.browser = None;
         self.online_end_spectate()?;
         self.online_clear_activities();
+        self.online.proposals = challenge_proposal::ChallengeProposals::default();
         self.online_load_completed_activities();
         let local = self.online.user_id;
         let remotes = players
@@ -1326,6 +1335,9 @@ impl<T, C> SelectedLiveSession<T, C> {
     /// challenge's type and name (`ID_ONLINE_EVENT_CANNOT_CHANGE_LOCATION` for an unknown one).
     fn online_game_change(&mut self, challenge_type: u8, challenge_key: u64) -> Result<(), SelectedLiveError> {
         trace(format_args!("game changes to {challenge_key:016x} (type {challenge_type})"));
+        // PC port addition: the change that comes while a challenge is proposed is that
+        // proposal's, passed; the host's own ends the proposal before it.
+        let passed = self.online_challenge_proposal_passed();
         // FrontEndState_OnlineHubMenu::OnMessage(MT_GameChange): ResetFSAProposal (the server
         // takes no change while a proposal is under way, so none is left to end).
         self.online_reset_proposal()?;
@@ -1337,7 +1349,9 @@ impl<T, C> SelectedLiveSession<T, C> {
             game.round_lock = 0;
         }
         let title = self.online_challenge_list_all(challenge_type)?.into_iter().find(|challenge| challenge.key == challenge_key).map(|challenge| challenge.title);
-        self.online.event_log.add(EventText::plain("ID_ONLINE_EVENT_CHANGED_SETTINGS"));
+        if !passed {
+            self.online.event_log.add(EventText::plain("ID_ONLINE_EVENT_CHANGED_SETTINGS"));
+        }
         self.online.event_log.add(match title {
             Some(title) => EventText::localized("ID_ONLINE_EVENT_LOCATION_CHANGE", vec![crate::online::catalog::challenge_title(challenge_type).to_owned(), title]),
             None => EventText::plain("ID_ONLINE_EVENT_CANNOT_CHANGE_LOCATION"),
@@ -1463,6 +1477,7 @@ impl<T, C> SelectedLiveSession<T, C> {
         self.close_online_hub()?;
         self.online.changing_location = None;
         self.online_clear_activities();
+        self.online.proposals = challenge_proposal::ChallengeProposals::default();
         if let Err(e) = self.online_end_spectate() {
             trace(format_args!("spectating not ended: {e:?}"));
         }
@@ -1495,6 +1510,7 @@ impl<T, C> SelectedLiveSession<T, C> {
         }
         self.online.changing_location = None;
         self.online_clear_activities();
+        self.online.proposals = challenge_proposal::ChallengeProposals::default();
         if let Err(e) = self.online_end_spectate() {
             trace(format_args!("spectating not ended: {e:?}"));
         }
@@ -1521,7 +1537,10 @@ impl<T, C> SelectedLiveSession<T, C> {
     /// goes to the log of a console in the game's world; a joiner hears the options as they are
     /// before it is.
     fn online_challenge_option(&mut self, option: u8, value: u32) {
-        use skate2_net::protocol::option::{INFINITE_ROUNDS, ROUND_LOCK};
+        use skate2_net::protocol::option::{INFINITE_ROUNDS, PROPOSALS, ROUND_LOCK};
+        if option == PROPOSALS {
+            return self.online_proposals_allowed(value != 0);
+        }
         let Some(game) = self.online.game.as_mut() else { return };
         let line = match option {
             INFINITE_ROUNDS if game.infinite_rounds != (value != 0) => {

@@ -1,2 +1,2 @@
-Custom cosmetics from Skate 3 Community Edition now get synced in online
-Serverside fixes
+Fixed more online physics differences for S3 Physics Mode (Online glitches like knockback glitch now works online)
+Synced more online features when crossplaying with Skate 3 Community Edition players

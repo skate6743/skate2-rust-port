@@ -101,6 +101,14 @@ pub mod option {
     /// too, as it joins: a client offers the option only on a server that says so. A game without
     /// such settings, a Skate 2 game's, ignores it.
     pub const CUSTOM_PHYSICS: u8 = 3;
+    /// Any game (PC port addition, as Skate 3's `allow_proposals` game attribute, which its
+    /// game server sets as the game is made and its host changes with `GameRequest` 0xC):
+    /// whether the host lets the game's members propose challenges
+    /// ([`super::challenge_proposal`]). On (1) unless the host turns it off (0); the game's, not
+    /// its challenge's, so the host sets it in any phase. Every member hears its state, on or
+    /// off, as it joins: only a game that has heard it sends
+    /// `ClientMessage::ChallengeProposal`, which an older server cannot decode.
+    pub const PROPOSALS: u8 = 4;
 }
 
 /// `GameReset`'s reset type.
@@ -123,6 +131,68 @@ pub mod proposal {
     pub const TIMEOUT: u8 = 3;
     /// The activity started without the member, who was still on its way into the game's world.
     pub const MISSED: u8 = 4;
+}
+
+/// A challenge proposed to an online game's members (PC port addition;
+/// `ClientMessage::ChallengeProposal`, `ServerMessage::ChallengeProposal`), as Skate 3's Online
+/// Challenge Map proposes one. The first five are its `Message_GameProposal::ProposalType`, and
+/// the rules its game server's: one proposal open at a time, its proposer accepting as it
+/// proposes, and the game changing once more than half of its players have accepted.
+pub mod challenge_proposal {
+    /// A member proposes the challenge.
+    pub const PROPOSE: u8 = 0;
+    /// A member accepts the proposal `id` names, and the server tells every voter who did.
+    pub const ACCEPT: u8 = 1;
+    /// The server proposes it to the members who vote on it, with its `id`, its proposer and
+    /// the milliseconds left to vote.
+    pub const BROADCAST: u8 = 2;
+    /// It ended unpassed: its time ran out, too few of its voters could still accept it, or its
+    /// proposer left the game.
+    pub const TIMEOUT: u8 = 3;
+    /// The host ended it: by its own change of challenge, by starting the challenge, or by
+    /// turning proposals off.
+    pub const OVERRIDDEN: u8 = 4;
+    /// PC port addition: a member declines the proposal `id` names, and the server tells every
+    /// voter who did.
+    pub const DECLINE: u8 = 5;
+    /// PC port addition: the server takes no proposal from the member now, to that member
+    /// alone, `value` saying why ([`refusal`]).
+    pub const REFUSED: u8 = 6;
+    /// PC port addition: the member's game takes challenge proposals, said in each game it
+    /// joins once the server has told it [`super::option::PROPOSALS`]. The server sends
+    /// `ServerMessage::ChallengeProposal`, which an older game cannot decode, to no other.
+    pub const READY: u8 = 7;
+
+    /// How long the members a challenge is proposed to have to vote on it (Skate 3's game
+    /// server gives its `proposaltimeout`, 15 seconds unless configured).
+    pub const TIME: std::time::Duration = std::time::Duration::from_secs(10);
+    /// How long after a member's proposal the server takes its next: one proposal is open at a
+    /// time, so a member proposing again as each of its proposals ends would leave no other
+    /// member a turn. A game counts it from its own proposal's `BROADCAST`, to say so without
+    /// asking.
+    pub const SPACING: std::time::Duration = std::time::Duration::from_secs(20);
+
+    /// Why the server refuses a proposal ([`REFUSED`]).
+    pub mod refusal {
+        /// Another proposal is open (Skate 3's `GameChangeBusy` 0).
+        pub const BUSY: u8 = 0;
+        /// The game is about to change challenge (Skate 3's `GameChangeBusy` 1).
+        pub const MOVING: u8 = 1;
+        /// The host has turned proposals off.
+        pub const DISABLED: u8 = 2;
+        /// The game is out of lobby skate: its challenge loads, plays or shows its results.
+        pub const IN_CHALLENGE: u8 = 3;
+        /// The game is at that challenge already.
+        pub const ALREADY_THERE: u8 = 4;
+        /// No more than half of the members who would vote could accept it: the games of the
+        /// others take no proposals, or lack the challenge.
+        pub const TOO_FEW_VOTERS: u8 = 5;
+        /// The member's last proposal is too recent.
+        pub const TOO_SOON: u8 = 6;
+        /// Not a proposal the game makes: from a member whose skater is not in the game's
+        /// world, in a ranked game, or of a challenge its own build lacks.
+        pub const INVALID: u8 = 7;
+    }
 }
 
 /// `Sk8::Net::TimerType` of `GameTimer`.
@@ -618,6 +688,12 @@ pub enum ClientMessage {
     /// The Online options' Join By Code (PC port addition): the game with that lobby code
     /// ([`lobby_code`]), private or not; else `PlayNowResult` says why.
     JoinByCode { code: u32 },
+    /// A challenge proposed to the game's members (PC port addition, [`challenge_proposal`]):
+    /// [`challenge_proposal::PROPOSE`] with the challenge, [`challenge_proposal::ACCEPT`] or
+    /// [`challenge_proposal::DECLINE`] with the proposal's `id`, or
+    /// [`challenge_proposal::READY`]. Sent only to a server that has told the game
+    /// [`option::PROPOSALS`].
+    ChallengeProposal { kind: u8, id: u32, challenge_type: u8, challenge_key: u64 },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -695,6 +771,13 @@ pub enum ServerMessage {
     /// makes the game after `GameJoined`, and to each member the game is handed to after
     /// `HostChanged`.
     LobbyCode { code: u32 },
+    /// A challenge proposed to the game's members (PC port addition, [`challenge_proposal`]),
+    /// [`challenge_proposal::ACCEPT`] to [`challenge_proposal::REFUSED`], only to members whose
+    /// game said [`challenge_proposal::READY`]: the proposal's `id` and challenge, the member it
+    /// is about (the proposer of a broadcast, the member who accepted or declined) and `value`,
+    /// the milliseconds a broadcast leaves to vote or why a proposal was refused
+    /// ([`challenge_proposal::refusal`]).
+    ChallengeProposal { kind: u8, id: u32, challenge_type: u8, challenge_key: u64, user_id: u64, value: u32 },
 }
 
 /// A run: its first tick and length, the frames it is coded against as their distance back from
@@ -858,6 +941,13 @@ impl ClientMessage {
                 w.u8(27);
                 w.u32(*code);
             }
+            Self::ChallengeProposal { kind, id, challenge_type, challenge_key } => {
+                w.u8(28);
+                w.u8(*kind);
+                w.u32(*id);
+                w.u8(*challenge_type);
+                w.u64(*challenge_key);
+            }
         }
         w.into_vec()
     }
@@ -961,6 +1051,18 @@ impl ClientMessage {
             25 => Self::Carry { session: r.u32()?, data: r.bytes(MAX_CARRY)?.to_vec() },
             26 => Self::EnterChallenge,
             27 => Self::JoinByCode { code: r.u32()? },
+            28 => {
+                let kind = r.u8()?;
+                if !matches!(kind, challenge_proposal::PROPOSE | challenge_proposal::ACCEPT | challenge_proposal::DECLINE | challenge_proposal::READY) {
+                    return Err(DecodeError("challenge proposal type"));
+                }
+                let id = r.u32()?;
+                let challenge_type = r.u8()?;
+                if challenge_type >= challenge::COUNT {
+                    return Err(DecodeError("challenge type"));
+                }
+                Self::ChallengeProposal { kind, id, challenge_type, challenge_key: r.u64()? }
+            }
             _ => return Err(DecodeError("unknown client message")),
         };
         r.finish()?;
@@ -1137,6 +1239,15 @@ impl ServerMessage {
                 w.u8(32);
                 w.u32(*code);
             }
+            Self::ChallengeProposal { kind, id, challenge_type, challenge_key, user_id, value } => {
+                w.u8(33);
+                w.u8(*kind);
+                w.u32(*id);
+                w.u8(*challenge_type);
+                w.u64(*challenge_key);
+                w.u64(*user_id);
+                w.u32(*value);
+            }
         }
         w.into_vec()
     }
@@ -1231,6 +1342,18 @@ impl ServerMessage {
             30 => Self::ChallengeJoining,
             31 => Self::ChallengeCarry(r.bytes(MAX_CARRY)?.to_vec()),
             32 => Self::LobbyCode { code: r.u32()? },
+            33 => {
+                let kind = r.u8()?;
+                if !(challenge_proposal::ACCEPT..=challenge_proposal::REFUSED).contains(&kind) {
+                    return Err(DecodeError("challenge proposal type"));
+                }
+                let id = r.u32()?;
+                let challenge_type = r.u8()?;
+                if challenge_type >= challenge::COUNT {
+                    return Err(DecodeError("challenge type"));
+                }
+                Self::ChallengeProposal { kind, id, challenge_type, challenge_key: r.u64()?, user_id: r.u64()?, value: r.u32()? }
+            }
             _ => return Err(DecodeError("unknown server message")),
         };
         r.finish()?;
@@ -1305,6 +1428,11 @@ mod tests {
             ClientMessage::Carry { session: 7, data: vec![1, 2, 3] },
             ClientMessage::EnterChallenge,
             ClientMessage::JoinByCode { code: 482_913 },
+            ClientMessage::GameRequest { request: request::SET_CHALLENGE_OPTION, value: u64::from(option::PROPOSALS) },
+            ClientMessage::ChallengeProposal { kind: challenge_proposal::READY, id: 0, challenge_type: 0, challenge_key: 0 },
+            ClientMessage::ChallengeProposal { kind: challenge_proposal::PROPOSE, id: 0, challenge_type: challenge::HALL_OF_MEAT, challenge_key: 0x433d_b94f_fbfa_c4a9 },
+            ClientMessage::ChallengeProposal { kind: challenge_proposal::ACCEPT, id: 7, challenge_type: 0, challenge_key: 0 },
+            ClientMessage::ChallengeProposal { kind: challenge_proposal::DECLINE, id: u32::MAX, challenge_type: 0, challenge_key: 0 },
         ];
         for message in messages {
             assert_eq!(ClientMessage::decode(&message.encode()).unwrap(), message);
@@ -1363,6 +1491,20 @@ mod tests {
             ServerMessage::ChallengeJoining,
             ServerMessage::ChallengeCarry(vec![9; 40]),
             ServerMessage::LobbyCode { code: lobby_code::LAST },
+            ServerMessage::ChallengeOption { option: option::PROPOSALS, value: 0 },
+            ServerMessage::ChallengeProposal { kind: challenge_proposal::BROADCAST, id: 3, challenge_type: challenge::ONLINE_FREE_SKATE, challenge_key: 0x34, user_id: 6, value: 10_000 },
+            ServerMessage::ChallengeProposal { kind: challenge_proposal::ACCEPT, id: 3, challenge_type: challenge::SKATE, challenge_key: 0x34, user_id: 9, value: 0 },
+            ServerMessage::ChallengeProposal { kind: challenge_proposal::DECLINE, id: 3, challenge_type: challenge::SKATE, challenge_key: 0x34, user_id: 9, value: 0 },
+            ServerMessage::ChallengeProposal { kind: challenge_proposal::TIMEOUT, id: 3, challenge_type: challenge::SKATE, challenge_key: 0x34, user_id: 0, value: 0 },
+            ServerMessage::ChallengeProposal { kind: challenge_proposal::OVERRIDDEN, id: 3, challenge_type: challenge::SKATE, challenge_key: 0x34, user_id: 0, value: 0 },
+            ServerMessage::ChallengeProposal {
+                kind: challenge_proposal::REFUSED,
+                id: 0,
+                challenge_type: challenge::ONE_UP,
+                challenge_key: 0x34,
+                user_id: 0,
+                value: u32::from(challenge_proposal::refusal::TOO_FEW_VOTERS),
+            },
         ];
         for message in messages {
             assert_eq!(ServerMessage::decode(&message.encode()).unwrap(), message);
@@ -1376,6 +1518,23 @@ mod tests {
         assert!(ClientMessage::decode(&client(proposal::MISSED)).is_err());
         let server = ServerMessage::GameProposal { kind: proposal::MISSED + 1, activity: 1, user_id: 1, timeout: 0 }.encode();
         assert!(ServerMessage::decode(&server).is_err());
+    }
+
+    #[test]
+    fn a_challenge_proposal_carries_only_the_types_its_side_sends() {
+        let client = |kind, challenge_type| ClientMessage::ChallengeProposal { kind, id: 1, challenge_type, challenge_key: 1 }.encode();
+        for kind in [challenge_proposal::BROADCAST, challenge_proposal::TIMEOUT, challenge_proposal::OVERRIDDEN, challenge_proposal::REFUSED, challenge_proposal::READY + 1] {
+            assert!(ClientMessage::decode(&client(kind, challenge::SKATE)).is_err(), "only the server sends {kind}");
+        }
+        assert!(ClientMessage::decode(&client(challenge_proposal::PROPOSE, challenge::COUNT)).is_err(), "a challenge type past the last");
+        let server = |kind, challenge_type| ServerMessage::ChallengeProposal { kind, id: 1, challenge_type, challenge_key: 1, user_id: 1, value: 0 }.encode();
+        for kind in [challenge_proposal::PROPOSE, challenge_proposal::READY] {
+            assert!(ServerMessage::decode(&server(kind, challenge::SKATE)).is_err(), "only a game sends {kind}");
+        }
+        assert!(ServerMessage::decode(&server(challenge_proposal::BROADCAST, challenge::COUNT)).is_err(), "a challenge type past the last");
+        let mut longer = server(challenge_proposal::BROADCAST, challenge::SKATE);
+        longer.push(0);
+        assert!(ServerMessage::decode(&longer).is_err(), "bytes past the message");
     }
 
     #[test]

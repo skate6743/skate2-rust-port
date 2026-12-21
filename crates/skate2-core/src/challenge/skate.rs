@@ -10,6 +10,7 @@ use super::{
     mission::MissionFrame,
     system::World,
 };
+use crate::physical_player_phys_out::conditioners;
 
 type R = LuaResult<Vec<Value>>;
 
@@ -347,10 +348,30 @@ fn trick_by_index(db: &AttribDb, index: i32) -> Option<u64> {
     usize::try_from(index).ok().and_then(|i| db.leaf_collections(TRICK_CLASS).get(i).copied())
 }
 
-/// `TrickScoringSettings::GetTrickNameHal` (`0x82601c80`): the trick's `mTrickNameHal`.
+/// Skate 3 physics mode (PC port): the trick index of the Skate 3-only scorable `id`, which
+/// has no `scoring_trick` collection here. It is the database's trick count plus the
+/// scorable's place in TU3's catalog, as the physics' `TrickDatabase::lookup` numbers it, so
+/// the trick a script sets is the one a skater's scoring matches. In TU3 the trick has its
+/// own collection and index (`GetTrickIndexFromScorableID` `0x8283d8f8`).
+fn skate3_only_index(db: &AttribDb, id: i32) -> Option<i32> {
+    let offset = conditioners::skate3_only_trick_offset(id)?;
+    i32::try_from(db.leaf_collections(TRICK_CLASS).len() + offset).ok()
+}
+
+/// The place in TU3's catalog of the Skate 3-only trick a trick index past the database's
+/// tricks names (`skate3_only_index`).
+fn skate3_only_offset(db: &AttribDb, index: i32) -> Option<usize> {
+    let offset = usize::try_from(index).ok()?.checked_sub(db.leaf_collections(TRICK_CLASS).len())?;
+    conditioners::skate3_only_trick_name(offset).map(|_| offset)
+}
+
+/// `TrickScoringSettings::GetTrickNameHal` (`0x82601c80`): the trick's `mTrickNameHal`. A
+/// Skate 3-only trick's is its Skate 3 record's.
 #[must_use]
 pub fn trick_name_hal(db: &AttribDb, index: i32) -> Option<String> {
-    let key = trick_by_index(db, index)?;
+    let Some(key) = trick_by_index(db, index) else {
+        return skate3_only_offset(db, index).and_then(conditioners::skate3_only_trick_hal);
+    };
     db.layout_text(TRICK_CLASS, key, 0).map(str::to_owned)
 }
 
@@ -363,6 +384,19 @@ pub fn trick_gesture(db: &AttribDb, index: i32) -> u32 {
         .and_then(|a| a.data(0))
         .and_then(|at| db.bytes(at, 4))
         .map_or(0, |b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
+}
+
+/// The trick's gesture as the S.K.A.T.E. HUD names it: `GetGestureString` (`0x82644cf8`) of
+/// `trick_gesture`. A Skate 3-only trick's is the first input's gesture of its Skate 3 record,
+/// by TU3's gesture names (`ABDHUDData::SetTrickRefresh` `0x8266ab18`).
+#[must_use]
+pub fn trick_gesture_string(db: &AttribDb, index: i32) -> &'static str {
+    if trick_by_index(db, index).is_none()
+        && let Some(gesture) = skate3_only_offset(db, index).and_then(conditioners::skate3_only_trick_gesture)
+    {
+        return gesture;
+    }
+    super::tutorial_hud::gesture_string(trick_gesture(db, index))
 }
 
 // ---- Skate ----------------------------------------------------------------
@@ -461,22 +495,28 @@ fn trick_get_scorable_name(_: &mut Lua<World>, _: &mut World, call: &NativeCall)
 }
 
 /// `Trick.GetTrickIndexFromScorableID(id)` (`0x8287f638`): the trick database index of the
-/// scorable's name, -1 for an invalid scorable or trick.
+/// scorable's name, -1 for an invalid scorable or trick. A Skate 3-only scorable's trick is
+/// numbered past the database's (`skate3_only_index`).
 fn trick_get_index_from_scorable(_: &mut Lua<World>, world: &mut World, call: &NativeCall) -> R {
-    let index = crate::physical_player_phys_out::conditioners::scorable_id_string(get_int(call, 0))
+    let id = get_int(call, 0);
+    let index = crate::physical_player_phys_out::conditioners::scorable_id_string(id)
         .and_then(|name| trick_index_by_name(&world.db, name))
+        .or_else(|| skate3_only_index(&world.db, id))
         .unwrap_or(-1);
     Ok(vec![int(index)])
 }
 
 /// `Trick.GetTrickName(index)` (`0x8287f6b0`): `TrickScoringSettings::GetTrickName`
 /// (`0x82df2550`), the trick's scorable's `gScorableInfo` name, or the empty string for an
-/// invalid trick.
+/// invalid trick. A Skate 3-only trick's is its scorable's name in TU3's catalog.
 fn trick_get_trick_name(_: &mut Lua<World>, world: &mut World, call: &NativeCall) -> R {
-    let name = trick_by_index(&world.db, get_int(call, 0)).map(|key| {
-        let scorable = world.db.layout_word(TRICK_CLASS, key, SCORABLE_ID_WORD);
-        crate::physical_player_phys_out::conditioners::scorable_id_string(scorable.cast_signed()).unwrap_or("INVALID").to_owned()
-    });
+    let index = get_int(call, 0);
+    let name = trick_by_index(&world.db, index)
+        .map(|key| {
+            let scorable = world.db.layout_word(TRICK_CLASS, key, SCORABLE_ID_WORD);
+            crate::physical_player_phys_out::conditioners::scorable_id_string(scorable.cast_signed()).unwrap_or("INVALID").to_owned()
+        })
+        .or_else(|| skate3_only_offset(&world.db, index).and_then(conditioners::skate3_only_trick_name).map(str::to_owned));
     Ok(vec![Value::from(name.unwrap_or_default().as_str())])
 }
 

@@ -573,10 +573,15 @@ pub(super) fn localized_format_string(assets: &Assets, label: &str, arguments: &
     format_explicit(assets, &packed_string(assets, label.as_bytes()), &arguments, false)
 }
 
-/// `FormatString` with the string parameters supplied by CentralHUD (0x826bbf60).
+/// `FormatString` with the string parameters supplied by CentralHUD (0x826bbf60). PC port: a
+/// label that starts with `#` is the format itself, as literal text (`Assets::initial_text`).
 pub(super) fn format_string_text(assets: &Assets, label: &str, arguments: &[String]) -> RenderResult<Vec<u16>> {
     let arguments: Vec<Vec<u8>> = arguments.iter().map(|value| value.as_bytes().to_vec()).collect();
-    format_explicit(assets, &packed_string(assets, label.as_bytes()), &arguments, true)
+    let format = match label.strip_prefix('#') {
+        Some(literal) => literal.encode_utf16().collect(),
+        None => packed_string(assets, label.as_bytes()),
+    };
+    format_explicit(assets, &format, &arguments, true)
 }
 
 /// `FormatString(string, label, value)` (`0x8297fe70`) with one integer: the
