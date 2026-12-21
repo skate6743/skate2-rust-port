@@ -222,6 +222,9 @@ struct Connection {
     /// The custom items extension's state, for a connection whose connect asked for it and
     /// whose accept granted it (PC port addition); `None` for every other, a Skate 2 game's.
     items: Option<items::ItemConnection>,
+    /// Its connect asked for the custom items extension, which only a Skate 3 Community Edition
+    /// game does: the moderation panel lists it as a Skate 3 client (PC port addition).
+    skate3: bool,
 }
 
 #[derive(Debug)]
@@ -305,6 +308,8 @@ struct Game {
     /// The host's Round Lock (`option::ROUND_LOCK`, PC port addition): the round start every
     /// round of a 1-Up begins at, from 1; 0 without one.
     round_lock: u32,
+    /// The host's Custom Physics (`option::CUSTOM_PHYSICS`, PC port addition).
+    custom_physics: bool,
     /// The session of the challenge the host ended (`request::END_CHALLENGE`), told once.
     ended: Option<u32>,
     /// The session of the Spot Battle or 1-Up whose participants were told a player waits to
@@ -675,6 +680,7 @@ impl ServerCore {
                 play_now: Bucket::full(PLAY_NOW_RATE, now),
                 lobby_list: Bucket::full(LOBBY_LIST_RATE, now),
                 items: grant.map(|_| items::ItemConnection::new(now)),
+                skate3: features.is_some(),
             },
         );
         self.by_addr.insert(addr, id);
@@ -1018,6 +1024,7 @@ impl ServerCore {
                         activity: None,
                         infinite_rounds: false,
                         round_lock: 0,
+                        custom_physics: false,
                         ended: None,
                         joining: None,
                         left_challenge: BTreeSet::new(),
@@ -1236,6 +1243,7 @@ impl ServerCore {
         let options: Vec<ServerMessage> = [
             game.infinite_rounds.then_some(ServerMessage::ChallengeOption { option: option::INFINITE_ROUNDS, value: 1 }),
             (game.round_lock != 0).then_some(ServerMessage::ChallengeOption { option: option::ROUND_LOCK, value: game.round_lock }),
+            game.custom_physics.then_some(ServerMessage::ChallengeOption { option: option::CUSTOM_PHYSICS, value: 1 }),
         ]
         .into_iter()
         .flatten()
@@ -1681,7 +1689,8 @@ impl ServerCore {
             request::SET_CHALLENGE_OPTION => {
                 let Some(game) = self.games.get_mut(&game_id) else { return };
                 let (kind, setting) = (u8::try_from(value & 0xff).unwrap_or(0), value >> 8);
-                if !matches!(game.phase, GamePhase::LobbySkate) {
+                // Custom Physics is the game's: the host sets it in any phase.
+                if kind != option::CUSTOM_PHYSICS && !matches!(game.phase, GamePhase::LobbySkate) {
                     return;
                 }
                 let told = match kind {
@@ -1704,6 +1713,15 @@ impl ServerCore {
                         game.round_lock = round;
                         (self.log)(&format!("game {game_id}'s host set the round lock to {round}"));
                         round
+                    }
+                    option::CUSTOM_PHYSICS => {
+                        let on = setting != 0;
+                        if game.custom_physics == on {
+                            return;
+                        }
+                        game.custom_physics = on;
+                        (self.log)(&format!("game {game_id}'s host turned custom physics {}", if on { "on" } else { "off" }));
+                        u32::from(on)
                     }
                     _ => return,
                 };
@@ -2339,6 +2357,7 @@ impl ServerCore {
                     name: user.name.clone(),
                     address: moderation::address(connection.addr.ip()),
                     version: user.version.clone(),
+                    skate3: connection.skate3,
                     game: user.game.map(|game| (game, self.is_host(game, user.id))),
                     online: now.saturating_duration_since(connection.opened),
                     hardware_ids: user.hardware.len(),

@@ -94,6 +94,12 @@ pub mod option {
     /// The highest round [`ROUND_LOCK`] takes. A game knows how many starts its 1-Up has, the
     /// server does not.
     pub const MAX_ROUND_LOCK: u32 = 32;
+    /// Any game (PC port addition): the host lets each player skate with its own physics
+    /// settings (a Skate 3 Community Edition player's Realistic Mod) instead of the stock ones.
+    /// Off (0) unless the host turns it on (1); the game's, not its challenge's, so the host sets
+    /// it in any phase and it stays when the challenge changes. A game without such settings, a
+    /// Skate 2 game's, ignores it.
+    pub const CUSTOM_PHYSICS: u8 = 3;
 }
 
 /// `GameReset`'s reset type.

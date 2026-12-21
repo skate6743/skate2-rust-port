@@ -424,6 +424,50 @@ fn the_host_s_infinite_rounds_reaches_every_member_and_later_joiners() {
     assert!(options_heard(&net.messages(guest)).is_empty(), "the battle in play keeps the rounds it loaded with");
 }
 
+fn custom_physics(on: bool) -> ClientMessage {
+    ClientMessage::GameRequest { request: request::SET_CHALLENGE_OPTION, value: u64::from(option::CUSTOM_PHYSICS) | u64::from(on) << 8 }
+}
+
+fn custom_physics_heard(messages: &[ServerMessage]) -> Vec<u32> {
+    messages
+        .iter()
+        .filter_map(|message| match message {
+            ServerMessage::ChallengeOption { option: option::CUSTOM_PHYSICS, value } => Some(*value),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The host's Custom Physics is the game's: every member hears each change once, a later joiner
+/// hears it on, and the host changes it while a challenge plays too.
+#[test]
+fn the_host_s_custom_physics_reaches_every_member_in_any_phase() {
+    let mut net = Net::new();
+    let players = lobby_with_ids(&mut net, &["Host", "Guest"], challenge::OWN_THE_SPOT);
+    let (host, guest) = (players[0].0, players[1].0);
+    net.send(host, &custom_physics(true));
+    net.send(host, &custom_physics(true));
+    net.run(100);
+    assert_eq!(custom_physics_heard(&net.messages(host)), [1]);
+    assert_eq!(custom_physics_heard(&net.messages(guest)), [1]);
+    let late = net.add("Late");
+    net.run(100);
+    net.send(late, &ClientMessage::PlayNow(PlayNow { challenge_type: challenge::OWN_THE_SPOT, ..match play(PlayNowMode::Custom, false, None) {
+        ClientMessage::PlayNow(request) => request,
+        _ => unreachable!("a search"),
+    } }));
+    net.run(100);
+    let heard = net.messages(late);
+    let joined = heard.iter().position(|message| matches!(message, ServerMessage::GameJoined { .. })).expect("the joiner joins in lobby skate");
+    assert_eq!(custom_physics_heard(&heard[joined..]), [1], "after the game it joined");
+    net.messages(host);
+    net.messages(guest);
+    challenge(&mut net, &[host, guest, late]);
+    net.send(host, &custom_physics(false));
+    net.run(100);
+    assert_eq!(custom_physics_heard(&net.messages(guest)), [0], "while the battle plays");
+}
+
 fn round_lock(round: u32) -> ClientMessage {
     ClientMessage::GameRequest { request: request::SET_CHALLENGE_OPTION, value: u64::from(option::ROUND_LOCK) | u64::from(round) << 8 }
 }

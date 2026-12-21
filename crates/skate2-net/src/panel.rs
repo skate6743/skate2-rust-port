@@ -102,6 +102,9 @@ pub struct Player {
     pub address: IpAddr,
     /// The game version its hello named.
     pub version: String,
+    /// A Skate 3 Community Edition game (its connect asked for the custom items extension), else
+    /// a Skate 2 game: a Skate 3 client names Skate 2's version to join.
+    pub skate3: bool,
     /// Its game, and whether it hosts it.
     pub game: Option<(u32, bool)>,
     /// How long it has been connected.
@@ -687,10 +690,10 @@ fn render(view: &View, key: &str, notice: Option<&str>, reference: &dyn Fn(IpAdd
     let _ = write!(
         page,
         "<section>\n<h2>Players</h2>\n<form method=\"post\" action=\"{url}\" class=\"layout\">\n<div class=\"table\"><table>\n\
-         <thead><tr><th></th><th>Name</th><th>Game</th><th>Online for</th><th>Version</th><th>HWIDs</th><th>Chat</th><th>Matchmaking</th></tr></thead>\n<tbody>\n"
+         <thead><tr><th></th><th>Name</th><th>Client</th><th>Game</th><th>Online for</th><th>Version</th><th>HWIDs</th><th>Chat</th><th>Matchmaking</th></tr></thead>\n<tbody>\n"
     );
     if view.players.is_empty() {
-        page.push_str("<tr><td class=\"empty\" colspan=\"8\">No one is signed in.</td></tr>\n");
+        page.push_str("<tr><td class=\"empty\" colspan=\"9\">No one is signed in.</td></tr>\n");
     }
     let tag = |shadowbanned: bool| if shadowbanned { "<span class=\"tag\">shadowbanned</span>" } else { "" };
     for (index, player) in view.players.iter().enumerate() {
@@ -702,9 +705,10 @@ fn render(view: &View, key: &str, notice: Option<&str>, reference: &dyn Fn(IpAdd
         let _ = writeln!(
             page,
             "<tr><td class=\"pick\"><input type=\"checkbox\" id=\"p{index}\" name=\"player\" value=\"{}\"></td><td><label for=\"p{index}\">{}</label></td>\
-             <td>{game}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
+             <td>{}</td><td>{game}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
             escape(&format!("{}|{}", reference(player.address), player.name)),
             escape(&player.name),
+            if player.skate3 { "Skate 3" } else { "Skate 2" },
             duration(player.online),
             escape(&player.version),
             player.hardware_ids,
@@ -794,6 +798,7 @@ mod tests {
                 name: "O'Neil".into(),
                 address: ip("10.0.0.2"),
                 version: "<script>alert(1)</script>".into(),
+                skate3: true,
                 game: Some((3, true)),
                 online: Duration::from_secs(75),
                 hardware_ids: 2,
@@ -902,7 +907,7 @@ mod tests {
             let page = String::from_utf8(response.body.clone()).unwrap();
             assert!(page.contains(&format!("value=\"{}|O&#39;Neil\"", panel.reference(ip("10.0.0.2")))), "{page}");
             assert!(page.contains("&lt;script&gt;alert(1)&lt;/script&gt;") && !page.contains("<script"));
-            assert!(page.contains("3 (host)") && page.contains("1 min") && page.contains(">shadowbanned<"));
+            assert!(page.contains("<td>Skate 3</td><td>3 (host)</td>") && page.contains("1 min") && page.contains(">shadowbanned<"));
             assert!(page.contains(&format!("value=\"chat|{}|Spammer\"", panel.reference(ip("198.51.100.2")))));
             assert!(page.contains(&format!("value=\"matchmaking|{}|Lurker\"", panel.reference(ip("198.51.100.3")))) && page.contains(">Matchmaking shadowban<"));
             assert_eq!(page.matches("value=\"matchmaking-shadowban\"").count(), 2, "for the players and for the bans' players");
