@@ -56,8 +56,9 @@ enum Stand {
     Break { until: Instant },
     /// `commentators`: when it starts without them.
     Waiting { until: Instant, commentators: Instant },
-    /// The game's challenge `session` is a game of the match between these players.
-    Playing { session: u32, users: [u64; 2] },
+    /// The game's challenge `session` is a game of the match between these players; `over` once its result is
+    /// counted, while its results show.
+    Playing { session: u32, users: [u64; 2], over: bool },
 }
 
 #[derive(Debug)]
@@ -200,6 +201,8 @@ impl Tournament {
             Stand::Idle => (Stage::Idle, 0),
             Stand::Break { until } => (Stage::Break, left(until)),
             Stand::Waiting { until, .. } => (Stage::Waiting, left(until)),
+            // The bracket is at the next match already.
+            Stand::Playing { over: true, .. } => (Stage::Break, 0),
             Stand::Playing { .. } => (Stage::Playing, 0),
         };
         State {
@@ -541,8 +544,8 @@ impl ServerCore {
         let Some(game) = self.games.get_mut(&game_id) else { return };
         let session = game.session;
         let Some(tournament) = game.tournament.as_mut() else { return };
-        let Stand::Playing { session: playing, users } = tournament.stand else { return };
-        if playing != session {
+        let Stand::Playing { session: playing, users, ref mut over } = tournament.stand else { return };
+        if playing != session || std::mem::replace(over, true) {
             return;
         }
         if let Some(side) = winner(rows, users) {
@@ -665,7 +668,7 @@ impl ServerCore {
         let Some(game) = self.games.get_mut(&game_id) else { return };
         let session = game.session;
         if let Some(tournament) = game.tournament.as_mut() {
-            tournament.stand = Stand::Playing { session, users };
+            tournament.stand = Stand::Playing { session, users, over: false };
         }
     }
 }

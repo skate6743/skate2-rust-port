@@ -164,6 +164,7 @@ fn a_tournament_plays_from_the_first_match_to_its_champion() {
             if participants.iter().filter(|&&user| user != 0).count() == 2 && users.iter().all(|user| participants.contains(user)))));
         let side = users.iter().position(|&user| user == champion).unwrap_or(0);
         event.finish(users, side);
+        assert_ne!(event.state().stage, Stage::Playing, "the results show, and the bracket is at the next match");
         played += 1;
         assert!(played <= 7);
         event.skate(12_000);
