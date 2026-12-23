@@ -1,8 +1,8 @@
 //! The moderation panel (PC port addition): an HTTP page at `/moderationpanel` on the port
 //! `server-config.json` names ([`crate::moderation`]). It lists the signed-in players and the
 //! bans in force: a ticked player, or the player of a ticked ban, can be chat-shadowbanned,
-//! matchmaking-shadowbanned, IP-banned or HWID-banned, and a ticked ban lifted. A browser without
-//! the panel's cookie gets a form that asks for the key in `moderation-key.txt`, hidden as it is
+//! matchmaking-shadowbanned, custom-items-shadowbanned, IP-banned or HWID-banned, and a ticked ban
+//! lifted. A browser without the panel's cookie gets a form that asks for the key in `moderation-key.txt`, hidden as it is
 //! typed; the key opens the panel and leaves the cookie, so the browser is asked once. The key
 //! stands in no address and on no page, for whoever watches the screen. An address that sent
 //! [`MAX_FAILURES`] wrong keys is turned away for the rest of [`FAILURE_WINDOW`], whatever key it
@@ -82,21 +82,29 @@ pub enum Action {
     ChatShadowban(Vec<(IpAddr, String)>),
     /// Matchmaking-shadowbans these addresses, each under the name it was shown with.
     MatchmakingShadowban(Vec<(IpAddr, String)>),
+    /// Custom-items-shadowbans these addresses, each under the name it was shown with.
+    ItemShadowban(Vec<(IpAddr, String)>),
     /// Bans these addresses, each under the name it was shown with.
     IpBan(Vec<(IpAddr, String)>),
     /// Bans the machines of the players these addresses and names were shown for: the hardware IDs
     /// their games signed in with.
     HwidBan(Vec<(IpAddr, String)>),
-    /// Lifts these chat shadowbans, matchmaking shadowbans and IP bans, and the hardware bans with
-    /// these ids.
-    Lift { chat: Vec<IpAddr>, matchmaking: Vec<IpAddr>, ip: Vec<IpAddr>, hardware: Vec<String> },
+    /// Lifts these chat shadowbans, matchmaking shadowbans, custom items shadowbans and IP bans,
+    /// and the hardware bans with these ids.
+    Lift { chat: Vec<IpAddr>, matchmaking: Vec<IpAddr>, items: Vec<IpAddr>, ip: Vec<IpAddr>, hardware: Vec<String> },
 }
 
 impl Action {
     fn is_empty(&self) -> bool {
         match self {
-            Self::ChatShadowban(players) | Self::MatchmakingShadowban(players) | Self::IpBan(players) | Self::HwidBan(players) => players.is_empty(),
-            Self::Lift { chat, matchmaking, ip, hardware } => chat.is_empty() && matchmaking.is_empty() && ip.is_empty() && hardware.is_empty(),
+            Self::ChatShadowban(players)
+            | Self::MatchmakingShadowban(players)
+            | Self::ItemShadowban(players)
+            | Self::IpBan(players)
+            | Self::HwidBan(players) => players.is_empty(),
+            Self::Lift { chat, matchmaking, items, ip, hardware } => {
+                chat.is_empty() && matchmaking.is_empty() && items.is_empty() && ip.is_empty() && hardware.is_empty()
+            }
         }
     }
 }
@@ -119,6 +127,7 @@ pub struct Player {
     pub hardware_ids: usize,
     pub chat_shadowbanned: bool,
     pub matchmaking_shadowbanned: bool,
+    pub items_shadowbanned: bool,
 }
 
 /// A hardware ban, as the page lists it.
@@ -137,6 +146,7 @@ pub struct View {
     pub games: usize,
     pub chat_shadowbans: Vec<(IpAddr, String)>,
     pub matchmaking_shadowbans: Vec<(IpAddr, String)>,
+    pub item_shadowbans: Vec<(IpAddr, String)>,
     pub ip_bans: Vec<(IpAddr, String)>,
     pub hardware_bans: Vec<HardwareBanRow>,
 }
@@ -468,7 +478,7 @@ impl Panel {
     fn list(&self, view: &View, now: Instant) {
         let mut shown = self.shown.lock().unwrap_or_else(PoisonError::into_inner);
         shown.retain(|_, (_, listed)| now.saturating_duration_since(*listed) < SHOWN_TIME);
-        let bans = view.chat_shadowbans.iter().chain(&view.matchmaking_shadowbans).chain(&view.ip_bans).map(|(address, _)| *address);
+        let bans = view.chat_shadowbans.iter().chain(&view.matchmaking_shadowbans).chain(&view.item_shadowbans).chain(&view.ip_bans).map(|(address, _)| *address);
         for address in view.players.iter().map(|player| player.address).chain(bans) {
             shown.insert(self.reference(address), (Target::Address(address), now));
         }
@@ -511,8 +521,8 @@ enum Checked {
 }
 
 /// The action a posted form asks: its `action`, and the players (`reference|name`) or bans
-/// (`kind|reference|name`, the kind `chat`, `matchmaking`, `ip` or `hwid`) it ticked, `target`
-/// giving what each reference stands for. A ban takes the ticked players and the players of the
+/// (`kind|reference|name`, the kind `chat`, `matchmaking`, `items`, `ip` or `hwid`) it ticked,
+/// `target` giving what each reference stands for. A ban takes the ticked players and the players of the
 /// ticked bans (a hardware ban's: the address its machine's game last came from), each address
 /// under the name it was shown with, once; a lift takes the ticked bans. The outcome for the page
 /// instead when it ticked none the panel still knows.
@@ -540,20 +550,22 @@ fn action(form: &str, target: impl Fn(&str) -> Option<Target>) -> Result<Action,
     let action = match values("action").next() {
         Some("chat-shadowban") => Action::ChatShadowban(players()),
         Some("matchmaking-shadowban") => Action::MatchmakingShadowban(players()),
+        Some("item-shadowban") => Action::ItemShadowban(players()),
         Some("ip-ban") => Action::IpBan(players()),
         Some("hwid-ban") => Action::HwidBan(players()),
         Some("lift") => {
-            let (mut chat, mut matchmaking, mut ip, mut hardware) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+            let (mut chat, mut matchmaking, mut items, mut ip, mut hardware) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
             for (kind, reference, _) in bans() {
                 match (kind, target(reference)) {
                     ("chat", Some(found)) => chat.extend(found.address()),
                     ("matchmaking", Some(found)) => matchmaking.extend(found.address()),
+                    ("items", Some(found)) => items.extend(found.address()),
                     ("ip", Some(found)) => ip.extend(found.address()),
                     ("hwid", Some(Target::HardwareBan(id, _))) => hardware.push(id),
                     _ => {}
                 }
             }
-            Action::Lift { chat, matchmaking, ip, hardware }
+            Action::Lift { chat, matchmaking, items, ip, hardware }
         }
         _ => return Err("Nothing was ticked."),
     };
@@ -747,6 +759,7 @@ button.danger{color:var(--danger);border-color:var(--danger)}
 /// The actions that ban the ticked players, or the players of the ticked bans.
 const BAN_BUTTONS: &str = "<button type=\"submit\" name=\"action\" value=\"chat-shadowban\">Chat Shadowban</button>\
      <button type=\"submit\" name=\"action\" value=\"matchmaking-shadowban\">Matchmaking Shadowban</button>\
+     <button type=\"submit\" name=\"action\" value=\"item-shadowban\">Custom Items Shadowban</button>\
      <button type=\"submit\" name=\"action\" value=\"ip-ban\" class=\"danger\">IP Ban</button>\
      <button type=\"submit\" name=\"action\" value=\"hwid-ban\" class=\"danger\">HWID Ban</button>";
 
@@ -792,10 +805,10 @@ fn render(view: &View, notice: Option<&str>, reference: &dyn Fn(IpAddr) -> Strin
     let _ = write!(
         page,
         "<section>\n<h2>Players</h2>\n<form method=\"post\" action=\"{PATH}\" class=\"layout\">\n<div class=\"table\"><table>\n\
-         <thead><tr><th></th><th>Name</th><th>Client</th><th>Game</th><th>Online for</th><th>Version</th><th>HWIDs</th><th>Chat</th><th>Matchmaking</th></tr></thead>\n<tbody>\n"
+         <thead><tr><th></th><th>Name</th><th>Client</th><th>Game</th><th>Online for</th><th>Version</th><th>HWIDs</th><th>Chat</th><th>Matchmaking</th><th>Custom Items</th></tr></thead>\n<tbody>\n"
     );
     if view.players.is_empty() {
-        page.push_str("<tr><td class=\"empty\" colspan=\"9\">No one is signed in.</td></tr>\n");
+        page.push_str("<tr><td class=\"empty\" colspan=\"10\">No one is signed in.</td></tr>\n");
     }
     let tag = |shadowbanned: bool| if shadowbanned { "<span class=\"tag\">shadowbanned</span>" } else { "" };
     for (index, player) in view.players.iter().enumerate() {
@@ -807,7 +820,7 @@ fn render(view: &View, notice: Option<&str>, reference: &dyn Fn(IpAddr) -> Strin
         let _ = writeln!(
             page,
             "<tr><td class=\"pick\"><input type=\"checkbox\" id=\"p{index}\" name=\"player\" value=\"{}\"></td><td><label for=\"p{index}\">{}</label></td>\
-             <td>{}</td><td>{game}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
+             <td>{}</td><td>{game}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
             escape(&format!("{}|{}", reference(player.address), player.name)),
             escape(&player.name),
             if player.skate3 { "Skate 3" } else { "Skate 2" },
@@ -816,6 +829,7 @@ fn render(view: &View, notice: Option<&str>, reference: &dyn Fn(IpAddr) -> Strin
             player.hardware_ids,
             tag(player.chat_shadowbanned),
             tag(player.matchmaking_shadowbanned),
+            tag(player.items_shadowbanned),
         );
     }
     let _ = write!(page, "</tbody>\n</table></div>\n<div class=\"actions\">{BAN_BUTTONS}</div>\n</form>\n</section>\n");
@@ -824,6 +838,7 @@ fn render(view: &View, notice: Option<&str>, reference: &dyn Fn(IpAddr) -> Strin
         .iter()
         .map(|(address, name)| ("chat", "Chat shadowban", reference(*address), name.as_str()))
         .chain(view.matchmaking_shadowbans.iter().map(|(address, name)| ("matchmaking", "Matchmaking shadowban", reference(*address), name.as_str())))
+        .chain(view.item_shadowbans.iter().map(|(address, name)| ("items", "Custom items shadowban", reference(*address), name.as_str())))
         .chain(view.ip_bans.iter().map(|(address, name)| ("ip", "IP ban", reference(*address), name.as_str())))
         .chain(view.hardware_bans.iter().map(|ban| ("hwid", "HWID ban", ban_reference(&ban.id), ban.name.as_str())))
         .collect();
@@ -911,10 +926,12 @@ mod tests {
                 hardware_ids: 2,
                 chat_shadowbanned: true,
                 matchmaking_shadowbanned: false,
+                items_shadowbanned: false,
             }],
             games: 1,
             chat_shadowbans: vec![(ip("198.51.100.2"), "Spammer".into())],
             matchmaking_shadowbans: vec![(ip("198.51.100.3"), "Lurker".into())],
+            item_shadowbans: vec![(ip("198.51.100.5"), "Painter".into())],
             ip_bans: Vec::new(),
             hardware_bans: vec![HardwareBanRow { id: EVADER.into(), name: "Evader".into(), address: Some(ip("198.51.100.4")) }],
         };
@@ -1061,11 +1078,13 @@ mod tests {
             assert!(page.contains(&format!("value=\"chat|{}|Spammer\"", panel.reference(ip("198.51.100.2")))));
             assert!(page.contains(&format!("value=\"matchmaking|{}|Lurker\"", panel.reference(ip("198.51.100.3")))) && page.contains(">Matchmaking shadowban<"));
             assert_eq!(page.matches("value=\"matchmaking-shadowban\"").count(), 2, "for the players and for the bans' players");
+            assert!(page.contains(&format!("value=\"items|{}|Painter\"", panel.reference(ip("198.51.100.5")))) && page.contains(">Custom items shadowban<"));
+            assert_eq!(page.matches("value=\"item-shadowban\"").count(), 2);
             assert!(page.contains(&format!("value=\"hwid|{}|Evader\"", panel.ban_reference(EVADER))) && page.contains(">HWID ban<"));
             assert_eq!(page.matches("value=\"hwid-ban\"").count(), 2);
             assert!(page.contains("<th>HWIDs</th>") && page.contains("<td>2</td>"), "how many hardware IDs the player's game sent");
             assert!(
-                !page.contains("10.0.0.2") && !page.contains("198.51.100.2") && !page.contains("198.51.100.3") && !page.contains("198.51.100.4"),
+                !page.contains("10.0.0.2") && !page.contains("198.51.100.2") && !page.contains("198.51.100.3") && !page.contains("198.51.100.4") && !page.contains("198.51.100.5"),
                 "no address shows, not even in the source"
             );
             assert!(!page.contains(EVADER), "nor a hardware ban's id");
@@ -1101,6 +1120,9 @@ mod tests {
             shown_after(&format!("action=ip-ban&player={player}%7CO%27Neil&ban=matchmaking%7C{lurker}%7CLurker"));
             shown_after(&format!("action=lift&ban=chat%7C{ban}&ban=ip%7C{player}&ban=bogus"));
             shown_after(&format!("action=lift&ban=matchmaking%7C{lurker}%7CLurker"));
+            let painter = panel.reference(ip("198.51.100.5"));
+            shown_after(&format!("action=item-shadowban&player={player}%7CO%27Neil"));
+            shown_after(&format!("action=lift&ban=items%7C{painter}%7CPainter"));
             let evader = panel.ban_reference(EVADER);
             shown_after(&format!("action=hwid-ban&player={player}%7CO%27Neil"));
             // A hardware ban's row gives the address its machine's game last came from.
@@ -1117,11 +1139,13 @@ mod tests {
                 Action::MatchmakingShadowban(vec![(ip("10.0.0.2"), "O'Neil".into())]),
                 Action::MatchmakingShadowban(vec![(ip("198.51.100.2"), "Spammer".into())]),
                 Action::IpBan(vec![(ip("10.0.0.2"), "O'Neil".into()), (ip("198.51.100.3"), "Lurker".into())]),
-                Action::Lift { chat: vec![ip("198.51.100.2")], matchmaking: Vec::new(), ip: vec![ip("10.0.0.2")], hardware: Vec::new() },
-                Action::Lift { chat: Vec::new(), matchmaking: vec![ip("198.51.100.3")], ip: Vec::new(), hardware: Vec::new() },
+                Action::Lift { chat: vec![ip("198.51.100.2")], matchmaking: Vec::new(), items: Vec::new(), ip: vec![ip("10.0.0.2")], hardware: Vec::new() },
+                Action::Lift { chat: Vec::new(), matchmaking: vec![ip("198.51.100.3")], items: Vec::new(), ip: Vec::new(), hardware: Vec::new() },
+                Action::ItemShadowban(vec![(ip("10.0.0.2"), "O'Neil".into())]),
+                Action::Lift { chat: Vec::new(), matchmaking: Vec::new(), items: vec![ip("198.51.100.5")], ip: Vec::new(), hardware: Vec::new() },
                 Action::HwidBan(vec![(ip("10.0.0.2"), "O'Neil".into())]),
                 Action::IpBan(vec![(ip("198.51.100.4"), "Evader".into())]),
-                Action::Lift { chat: Vec::new(), matchmaking: Vec::new(), ip: Vec::new(), hardware: vec![EVADER.into()] },
+                Action::Lift { chat: Vec::new(), matchmaking: Vec::new(), items: Vec::new(), ip: Vec::new(), hardware: vec![EVADER.into()] },
             ]
         );
     }

@@ -90,6 +90,10 @@ Server to client:
     has not sent bad bytes, sends it `ItemUpload`, and records the upload (its size: the owner's manifest's). At most
     [`MAX_UPLOADS`] (64) uploads at once and [`MAX_UPLOAD_BYTES`] (64 MiB) of their sizes summed, at most 4 per owner; past
     these, `ItemUnavailable`.
+- **Custom items shadowban** (`custom-items-shadowbans.json`, or the moderation panel: [implementation.md](implementation.md)).
+  The manifest of a member at such an address is kept but goes to the others, joiners too, as an empty one, and a request for what it
+  lists is `ItemUnavailable`. When the shadowban comes or goes during a game, the others that have the extension get the member's
+  manifest as it now shows and then its `Recipe` again, so that their games build its skater anew. The member is told nothing.
 - **Upload chunks.** A chunk naming a hash for which this connection has no upload in progress (never asked, or one the server
   already ended: timed out, refused, or ended when the owner left its game) is ignored, because the client cannot know an upload
   ended while its chunks are in flight. A chunk of an upload in progress from this connection must come in order (`offset` = the
