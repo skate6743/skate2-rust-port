@@ -1496,7 +1496,7 @@ fn chat_reaches_only_the_lobby_and_only_once_the_player_is_in() {
 
 #[test]
 fn a_chat_line_the_prompt_cannot_make_drops_the_connection() {
-    for line in ["".to_owned(), " padded".to_owned(), "two\nlines".to_owned()] {
+    for line in ["".to_owned(), " padded".to_owned(), "two\nlines".to_owned(), "\u{44f}".to_owned()] {
         let mut net = Net::new();
         let clients = lobby(&mut net, &["Host", "Guest"]);
         let (host, guest) = (clients[0], clients[1]);
@@ -1519,6 +1519,7 @@ fn a_chat_line_holding_a_listed_word_is_not_relayed() {
     let (host, guest) = (clients[0], clients[1]);
     enter(&mut net, guest);
     net.send(guest, &ClientMessage::Chat("lol n 1 g g g g 4".into()));
+    net.send(guest, &ClientMessage::Chat("n\u{ef}gg\u{e4}".into()));
     net.send(guest, &ClientMessage::Chat("gg".into()));
     net.run(300);
     assert_eq!(chats(&net.messages(host)), ["gg"]);
@@ -1893,6 +1894,111 @@ fn reliable_messages_far_faster_than_the_game_sends_drop_the_connection() {
 }
 
 #[test]
+fn replay_frames_past_the_game_s_ticks_are_dropped_however_many_a_run_holds() {
+    let mut net = Net::new();
+    let players = lobby_with_ids(&mut net, &["Host", "Fast"], challenge::SKATE);
+    let (host, fast) = (players[0].0, players[1]);
+    enter(&mut net, host);
+    enter(&mut net, fast.0);
+    net.events(host);
+    let mut heard = 0;
+    let mut sent = 0;
+    for _ in 0..20 {
+        for _ in 0..5 {
+            let run: Vec<NetFrame> = (sent..sent + 8).map(|tick| frame(1000 + tick)).collect();
+            net.clients[fast.0].1.send_frames(&run);
+            sent += 8;
+        }
+        net.run(50);
+        heard += net.events(host).iter().filter(|event| matches!(event, ClientEvent::Frame { user_id, .. } if *user_id == fast.1)).count();
+    }
+    assert_eq!(sent, 800);
+    assert!((60..=340).contains(&heard), "{heard} ticks of a second's 800 were relayed");
+    assert_eq!(net.server.players(), 2, "frames past the limit are only lost");
+}
+
+/// The ticks whose facts a player heard from another.
+fn facts_heard(events: Vec<ClientEvent>, from: u64) -> Vec<(u32, FactsNotes)> {
+    events
+        .into_iter()
+        .filter_map(|event| match event {
+            ClientEvent::Facts { user_id, tick, notes, .. } if user_id == from => Some((tick, notes)),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn facts_far_larger_than_the_game_s_drop_the_connection() {
+    let mut net = Net::new();
+    let players = lobby_with_ids(&mut net, &["Host", "Guest", "Flooder"], challenge::SKATE);
+    let clients: Vec<usize> = players.iter().map(|&(client, _)| client).collect();
+    challenge(&mut net, &clients);
+    for tick in 0..200 {
+        net.send(clients[2], &ClientMessage::Facts { tick, stint: 1, notes: FactsNotes::default(), data: vec![7; 16 * 1024] });
+    }
+    net.run(3000);
+    assert!(net.events(clients[2]).contains(&ClientEvent::Disconnected(Disconnect::Closed(leave::KICKED_FOR_FLOOD))));
+    let heard = facts_heard(net.events(clients[1]), players[2].1).len();
+    assert!(heard <= 8, "the others took {heard} of them");
+    assert_eq!(net.server.players(), 2, "and are still in the game");
+}
+
+#[test]
+fn a_round_s_facts_and_a_long_stall_s_backlog_all_arrive() {
+    let mut net = Net::new();
+    let players = lobby_with_ids(&mut net, &["Host", "Guest"], challenge::SKATE);
+    let clients: Vec<usize> = players.iter().map(|&(client, _)| client).collect();
+    challenge(&mut net, &clients);
+    net.events(clients[1]);
+    // A bail's saved pose in each second of play, four times what the game's ticks take.
+    let mut tick = 0;
+    let mut play = |net: &mut Net, ticks: u32| {
+        for _ in 0..ticks {
+            let size = if tick % 60 == 0 { 1300 } else { 40 };
+            net.send(clients[0], &ClientMessage::Facts { tick, stint: 1, notes: FactsNotes::default(), data: vec![7; size] });
+            tick += 1;
+        }
+    };
+    let mut heard = Vec::new();
+    for _ in 0..100 {
+        play(&mut net, 6);
+        net.run(100);
+        heard.extend(facts_heard(net.events(clients[1]), players[0].1));
+    }
+    play(&mut net, 480);
+    net.run(3000);
+    heard.extend(facts_heard(net.events(clients[1]), players[0].1));
+    assert_eq!(heard.iter().map(|(tick, _)| *tick).collect::<Vec<_>>(), (0..1080).collect::<Vec<_>>());
+    assert_eq!(net.server.players(), 2);
+}
+
+#[test]
+fn a_player_s_notes_name_only_who_left_and_an_end_the_host_gave() {
+    let end = ClientMessage::GameRequest { request: request::END_CHALLENGE, value: 0 };
+    let mut net = Net::new();
+    let players = lobby_with_ids(&mut net, &["Host", "Guest", "Third"], challenge::OWN_THE_SPOT);
+    let clients: Vec<usize> = players.iter().map(|&(client, _)| client).collect();
+    let (host, guest, third) = (clients[0], clients[1], clients[2]);
+    challenge(&mut net, &clients);
+    let noted = |net: &mut Net, tick: u32| {
+        let notes = FactsNotes { left: vec![0, 1, 2, 7], ended: true, ..FactsNotes::default() };
+        net.send(guest, &ClientMessage::Facts { tick, stint: 1, notes, data: vec![1] });
+        net.run(100);
+        let heard = facts_heard(net.events(host), players[1].1);
+        assert_eq!(heard.len(), 1, "the facts themselves arrive");
+        (heard[0].1.left.clone(), heard[0].1.ended)
+    };
+    assert_eq!(noted(&mut net, 1), (vec![], false), "everyone plays and the battle goes on");
+    net.send(third, &ClientMessage::LeaveChallenge);
+    net.run(100);
+    assert_eq!(noted(&mut net, 2), (vec![2], false), "the third player left, by the number the challenge gave them");
+    net.send(host, &end);
+    net.run(100);
+    assert_eq!(noted(&mut net, 3), (vec![2], true));
+}
+
+#[test]
 fn replay_frames_reach_no_one_before_the_recipe() {
     let mut net = Net::new();
     let clients = lobby(&mut net, &["Host", "Guest"]);
@@ -1947,14 +2053,14 @@ fn frames_past_the_game_s_rate_are_not_relayed() {
     let clients = lobby(&mut net, &["Host", "Guest"]);
     enter(&mut net, clients[0]);
     net.events(clients[1]);
-    for tick in 1..=300 {
+    for tick in 1..=600 {
         net.clients[clients[0]].1.send_frames(&[frame(tick)]);
     }
     net.run(1000);
     let heard = frames_heard(&mut net, clients[1]);
-    assert!((50..=160).contains(&heard), "{heard} of 300 frames sent at once relayed");
+    assert!((200..=340).contains(&heard), "{heard} of 600 frames sent at once relayed");
     // At the game's own pace every frame goes through.
-    for tick in 301..=360 {
+    for tick in 601..=660 {
         net.clients[clients[0]].1.send_frames(&[frame(tick)]);
         net.run(15);
     }
@@ -3036,7 +3142,7 @@ fn a_proposal_more_than_half_of_the_members_accept_changes_the_game() {
         let (_, proposal, proposer, left) =
             challenge_proposals(&heard).into_iter().find(|&(kind, ..)| kind == challenge_proposal::BROADCAST).expect("every member hears the proposal");
         assert_eq!(proposer, players[1].1, "with its proposer");
-        assert!(left > 9_000 && left <= 10_000, "and the ten seconds to vote: {left}");
+        assert!(left > 14_000 && left <= 15_000, "and the fifteen seconds to vote: {left}");
         assert!(changes(&heard).is_empty(), "one of three is not more than half");
         id = Some(proposal);
     }
@@ -3057,14 +3163,14 @@ fn a_proposal_more_than_half_of_the_members_accept_changes_the_game() {
 }
 
 /// In a game of two the other member has to accept: alone, the proposer is half. Unaccepted, the
-/// proposal ends when its ten seconds are up, and the next can then be made.
+/// proposal ends when its fifteen seconds are up, and the next can then be made.
 #[test]
 fn in_a_game_of_two_the_other_member_has_to_accept() {
     let mut net = Net::new();
     let players = proposal_lobby(&mut net, &["Host", "Guest"], &[]);
     let (host, guest) = (players[0].0, players[1].0);
     net.send(guest, &propose(PROPOSED));
-    net.run(9_800);
+    net.run(14_800);
     let heard = net.messages(host);
     let id = broadcast_id(&heard).expect("the host hears the proposal");
     assert!(!challenge_proposals(&heard).iter().any(|&(kind, ..)| kind == challenge_proposal::TIMEOUT), "still open");
@@ -3396,7 +3502,7 @@ fn only_the_members_at_the_proposal_vote_on_it() {
     let heard = challenge_proposals(&net.messages(third));
     let &(_, _, proposer, left) = heard.iter().find(|&&(kind, proposal, ..)| kind == challenge_proposal::BROADCAST && proposal == id).expect("the open proposal");
     assert_eq!(proposer, players[1].1);
-    assert!(left < 10_000, "with the time left: {left}");
+    assert!(left < 15_000, "with the time left: {left}");
     net.send(third, &vote(challenge_proposal::ACCEPT, id));
     net.run(100);
     assert_eq!(changes(&net.messages(host)), [(challenge::SKATE, PROPOSED)], "two of the three voters");
@@ -3419,7 +3525,7 @@ fn a_challenge_and_an_activity_are_not_proposed_together() {
     net.send(host, &ClientMessage::GameProposal { kind: proposal::PROPOSE, activity: ACTIVITY });
     net.run(100);
     assert_eq!(proposals(&net.messages(host)), vec![(proposal::TIMEOUT, ACTIVITY, 0)], "no activity during the vote");
-    net.run(10_000);
+    net.run(15_000);
     net.messages(host);
     net.send(host, &ClientMessage::GameProposal { kind: proposal::PROPOSE, activity: ACTIVITY });
     net.run(100);

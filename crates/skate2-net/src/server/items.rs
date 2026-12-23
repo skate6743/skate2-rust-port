@@ -253,8 +253,8 @@ fn hash_prefix(hash: &Hash) -> String {
     })
 }
 
-/// A chunk's length as a bucket's token count.
-fn tokens(length: usize) -> f32 {
+/// A length in bytes as a bucket's token count.
+pub(super) fn tokens(length: usize) -> f32 {
     f32::from(u16::try_from(length).unwrap_or(u16::MAX))
 }
 

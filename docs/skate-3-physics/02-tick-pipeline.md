@@ -79,7 +79,7 @@ Addresses below: Skate 2 functions for the host frame, TU3 functions for the Ska
 | Board possession owner update | 0x82DB6150 |
 | Skeleton line tests end; hips ground start | World 0x8275ECA4 |
 | Puddle drag force (PC rain feature, tag 20) | |
-| **Collision and solve** (`physics/solve.rs`): board + skeleton + drive targets, one island | |
+| **Collision and solve** (`physics/solve.rs`): board + skeleton + drive targets, one island; the trucks hold the previous tick's angles | |
 | Puddle wipeout request (PC) | |
 | Reset the PhysOut packet | ProcessOutput 0x82DB6EE8 |
 | **Post-physics** (`Skate3PhysicsState::finish_skater`, `physics.rs`), below | |
@@ -97,6 +97,7 @@ Addresses below: Skate 2 functions for the host frame, TU3 functions for the Ska
 |---|---|
 | Wall probe for the next StartBoard | Skateboard::UpdatePostPhysics 0x82C02158 |
 | Riding post-physics (board contact reports, classified by the other body's group) | Skateboard UpdatePostPhysics 0x82C07D20 / 0x82C07F54 |
+| This tick's truck angles go to the drive frames, for the next solve and the render pose | SetTruckDriveFrames 0x82C0B9C0, from 0x82C087FC |
 | Skeleton feedback (contact reports, physical/animation errors) | |
 | WipeoutGround post | |
 | PhysicsAir apex | |

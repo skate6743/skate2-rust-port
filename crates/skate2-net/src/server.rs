@@ -14,7 +14,7 @@ use crate::hardware::{self, HardwareId};
 use crate::moderation::{self, BanList, HardwareBanned, HardwareBans, PanelKey};
 use crate::panel;
 use crate::protocol::{
-    ClientMessage, GameAttributes, GameResult, IDLE_INACTIVITY, INACTIVITY, LobbyInfo, MAX_LOBBIES, MAX_PLAYERS, Phase, PlayNow, PlayNowMode, PlayerInfo,
+    ClientMessage, FactsNotes, GameAttributes, GameResult, IDLE_INACTIVITY, INACTIVITY, LobbyInfo, MAX_LOBBIES, MAX_PLAYERS, Phase, PlayNow, PlayNowMode, PlayerInfo,
     PlayerStats,
     ServerMessage, challenge, challenge_proposal, leave, lobby_code, option, play_now, proposal, refuse, request, reset, timer, valid_chat, valid_nickname,
 };
@@ -84,10 +84,16 @@ const MAX_CONNECTIONS_PER_IP: usize = 8;
 /// How long an accepted connection may go without signing in: the game sends its hello the
 /// moment it is accepted, so one that only keeps the connection alive is not the game.
 const SIGN_IN_TIMEOUT: Duration = Duration::from_secs(10);
-/// The runs of replay frames a connection may send: the game sends one every two or three ticks
-/// (20 or 30 a second), more after a stall; beyond that they are dropped unrelayed, as lost ones
-/// are.
-const FRAME_RATE: Rate = Rate { per_second: 90.0, burst: 60.0 };
+/// The ticks of replay frames a connection may send: the game sends 60 a second, however many a
+/// run holds, and more at once after a stall. A run past that is dropped before it is decoded, as
+/// a lost one is: what a run costs to decode, and to code again for every other member, goes with
+/// its ticks.
+const FRAME_RATE: Rate = Rate { per_second: 90.0, burst: 240.0 };
+/// The bytes of facts a connection may send: the game sends about ten a tick (under 1 KB a
+/// second), and every other participant takes them all. A connection sending more is not running
+/// the game and is dropped (`leave::KICKED_FOR_FLOOD`), as no round can go on past a tick of
+/// facts it lacks.
+const FACTS_RATE: Rate = Rate { per_second: 32_768.0, burst: 131_072.0 };
 /// The reliable messages a connection may send: the game's facts every tick and a few others. A
 /// connection sending more is not running the game and is dropped (`leave::KICKED_FOR_FLOOD`).
 const MESSAGE_RATE: Rate = Rate { per_second: 240.0, burst: 600.0 };
@@ -217,9 +223,11 @@ struct Connection {
     opened: Instant,
     endpoint: Endpoint,
     user: Option<User>,
-    /// The replay frames ([`FRAME_RATE`]), reliable messages ([`MESSAGE_RATE`]), matchmaking
-    /// requests ([`PLAY_NOW_RATE`]) and lobby listings ([`LOBBY_LIST_RATE`]) it may still send.
+    /// The replay frames ([`FRAME_RATE`]), facts ([`FACTS_RATE`]), reliable messages
+    /// ([`MESSAGE_RATE`]), matchmaking requests ([`PLAY_NOW_RATE`]) and lobby listings
+    /// ([`LOBBY_LIST_RATE`]) it may still send.
     frames: Bucket,
+    facts: Bucket,
     messages: Bucket,
     play_now: Bucket,
     lobby_list: Bucket,
@@ -268,9 +276,10 @@ struct Member {
 enum GamePhase {
     LobbySkate,
     Loading { participants: Vec<u64>, loaded: BTreeSet<u64>, deadline: Instant },
+    /// `table`: the players the challenge started with, as its `GameReset` numbered them.
     /// `stalls`: each participant's last `Stalled` report, the player and tick its round waits on,
     /// and when it came.
-    Challenge { participants: Vec<u64>, rounds: BTreeMap<u32, (BTreeSet<u64>, Instant)>, complete: BTreeSet<u64>, results: BTreeMap<u64, GameResult>, all_complete: bool, deadline: Option<Instant>, stalls: BTreeMap<u64, (u64, u32, Instant)> },
+    Challenge { table: [u64; MAX_PLAYERS], participants: Vec<u64>, rounds: BTreeMap<u32, (BTreeSet<u64>, Instant)>, complete: BTreeSet<u64>, results: BTreeMap<u64, GameResult>, all_complete: bool, deadline: Option<Instant>, stalls: BTreeMap<u64, (u64, u32, Instant)> },
     Results { participants: Vec<u64>, until: Instant },
     NextChallenge { participants: Vec<u64>, until: Instant },
 }
@@ -506,6 +515,16 @@ impl Game {
         attributes
     }
 
+    /// Takes out of a participant's facts what they claim of the round that did not happen: a
+    /// player still in it as gone, or an end its host did not give. A game names either only once
+    /// the server has told it so, and a player who left never comes back into the same challenge,
+    /// so what a game notes itself always stays.
+    fn keep_true_notes(&self, notes: &mut FactsNotes) {
+        let GamePhase::Challenge { table, participants, .. } = &self.phase else { return };
+        notes.left.retain(|&index| table.get(usize::from(index)).is_some_and(|player| *player != 0 && !participants.contains(player)));
+        notes.ended &= self.ended == Some(self.session);
+    }
+
     /// The challenge's player table: the participants in slot order from index 0, with no gap
     /// a departed player's slot would leave (the challenge scripts number their skaters 0 to
     /// `GetNumOnlineSkaters() - 1`).
@@ -714,6 +733,7 @@ impl ServerCore {
                 endpoint: Endpoint::new(id, session, now),
                 user: None,
                 frames: Bucket::full(FRAME_RATE, now),
+                facts: Bucket::full(FACTS_RATE, now),
                 messages: Bucket::full(MESSAGE_RATE, now),
                 play_now: Bucket::full(PLAY_NOW_RATE, now),
                 lobby_list: Bucket::full(LOBBY_LIST_RATE, now),
@@ -872,13 +892,21 @@ impl ServerCore {
             ClientMessage::Ping { time } if !reliable => self.send_unreliable(id, &ServerMessage::Pong { time }),
             ClientMessage::Frames(run) => {
                 self.mark_alive(id, user_id, now);
-                if self.connections.get_mut(&id).is_some_and(|connection| connection.frames.take(FRAME_RATE, now)) {
+                if self.connections.get_mut(&id).is_some_and(|connection| connection.frames.take_many(FRAME_RATE, now, f32::from(run.count))) {
                     self.relay_frames(id, user_id, &run, now);
                 }
             }
             ClientMessage::Busy => self.mark_alive(id, user_id, now),
             ClientMessage::FrameAcks(acks) if !reliable => self.frame_acks(id, user_id, &acks),
             message if reliable => {
+                if let ClientMessage::Facts { data, .. } = &message
+                    && let Some(connection) = self.connections.get_mut(&id)
+                    && !connection.facts.take_many(FACTS_RATE, now, items::tokens(data.len()))
+                {
+                    (self.log)(&format!("connection {id} sent more facts than the game does: dropped"));
+                    self.drop_connection(id, leave::KICKED_FOR_FLOOD, now);
+                    return;
+                }
                 // Only a game that takes challenge proposals sends one of their messages
                 // (`challenge_proposal::READY` the first): from then on the server sends it
                 // theirs, starting with the proposal its game has open.
@@ -1476,8 +1504,10 @@ impl ServerCore {
                 }
                 self.advance(game_id, now);
             }
-            ClientMessage::Facts { tick, stint, notes, data } => {
-                let Some(slot) = self.games.get(&game_id).and_then(|game| game.members.iter().find(|member| member.user_id == user_id)).map(|member| member.slot) else { return };
+            ClientMessage::Facts { tick, stint, mut notes, data } => {
+                let Some(game) = self.games.get(&game_id) else { return };
+                let Some(slot) = game.member(user_id).map(|member| member.slot) else { return };
+                game.keep_true_notes(&mut notes);
                 self.relay_to_participants(game_id, user_id, &ServerMessage::Facts { slot, tick, stint, notes, data });
             }
             ClientMessage::Vote { score } => self.relay_to_participants(game_id, user_id, &ServerMessage::Vote { user_id, score }),
@@ -2208,6 +2238,7 @@ impl ServerCore {
                 let session = game.session;
                 let activity = game.activity.unwrap_or(0);
                 game.phase = GamePhase::Challenge {
+                    table: slots,
                     participants,
                     rounds: BTreeMap::new(),
                     complete: BTreeSet::new(),
@@ -3007,7 +3038,7 @@ fn start_panel(bind: SocketAddr, folder: &Path, console: &Console) -> Option<std
     match panel::start(SocketAddr::new(bind.ip(), port), key, requests, Arc::new(move |line: &str| log.line(line))) {
         Ok(address) => {
             if panel_on {
-                console.line(&format!("moderation panel on http://{address}{}?key=<the key in {}>", panel::PATH, moderation::KEY_FILE));
+                console.line(&format!("moderation panel on http://{address}{}, which asks for the key in {}", panel::PATH, moderation::KEY_FILE));
             }
             console.line(&format!("server stats on http://{address}{}", panel::STATS_PATH));
             Some(receiver)

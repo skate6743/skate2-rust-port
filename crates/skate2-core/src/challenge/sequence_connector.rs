@@ -16,7 +16,7 @@ const CHALLENGE_TYPE: u64 = 0x02b8_28cc_db47_85e4;
 const BEST_TRICK: i32 = 8;
 /// `challenge_global_data.SetManualAndWalkAsConnector`.
 const SET_MANUAL_AND_WALK_AS_CONNECTOR: u64 = 0x0661_a17a_a0e5_c774;
-/// `challenge_local_data`'s spot volumes: `tTriggerVolumeInstanceID`s, the volume's id at +8.
+/// `challenge_local_data.ManualWalkConnectInSpotVolumes`: `tTriggerVolumeInstanceID`s, the volume's id at +8.
 const SPOT_VOLUMES: u64 = 0x0a67_5615_20c8_5c04;
 /// `SpotVolumeList`'s capacity (`fixed_vector<u64, 128>`), which every add checks.
 const SPOT_VOLUME_CAPACITY: usize = 128;
@@ -46,9 +46,9 @@ impl Default for SequenceConnectorManager {
 }
 
 impl SequenceConnectorManager {
-    /// The spot volumes whose id has the volume's low word, as the handlers compare them.
+    /// The spot volumes with the volume's id, all 64 bits of it (`cmpld`, `0x825b405c`).
     fn matching(&self, volume: u64) -> usize {
-        self.spot_volumes.iter().filter(|&&id| (id & 0xffff_ffff) == (volume & 0xffff_ffff)).count()
+        self.spot_volumes.iter().filter(|&&id| id == volume).count()
     }
 
     /// `AdjustManualConnector` (`0x825af0a0`)'s count of the spot volumes a player is inside: the
@@ -225,10 +225,10 @@ mod tests {
     }
 
     #[test]
-    fn a_spot_volume_matches_by_its_ids_low_word() {
-        let manager = SequenceConnectorManager { spot_volumes: vec![0x0001_0002_0000_0005, 7, 0x0009_0000_0000_0005], ..SequenceConnectorManager::default() };
-        assert_eq!(manager.matching(5), 2);
-        assert_eq!(manager.matching(0x0001_0002_0000_0007), 1);
-        assert_eq!(manager.matching(6), 0);
+    fn a_spot_volume_matches_by_its_whole_id() {
+        let manager = SequenceConnectorManager { spot_volumes: vec![0x0008_9382_03e3_8706, 7, 7], ..SequenceConnectorManager::default() };
+        assert_eq!(manager.matching(0x0008_9382_03e3_8706), 1);
+        assert_eq!(manager.matching(0x0008_937c_03e3_8706), 0);
+        assert_eq!(manager.matching(7), 2);
     }
 }

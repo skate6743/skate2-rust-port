@@ -7,8 +7,9 @@
 //! `HUDComponents` calls answer comes from `skate2_core::online::activities::OverlayView`.
 //!
 //! PC port addition: a proposed challenge's overlay is the same with its own title
-//! (`OverlayView::title`) and no icon, as Skate 3's `SetActivityTypeAndProposerName` titles it
-//! `ID_ONLINE_OVERLAY_CHALLENGE_PROPOSED` (TU3 0x8266a008) on a movie without an icon.
+//! (`OverlayView::title`), as Skate 3's `SetActivityTypeAndProposerName` titles it
+//! `ID_ONLINE_OVERLAY_CHALLENGE_PROPOSED` (TU3 0x8266a008), and one of the activities' icons
+//! (`CHALLENGE_ICON`): without one `mIcon` shows as a plain square.
 use super::{assets::Assets, clips::Clip, objective_movie::set_x, pause_movie::child};
 use crate::gpu_renderer::RenderResult;
 use skate2_core::online::activities::OverlayView;
@@ -23,6 +24,8 @@ const ICONS: [(&str, &str); 6] = [
     ("ID_CHALLENGE_TYPE_SURVIVAL", "hud_fa_survival"),
     ("ID_CHALLENGE_TYPE_GROUPTRICKLIST", "hud_fa_list"),
 ];
+/// PC port addition: a proposed challenge's icon, the activities' group on a board.
+const CHALLENGE_ICON: &str = "hud_fa_list";
 
 pub(super) struct ActivityOverlayMovie {
     pub root: Clip,
@@ -127,11 +130,12 @@ impl ActivityOverlayMovie {
 
     /// `UpdateText`: `FreeskateActivityOverlay_GetData`'s type picks the icon `SetActivityIcon`
     /// loads (`LoadRX2Texture("fe\source\images\dpoicons\" + icon)`, none for an unknown type),
-    /// and its proposer is the name. PC port addition: a proposed challenge's title in place of
-    /// the authored one, which an activity's proposal shows again.
+    /// and its proposer is the name. PC port addition: a proposed challenge's icon, and its title
+    /// in place of the authored one, which an activity's proposal shows again.
     fn update_text(&mut self, view: &OverlayView) -> RenderResult<()> {
         self.text = Some((view.type_title, view.proposer.clone(), view.title));
-        self.icon_request = Some(ICONS.iter().find(|(kind, _)| *kind == view.type_title).map_or("", |(_, icon)| icon).to_owned());
+        let icon = if view.title.is_some() { CHALLENGE_ICON } else { ICONS.iter().find(|(kind, _)| *kind == view.type_title).map_or("", |(_, icon)| icon) };
+        self.icon_request = Some(icon.to_owned());
         let name = self.root.named(&["mContent", "mcGamertag", "txtGamertag"])?;
         name.text = Some(view.proposer.encode_utf16().collect());
         for (field, authored) in ["txtTitle", "txtGlow"].into_iter().zip(self.authored_title.iter_mut()) {

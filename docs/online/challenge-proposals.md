@@ -22,8 +22,8 @@ marked as an addition.
   **Propose**.
 - A sends the proposal and closes the hub. The proposer reads "Challenge Proposed!".
 - Every other voter reads "<name> proposed a Challenge." and the hub closes. The overlay shows
-  "Challenge Proposed!", the proposer's name and the seconds left. The event log is hidden while
-  the overlay is up, as for an activity.
+  "Challenge Proposed!", the proposer's name and the seconds left, with one of the activities'
+  icons (`hud_fa_list`). The event log is hidden while the overlay is up, as for an activity.
 - Up on the D-pad opens the sign-up screen (FE state 67): the challenge's title over its
   location's image, its type, the type's description, "Proposed by:" and "Expires in:". A
   accepts, B declines. Either vote stands: the overlay then waits for the others without the
@@ -81,7 +81,7 @@ The server holds the proposal, as it holds an activity's.
 - A voter whose game lacks the challenge cannot accept. A voter on a game that takes no
   proposals cannot vote at all. A proposal that no more than half of the voters could accept is
   refused when it is made.
-- Voting lasts 10 seconds (Skate 3's game server gives its `proposaltimeout`, 15 seconds unless
+- Voting lasts 15 seconds, as on Skate 3's game server (its `proposaltimeout`, 15 seconds unless
   configured). A vote after that is ignored.
 - It ends unpassed when its time runs out, when its proposer leaves the game, or as soon as too
   few of the voters yet to vote could accept it for it to pass.
@@ -193,6 +193,7 @@ The server checks them in this order: `IN_CHALLENGE`, `DISABLED`, `MOVING`, `BUS
 | Host Options' Allow and Disable Challenge Proposals | 0x8261de88 |
 | Game server: propose, votes, time out | 0x82dcb190, 0x82dd07a8, 0x82dc57a0, 0x82dc58a8, 0x82dcddf8 |
 
-Skate 3's overlay movie has no type icon, and its sign-up reads Accept and Decline in its online
+Skate 3's overlay movie has no icon; Skate 2's has, and shows a plain square without one, so a
+challenge's proposal takes an activity's. Skate 3's sign-up reads Accept and Decline in its online
 state. Skate 3 does not close a player's menus when a proposal arrives; the port closes the hub
 as Skate 2 does for an activity's proposal, so that the overlay shows.

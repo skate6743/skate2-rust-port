@@ -12,13 +12,13 @@ pub const FILE_NAME: &str = "badwords.txt";
 /// What a text reads as once its disguises are gone: its letters in lowercase, the digits and
 /// symbols that stand in for letters read as those letters (`1`, `!`, `|` and `l` as `i`, `4` and
 /// `@` as `a`, `3` as `e`, `0` as `o`, `5` and `$` as `s`, `7` as `t`, `8` as `b`, `6` and `9` as
-/// `g`), everything else (spaces, punctuation) left out, and each run of one letter cut to one:
-/// `N1GG4` and `n1ggggg4` both read `niga`.
+/// `g`), an accented letter as the plain one, everything else (spaces, punctuation) left out, and
+/// each run of one letter cut to one: `N1GG4` and `n1ggggg4` both read `niga`.
 #[must_use]
 pub fn normalize(text: &str) -> String {
     let mut normalized = String::with_capacity(text.len());
     for character in text.chars() {
-        let letter = match character.to_ascii_lowercase() {
+        let letter = match plain(character).to_ascii_lowercase() {
             '1' | '!' | '|' | 'l' => 'i',
             '4' | '@' => 'a',
             '3' => 'e',
@@ -35,6 +35,21 @@ pub fn normalize(text: &str) -> String {
         }
     }
     normalized
+}
+
+/// The plain letter of an accented one a chat line can hold (`protocol::CHAT_LETTERS`).
+const fn plain(character: char) -> char {
+    match character {
+        '\u{c0}'..='\u{c5}' | '\u{e0}'..='\u{e5}' => 'a',
+        '\u{c7}' | '\u{e7}' => 'c',
+        '\u{c8}'..='\u{cb}' | '\u{e8}'..='\u{eb}' => 'e',
+        '\u{cc}'..='\u{cf}' | '\u{ec}'..='\u{ef}' => 'i',
+        '\u{d1}' | '\u{f1}' => 'n',
+        '\u{d2}'..='\u{d6}' | '\u{f2}'..='\u{f6}' => 'o',
+        '\u{d9}'..='\u{dc}' | '\u{f9}'..='\u{fc}' => 'u',
+        '\u{df}' => 's',
+        other => other,
+    }
 }
 
 /// The words of a list's lines: one word or phrase a line, blank lines and `#` comments skipped,
@@ -136,7 +151,10 @@ mod tests {
         assert_eq!(normalize("F-a_G g 0 t!"), "fagoti");
         assert_eq!(normalize("Hello, World"), "heioworid");
         assert_eq!(normalize("$h3ll"), "shei");
-        assert_eq!(normalize("caf\u{e9} 9"), "cafg");
+        assert_eq!(normalize("caf\u{e9} 9"), "cafeg");
+        for letter in crate::protocol::CHAT_LETTERS.chars() {
+            assert_eq!(normalize(&letter.to_string()).len(), 1, "{letter} reads as a plain letter");
+        }
         assert_eq!(normalize("--- '' __"), "");
     }
 
@@ -144,7 +162,7 @@ mod tests {
     fn the_lists_words_are_read_as_text_is() {
         let mut list = WordList::from_words(["# a comment", "", "  faggot  ", "nigga", "---", "!!!", "l"]);
         assert_eq!(list.len(), 2, "comments, blank lines and lines of fewer than two letters are left out");
-        for text in ["fagot", "F4GG0T", "ur a f a g g o t", "N1GG4", "n1ggggg4", "xXniggaXx"] {
+        for text in ["fagot", "F4GG0T", "ur a f a g g o t", "N1GG4", "n1ggggg4", "xXniggaXx", "f\u{e4}gg\u{f6}t"] {
             assert!(list.holds_word(text), "{text:?}");
         }
         for text in ["Rob", "nice line", "gg, one more?", "flag pole"] {

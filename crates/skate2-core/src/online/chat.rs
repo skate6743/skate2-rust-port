@@ -3,14 +3,14 @@
 //! `[name]: line`, wrapped into lines of at most 50 characters.
 
 use crate::ui::extras::TextInput;
-use skate2_net::protocol::{CHAT_CHARACTERS, valid_chat};
+use skate2_net::protocol::{CHAT_CHARACTERS, chat_character, valid_chat};
 
 /// The widest line the event log shows a chat line in.
 pub const LINE_CHARACTERS: usize = 50;
 
-/// The open chat prompt: the line typed so far, the cursor's place in it, and whether Ctrl+A
-/// selected the whole line (a key typed then replaces it, Backspace or Delete clears it, Esc only
-/// lets it go, and an arrow, Home or End puts the cursor at that end of it).
+/// The open chat prompt: the line typed so far, the cursor's place in it (a byte offset), and
+/// whether Ctrl+A selected the whole line (a key typed then replaces it, Backspace or Delete
+/// clears it, Esc only lets it go, and an arrow, Home or End puts the cursor at that end of it).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ChatPrompt {
     pub text: String,
@@ -28,13 +28,13 @@ pub enum ChatOutcome {
 }
 
 impl ChatPrompt {
-    /// A key: printable ASCII and spaces up to the line's limit, editing, Enter and Esc, and
-    /// Ctrl+A's selection of the whole line.
+    /// A key: the characters a chat line may hold up to the line's limit, editing, Enter and Esc,
+    /// and Ctrl+A's selection of the whole line.
     pub fn input(&mut self, input: TextInput) -> ChatOutcome {
         if self.selected {
             self.selected = false;
             match input {
-                TextInput::Insert(ref typed) if typed.chars().any(|character| character.is_ascii_graphic() || character == ' ') => {
+                TextInput::Insert(ref typed) if typed.chars().any(chat_character) => {
                     self.text.clear();
                     self.cursor = 0;
                 }
@@ -66,23 +66,21 @@ impl ChatPrompt {
         match input {
             TextInput::SelectAll => self.selected = !self.text.is_empty(),
             TextInput::Insert(typed) => {
-                for character in typed.chars().filter(|character| character.is_ascii_graphic() || *character == ' ') {
-                    if self.text.len() == CHAT_CHARACTERS {
-                        break;
-                    }
+                let room = CHAT_CHARACTERS.saturating_sub(self.text.chars().count());
+                for character in typed.chars().filter(|&character| chat_character(character)).take(room) {
                     self.text.insert(self.cursor, character);
-                    self.cursor += 1;
+                    self.cursor += character.len_utf8();
                 }
             }
             TextInput::Backspace if self.cursor > 0 => {
-                self.cursor -= 1;
+                self.cursor = self.before_cursor();
                 self.text.remove(self.cursor);
             }
             TextInput::Delete if self.cursor < self.text.len() => {
                 self.text.remove(self.cursor);
             }
-            TextInput::Left => self.cursor = self.cursor.saturating_sub(1),
-            TextInput::Right => self.cursor = (self.cursor + 1).min(self.text.len()),
+            TextInput::Left => self.cursor = self.before_cursor(),
+            TextInput::Right => self.cursor += self.text[self.cursor..].chars().next().map_or(0, char::len_utf8),
             TextInput::Home => self.cursor = 0,
             TextInput::End => self.cursor = self.text.len(),
             TextInput::Accept => {
@@ -94,11 +92,20 @@ impl ChatPrompt {
         }
         ChatOutcome::Open
     }
+
+    /// Where the character before the cursor starts.
+    fn before_cursor(&self) -> usize {
+        self.text[..self.cursor].char_indices().next_back().map_or(0, |(start, _)| start)
+    }
 }
 
-/// The event log's lines for a member's chat line: `[name]: line` (both ASCII, as the
-/// nickname and chat checks make them), broken at spaces into lines of at most
-/// [`LINE_CHARACTERS`] characters; a word wider than a line fills the line it starts on and
+/// A word's first `count` characters and the rest of it.
+fn split_characters(word: &str, count: usize) -> (&str, &str) {
+    word.split_at(word.char_indices().nth(count).map_or(word.len(), |(start, _)| start))
+}
+
+/// The event log's lines for a member's chat line: `[name]: line`, broken at spaces into lines of
+/// at most [`LINE_CHARACTERS`] characters; a word wider than a line fills the line it starts on and
 /// goes on in the next.
 #[must_use]
 pub fn lines(name: &str, text: &str) -> Vec<String> {
@@ -112,22 +119,23 @@ pub fn lines(name: &str, text: &str) -> Vec<String> {
             }
             current.push_str(part);
         };
-        if current.len() + gap + word.len() <= LINE_CHARACTERS {
+        let used = current.chars().count() + gap;
+        if used + word.chars().count() <= LINE_CHARACTERS {
             append(&mut current, word);
             continue;
         }
-        if word.len() > LINE_CHARACTERS {
-            let room = LINE_CHARACTERS.saturating_sub(current.len() + gap);
-            if room > 0 {
-                append(&mut current, &word[..room]);
-                word = &word[room..];
+        if word.chars().count() > LINE_CHARACTERS {
+            let (head, rest) = split_characters(word, LINE_CHARACTERS.saturating_sub(used));
+            if !head.is_empty() {
+                append(&mut current, head);
+                word = rest;
             }
         }
         if !current.is_empty() {
             lines.push(std::mem::take(&mut current));
         }
-        while word.len() > LINE_CHARACTERS {
-            let (head, rest) = word.split_at(LINE_CHARACTERS);
+        while word.chars().count() > LINE_CHARACTERS {
+            let (head, rest) = split_characters(word, LINE_CHARACTERS);
             lines.push(head.to_owned());
             word = rest;
         }
@@ -150,8 +158,8 @@ mod tests {
     }
 
     #[test]
-    fn the_prompt_takes_printable_ascii_up_to_the_limit_and_sends_it_trimmed() {
-        let mut prompt = typed("  hey\tthere\u{e9}!  ");
+    fn the_prompt_takes_what_a_line_may_hold_up_to_the_limit_and_sends_it_trimmed() {
+        let mut prompt = typed("  hey\tthere\u{e5}!  ");
         assert_eq!(prompt.text, "  heythere!  ");
         assert_eq!(prompt.input(TextInput::Accept), ChatOutcome::Send("heythere!".into()));
         let mut prompt = typed(&"a".repeat(CHAT_CHARACTERS + 20));
@@ -162,6 +170,25 @@ mod tests {
         assert!(prompt.text.starts_with('b') && prompt.text.len() == CHAT_CHARACTERS);
         assert_eq!(typed("   ").input(TextInput::Accept), ChatOutcome::Closed);
         assert_eq!(typed("hi").input(TextInput::Cancel), ChatOutcome::Closed);
+    }
+
+    #[test]
+    fn the_cursor_moves_and_deletes_by_whole_letters() {
+        let mut prompt = typed("y\u{f6}t\u{e4}");
+        prompt.input(TextInput::Backspace);
+        assert_eq!(prompt.text, "y\u{f6}t");
+        prompt.input(TextInput::Left);
+        prompt.input(TextInput::Left);
+        assert_eq!(prompt.cursor, 1);
+        prompt.input(TextInput::Insert("\u{e4}".into()));
+        assert_eq!(prompt.text, "y\u{e4}\u{f6}t");
+        prompt.input(TextInput::Delete);
+        prompt.input(TextInput::Right);
+        prompt.input(TextInput::Right);
+        assert_eq!((prompt.text.as_str(), prompt.cursor), ("y\u{e4}t", 4));
+        let full = typed(&"\u{e4}".repeat(CHAT_CHARACTERS + 20));
+        assert_eq!(full.text.chars().count(), CHAT_CHARACTERS);
+        assert_eq!(full.cursor, full.text.len());
     }
 
     #[test]
@@ -194,8 +221,17 @@ mod tests {
         assert!(!empty.selected, "nothing to select");
         let mut prompt = typed("x");
         prompt.input(TextInput::SelectAll);
-        prompt.input(TextInput::Insert("\u{e9}".into()));
+        prompt.input(TextInput::Insert("\u{e5}".into()));
         assert_eq!((prompt.text.as_str(), prompt.selected), ("x", true), "a key the line cannot take replaces nothing");
+    }
+
+    #[test]
+    fn a_name_of_any_letters_wraps_between_them() {
+        for name in ["\u{e9}".repeat(120), "\u{1f6f9}".repeat(51), format!("a{}", "\u{4e2d}".repeat(70))] {
+            let wrapped = lines(&name, "hey \u{e4}\u{f6}");
+            assert!(wrapped.iter().all(|line| line.chars().count() <= LINE_CHARACTERS));
+            assert_eq!(wrapped.concat().replace(' ', ""), format!("[{name}]:hey\u{e4}\u{f6}"));
+        }
     }
 
     #[test]
@@ -207,5 +243,7 @@ mod tests {
         assert_eq!(wrapped.join(" "), format!("[Rob]: {}", "word ".repeat(40).trim_end()));
         let long = lines("Rob", &"x".repeat(120));
         assert_eq!(long, [format!("[Rob]: {}", "x".repeat(43)), "x".repeat(50), "x".repeat(27)]);
+        let long = lines("Rob", &"\u{e4}".repeat(120));
+        assert_eq!(long, [format!("[Rob]: {}", "\u{e4}".repeat(43)), "\u{e4}".repeat(50), "\u{e4}".repeat(27)]);
     }
 }

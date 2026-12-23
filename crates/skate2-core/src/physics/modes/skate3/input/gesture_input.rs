@@ -99,10 +99,14 @@ impl GestureInput {
             if permitted(&name, flags, physical_state, ag) {
                 ag.insert("Trick", 1.0);
                 ag.insert(&name, 1.0);
-                ag.insert("GestureSpeed", strength);
                 published.push(("Trick".into(), 1.0));
                 published.push((name, 1.0));
-                published.push(("GestureSpeed".into(), strength));
+                //8259B7C4: DoInsertValue82472CD0 keeps a value that is already there, so with
+                //two gestures in one tick the first one's speed stays.
+                if !ag.contains_key("GestureSpeed") {
+                    ag.insert("GestureSpeed", strength);
+                    published.push(("GestureSpeed".into(), strength));
+                }
             }
         }
         published

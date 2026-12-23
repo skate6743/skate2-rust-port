@@ -75,7 +75,7 @@ pub(super) fn publish(
         &skater.skeleton,
         &physics.board,
         physics.settings.step.base_truck_transforms,
-        skater.ground.steering.targets,
+        skater.ground.drive_frame_targets,
         average_compression,
         &mut globals,
         &mut locals,

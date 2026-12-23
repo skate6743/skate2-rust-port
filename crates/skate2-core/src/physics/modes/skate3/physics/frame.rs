@@ -313,7 +313,7 @@ pub(super) fn finish(physics:&mut Skate3PhysicsState,skater:&mut Skate3Controlle
             });
         }
     }
-    crate::skate3_native::trace::info_span!("fixed_collision_and_solve").in_scope(|| solve::advance(physics, skater, skater.ground.steering.targets))?;
+    crate::skate3_native::trace::info_span!("fixed_collision_and_solve").in_scope(|| solve::advance(physics, skater, skater.ground.drive_frame_targets))?;
     // After selection cleared the earlier requests, as the post-physics wipeout checks do.
     if physics.puddle_decision.wipeout {
         skater.wipeout.state.request(12, deck_speed);

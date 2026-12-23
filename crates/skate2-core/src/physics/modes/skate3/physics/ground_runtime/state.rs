@@ -25,6 +25,9 @@ pub(crate) struct GroundState {
     pub wobble: SpeedWobbleState,
     pub manual: ManualState,
     pub steering: TruckSteeringState,
+    /// The truck angles the board's drive frames hold. SetTruckDriveFrames 82C0B9C0 rebuilds
+    /// them from `steering.targets` after each solve, so a solve steers with the last tick's.
+    pub drive_frame_targets: [f32; 2],
     pub speed: SpeedModelState,
     pub heading_previous: f32,
     pub pumping_settings: GroundPumping,
@@ -50,6 +53,7 @@ impl GroundState {
             },
             //Initial truck state; later board resets preserve activation timers.
             steering: TruckSteeringState::default(),
+            drive_frame_targets: [0.0; 2],
             speed: SpeedModelState {
                 target_speed: 0.0,
                 flags_1360: 0,

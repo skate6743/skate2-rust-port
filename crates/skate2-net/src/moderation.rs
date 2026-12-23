@@ -119,8 +119,36 @@ impl PanelKey {
     /// Whether `candidate` is the key.
     #[must_use]
     pub fn matches(&self, candidate: &str) -> bool {
-        hash(candidate).iter().zip(self.0).fold(0, |difference, (a, b)| difference | (a ^ b)) == 0
+        same(hash(candidate), self.0)
     }
+
+    /// What a signed-in browser's cookie holds: drawn from the key, so that it stands until the
+    /// key changes, and no way back to it.
+    #[must_use]
+    pub fn cookie(&self) -> String {
+        self.cookie_hash().iter().fold(String::with_capacity(64), |mut text, byte| {
+            let _ = write!(text, "{byte:02x}");
+            text
+        })
+    }
+
+    /// Whether `candidate` is this key's [`Self::cookie`].
+    #[must_use]
+    pub fn matches_cookie(&self, candidate: &str) -> bool {
+        same(hash(candidate), hash(&self.cookie()))
+    }
+
+    fn cookie_hash(&self) -> [u8; 32] {
+        let mut hash = Sha256::new();
+        hash.update(b"skate2 moderation panel cookie\0");
+        hash.update(self.0);
+        hash.finalize().into()
+    }
+}
+
+/// Whether two hashes are the same, in time that does not depend on where they differ.
+fn same(a: [u8; 32], b: [u8; 32]) -> bool {
+    a.iter().zip(b).fold(0, |difference, (a, b)| difference | (a ^ b)) == 0
 }
 
 fn hash(text: &str) -> [u8; 32] {
@@ -641,6 +669,10 @@ mod tests {
         assert!(key.matches("mychosenkeysomewherefromtxtfile"));
         assert!(!key.matches("mychosenkeysomewherefromtxtfil"));
         assert!(!key.matches(""));
+        let cookie = key.cookie();
+        assert!(cookie.len() == 64 && key.matches_cookie(&cookie) && !key.matches(&cookie), "a browser's cookie is no key");
+        assert!(!key.matches_cookie(&cookie[1..]) && !key.matches_cookie("") && !key.matches_cookie("mychosenkeysomewherefromtxtfile"));
+        assert_ne!(cookie, PanelKey::from_text("mychosenkeysomewherefromtxtfil2").unwrap().cookie());
         assert!(PanelKey::from_text("short-key").is_err());
         assert!(PanelKey::from_text("sixteen chars ok").is_err(), "no spaces");
         assert!(PanelKey::from_text("key&admin=1&x=yz0").is_err());

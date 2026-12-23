@@ -165,8 +165,8 @@ pub(crate) fn enter_components(
 }
 
 /// Run after the Ground Reckoning preupdate and before the shared body solve.
-/// The caller passes ground.steering.targets to that solve and must not clear
-/// the board's force queue between this call and the solve.
+/// That solve still steers with ground.drive_frame_targets, the last tick's. The
+/// caller must not clear the board's force queue between this call and the solve.
 pub(crate) fn advance(
     physics: &mut Skate3PhysicsState,
     skater: &mut Skate3ControllerState,

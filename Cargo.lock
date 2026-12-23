@@ -2664,7 +2664,7 @@ dependencies = [
 
 [[package]]
 name = "skate2-pc"
-version = "0.3.8"
+version = "0.3.9"
 dependencies = [
  "arboard",
  "chrono",
@@ -2693,7 +2693,7 @@ dependencies = [
 
 [[package]]
 name = "skate2-server"
-version = "0.3.8"
+version = "0.3.9"
 dependencies = [
  "ed25519-dalek",
  "getrandom 0.3.4",
@@ -2708,7 +2708,7 @@ version = "0.1.0"
 
 [[package]]
 name = "skate2-update"
-version = "0.3.8"
+version = "0.3.9"
 dependencies = [
  "ed25519-dalek",
  "sha2",

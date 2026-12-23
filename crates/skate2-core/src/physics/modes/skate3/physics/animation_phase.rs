@@ -68,13 +68,23 @@ pub(crate) fn advance(
             yaw_radians: physical.off_board.angle_36,
             pitch_radians: physical.off_board.angle_40,
         });
+    // Skeleton GetEffectiveRoot82BE3650 negates X/Z iff Processed2476 bit2.
+    let mut effective_z = skater.animated_skeleton.roots.animation_to_world[2];
+    if p.flags_2476 & 4 != 0 {
+        effective_z = effective_z.map(|v| -v);
+    }
+    let mut effective_x = skater.animated_skeleton.roots.animation_to_world[0];
+    if p.flags_2476 & 4 != 0 {
+        effective_x = effective_x.map(|v| -v);
+    }
     skater.animation.motion.runout_physical = Some(crate::skate3_native::graph_host::motion_runout::Observation {
         offboard_flag_331: physical.off_board.trajectory_valid_331 != 0,
         //82DB6E18 copies the selector's trajectory velocity (+8160) to OffBoard +128 when valid.
         offboard_velocity_128: skater.offboard_air_selector.core.sampling.selection.trajectory_8144.velocity,
         reckoning_velocity_16: physical.reckoning.vector_16.map(f32::from_bits),
         reckoning_up_96: physical.reckoning.vector_96.map(f32::from_bits),
-        skeleton_vector_0: skater.skeleton_input.drive_frames[0][0],
+        //82BE20E0..82BE20F4 stores the effective root's Z there.
+        skeleton_vector_0: effective_z,
         animation_mirrored: mirrored,
     });
     let feedback = skater.physical_feedback;
@@ -329,15 +339,6 @@ pub(crate) fn advance(
             maximum_ground_angle_degrees: profile.maximum_ground_angle_degrees,
         }),
     };
-    // Skeleton GetEffectiveRoot82BE3650 negates X/Z iff Processed2476 bit2.
-    let mut effective_z = skater.animated_skeleton.roots.animation_to_world[2];
-    if p.flags_2476 & 4 != 0 {
-        effective_z = effective_z.map(|v| -v);
-    }
-    let mut effective_x = skater.animated_skeleton.roots.animation_to_world[0];
-    if p.flags_2476 & 4 != 0 {
-        effective_x = effective_x.map(|v| -v);
-    }
     skater.animation.motion.riding_conditions = Some(
         crate::skate3_native::graph_host::motion_riding_conditions::RidingConditionInputs {
             com_velocity: physical.reckoning.vector_16.map(f32::from_bits),

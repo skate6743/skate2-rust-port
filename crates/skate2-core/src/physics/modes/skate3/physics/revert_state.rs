@@ -177,10 +177,13 @@ pub(super) fn update(physics: &mut Skate3PhysicsState, skater: &mut Skate3Contro
         p.vectors_464_480_496_512_528[0].map(f32::from_bits),
         p.vectors_720_784_800_816_832_864[0].map(f32::from_bits),
     );
-    //82C040F0(0): zero linear drag on every board body.
-    for body in physics.board.bodies_mut() {
-        body.inertia.linear_drag = 0.0;
-    }
+    //82D43768: UpdateSteeringTilt82C040F0 with a zero tilt straightens the trucks.
+    skater.ground.steering.update(
+        0.0,
+        settings.steering.tilt_blending,
+        p.flags_2468,
+        p.flags_2472,
+    );
     let anti_flip = anti_flip::calculate(settings.anti_flip, &input.anti_flip);
     let pump = pumping::calculate(&input.pump_force);
     let manual = controller::calculate(

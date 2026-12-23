@@ -48,10 +48,10 @@ pub const MAX_RUN: usize = 8;
 pub const CAMERA_VALUES: usize = 8;
 /// Frames each side keeps as baselines (one second at 60 Hz).
 pub const HISTORY: usize = 64;
-/// The most bones a pose may have.
-pub const MAX_BONES: usize = 512;
-/// The most values in the camera or an audio list.
-pub const MAX_VALUES: usize = 1024;
+/// The most bones a pose may have: Skate 2's skater has 148, Skate 3's 131.
+pub const MAX_BONES: usize = 256;
+/// The most values in an audio list: a record has 123 floats and 37 words.
+pub const MAX_VALUES: usize = 512;
 /// The most words of a tick's trick HUD record.
 pub const MAX_HUD_WORDS: usize = 64;
 
@@ -491,7 +491,7 @@ fn code_pose(channel: &mut impl Channel, pose: &mut Vec<[i32; BONE_LANES]>, tick
 /// The game camera: its position and field of view predicted on from the two samples before,
 /// its rotation as a quaternion.
 fn code_camera(channel: &mut impl Channel, camera: &mut Vec<i32>, tick: u32, base: Option<&(u32, Arc<Sample>)>, before: Option<&(u32, Arc<Sample>)>, models: &mut Models) -> DecodeResult<()> {
-    let (count, same) = code_length(channel, camera.len(), base.map(|(_, base)| base.camera.len()), models, MAX_VALUES)?;
+    let (count, same) = code_length(channel, camera.len(), base.map(|(_, base)| base.camera.len()), models, CAMERA_VALUES)?;
     if channel.decoding() {
         camera.clear();
         camera.resize(count, 0);

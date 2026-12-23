@@ -291,8 +291,7 @@ impl<T, C> SelectedLiveSession<T, C> {
     /// state 67 of an activity's proposal: to the proposer the waiting overlay, to everyone else
     /// `OnlineFeManager::Exit`, the proposer's name as a central message, the accepting overlay
     /// and FE state 67's data, which shows the challenge's title over its location's image, its
-    /// type and the type's description. The overlay has no type icon (`SetActivityIcon` loads
-    /// none for a type it does not know), as Skate 3's has none.
+    /// type and the type's description.
     pub(super) fn online_open_challenge_proposal(&mut self, vote: ChallengeVote, challenge: Option<OnlineChallenge>, proposer: u64, timeout: u32) -> Result<(), SelectedLiveError> {
         let Some(game) = self.online.game.as_ref() else { return Ok(()) };
         let local = self.online.user_id == Some(proposer);

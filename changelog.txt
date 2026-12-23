@@ -1,2 +1,3 @@
-Fixed more online physics differences for S3 Physics Mode (Online glitches like knockback glitch now works online)
-Synced more online features when crossplaying with Skate 3 Community Edition players
+Added Challenge Proposals into online lobbies
+More Skate 3 Physics parity fixes
+Fixed Skate 3 revert maps being manual maps, they are now cross compatible with Skate 3 Community Edition

@@ -196,7 +196,7 @@ impl State {
                 for name in [FRONT, BACK] {
                     animation
                         .channels
-                        .end_with(name, f32::from_bits(0x3e4ccccd), false);
+                        .end_with(name, f32::from_bits(0x3e4ccccd), true);
                 }
             }
             1 => {
@@ -224,7 +224,7 @@ impl State {
                         }
                         animation
                             .channels
-                            .end_with(BACK, f32::from_bits(0x3e19999a), false);
+                            .end_with(BACK, f32::from_bits(0x3e19999a), true);
                     }
                     if spin < f32::from_bits(0xbe99999a) {
                         if !animation.channels.has(BACK) && !near {
@@ -232,7 +232,7 @@ impl State {
                         }
                         animation
                             .channels
-                            .end_with(FRONT, f32::from_bits(0x3e19999a), false);
+                            .end_with(FRONT, f32::from_bits(0x3e19999a), true);
                     }
                 }
                 if animation.channels.has(FRONT) {

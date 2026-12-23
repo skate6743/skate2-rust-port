@@ -42,7 +42,14 @@ fn admissible(recipe:&CharacterRecipe)->Result<()> {
         ||models().any(|model|model.lods.len()>MOST_LODS)||lods().count()>MOST_LODS_IN_ALL||textures>MOST_TEXTURES {
         return Err("replay character larger than any original look".into());
     }
+    // These names are folders of the parts' paths: none leads out of the game's own.
+    if std::iter::once(&recipe.schema_name).chain(recipe.components.iter().map(|part|&part.name)).any(|name|leaves_its_folder(name)) {
+        return Err("replay character name outside the game's folders".into());
+    }
     Ok(())
+}
+fn leaves_its_folder(name:&str)->bool {
+    name.split(['\\','/']).any(|folder|folder.trim_end_matches(['.',' ']).is_empty()&&folder.contains(".."))
 }
 
 /// The most scenes, palettes and rigs a replay file's catalog holds.
@@ -194,5 +201,23 @@ mod tests {
         assert!(admissible(&recipe(MOST_COMPONENTS+1,1)).is_err());
         assert!(admissible(&recipe(4,MOST_LODS+1)).is_err());
         assert!(admissible(&recipe(MOST_COMPONENTS,3)).is_err());
+    }
+
+    #[test]
+    fn a_look_whose_names_lead_out_of_the_game_s_folders_is_refused() {
+        for name in ["..","..\\..\\saves","../x","a\\..\\b","a/.. /b","x\\..."] {
+            let mut look=recipe(2,1);
+            look.schema_name=name.into();
+            assert!(admissible(&look).is_err(),"schema {name:?}");
+            let mut look=recipe(2,1);
+            look.components[1].name=name.into();
+            assert!(admissible(&look).is_err(),"part {name:?}");
+        }
+        for name in ["","test_skater","a.b","v1..2","Upper Body","part\\left"] {
+            let mut look=recipe(2,1);
+            look.schema_name=name.into();
+            look.components[1].name=name.into();
+            assert!(admissible(&look).is_ok(),"{name:?}");
+        }
     }
 }

@@ -137,6 +137,6 @@ pub fn end_shimmy(animation: &mut MotionAnimation, seconds: f32) {
         "SKCH_2H_SHIMMY_LEFT_CHANNEL",
         "SKCH_2H_SHIMMY_RIGHT_CHANNEL",
     ] {
-        animation.channels.end_with(name, seconds, false);
+        animation.channels.end_with(name, seconds, true);
     }
 }

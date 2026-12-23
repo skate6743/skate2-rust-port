@@ -591,7 +591,7 @@ impl MarkerUi {
                 field
             };
             let limit = skate2_net::protocol::CHAT_CHARACTERS;
-            ("#Lobby Chat".to_owned(), format!("#{field}\n\n{}/{limit}", prompt.text.len()), 0)
+            ("#Lobby Chat".to_owned(), format!("#{field}\n\n{}/{limit}", prompt.text.chars().count()), 0)
         });
         self.chat_popup.update(&self.assets, dialog.as_ref(), Some(&["#Enter: Send    Esc: Cancel".to_owned()]))
     }

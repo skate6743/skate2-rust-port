@@ -163,9 +163,9 @@ pub mod challenge_proposal {
     /// `ServerMessage::ChallengeProposal`, which an older game cannot decode, to no other.
     pub const READY: u8 = 7;
 
-    /// How long the members a challenge is proposed to have to vote on it (Skate 3's game
-    /// server gives its `proposaltimeout`, 15 seconds unless configured).
-    pub const TIME: std::time::Duration = std::time::Duration::from_secs(10);
+    /// How long the members a challenge is proposed to have to vote on it, as Skate 3's game
+    /// server gives (its `proposaltimeout`, 15 seconds unless configured).
+    pub const TIME: std::time::Duration = std::time::Duration::from_secs(15);
     /// How long after a member's proposal the server takes its next: one proposal is open at a
     /// time, so a member proposing again as each of its proposals ends would leave no other
     /// member a turn. A game counts it from its own proposal's `BROADCAST`, to say so without
@@ -299,14 +299,26 @@ pub const MAX_CARRY: usize = 512;
 /// The longest chat line, in characters: where the game's chat prompt stops (PC port addition).
 pub const CHAT_CHARACTERS: usize = 200;
 
-/// Whether a chat line is one the game's chat prompt sends: 1 to 200 printable ASCII
-/// characters or spaces, none at either end (the game trims what was typed). The server drops a
-/// connection that sends any other.
+/// The most bytes a chat line takes: each of its letters past ASCII ([`CHAT_LETTERS`]) is two.
+const CHAT_BYTES: usize = CHAT_CHARACTERS * 2;
+
+/// The letters past ASCII a chat line may hold: those both Skate 2's and Skate 3's text fonts draw
+/// (neither Skate 2's `helvetica_presto` nor Skate 3's `futuraheavy` has an a with a ring).
+pub const CHAT_LETTERS: &str = "\u{c0}\u{c1}\u{c2}\u{c4}\u{c7}\u{c8}\u{c9}\u{ca}\u{cb}\u{cc}\u{cd}\u{ce}\u{cf}\u{d1}\u{d2}\u{d3}\u{d4}\u{d6}\u{d9}\u{da}\u{db}\u{dc}\u{df}\
+\u{e0}\u{e1}\u{e2}\u{e4}\u{e7}\u{e8}\u{e9}\u{ea}\u{eb}\u{ec}\u{ed}\u{ee}\u{ef}\u{f1}\u{f2}\u{f3}\u{f4}\u{f6}\u{f9}\u{fa}\u{fb}\u{fc}";
+
+/// Whether a chat line may hold the character: printable ASCII, a space or a [`CHAT_LETTERS`].
+#[must_use]
+pub fn chat_character(character: char) -> bool {
+    character.is_ascii_graphic() || character == ' ' || CHAT_LETTERS.contains(character)
+}
+
+/// Whether a chat line is one the game's chat prompt sends: 1 to 200 [`chat_character`]s, no
+/// space at either end (the game trims what was typed). The server drops a connection that sends
+/// any other.
 #[must_use]
 pub fn valid_chat(text: &str) -> bool {
-    (1..=CHAT_CHARACTERS).contains(&text.len())
-        && text.trim() == text
-        && text.bytes().all(|byte| byte.is_ascii_graphic() || byte == b' ')
+    (1..=CHAT_CHARACTERS).contains(&text.chars().count()) && text.trim() == text && text.chars().all(chat_character)
 }
 
 /// The game's attributes (`Sk8::Net::AttributeType`, `GameAttributes`), typed.
@@ -1028,7 +1040,7 @@ impl ClientMessage {
             15 => Self::Ping { time: r.u64()? },
             16 => Self::Vote { score: i32::try_from(r.signed()?).map_err(|_| DecodeError("vote"))? },
             17 => Self::Busy,
-            18 => Self::Chat(r.string(CHAT_CHARACTERS)?),
+            18 => Self::Chat(r.string(CHAT_BYTES)?),
             19 => Self::ListLobbies,
             20 => Self::JoinLobby { game: r.u32()? },
             21 => Self::LeaveChallenge,
@@ -1323,7 +1335,7 @@ impl ServerMessage {
             20 => Self::Pong { time: r.u64()? },
             21 => Self::Vote { user_id: r.u64()?, score: i32::try_from(r.signed()?).map_err(|_| DecodeError("vote"))? },
             22 => Self::ChatEnabled,
-            23 => Self::Chat { user_id: r.u64()?, text: r.string(CHAT_CHARACTERS)? },
+            23 => Self::Chat { user_id: r.u64()?, text: r.string(CHAT_BYTES)? },
             24 => {
                 let count = r.len(MAX_LOBBIES)?;
                 Self::Lobbies((0..count).map(|_| LobbyInfo::read(&mut r)).collect::<DecodeResult<_>>()?)
@@ -1557,8 +1569,14 @@ mod tests {
         assert!(!valid_chat(""));
         assert!(!valid_chat(" hi"));
         assert!(!valid_chat("hi\nthere"));
-        assert!(!valid_chat("caf\u{e9}"));
-        assert!(ClientMessage::decode(&ClientMessage::Chat("x".repeat(CHAT_CHARACTERS + 1)).encode()).is_err());
+        assert!(valid_chat("hyv\u{e4}\u{e4} y\u{f6}t\u{e4}, caf\u{e9}"));
+        for outside in ["sm\u{e5}", "\u{44f}", "a\u{308}", "\u{1f600}", "\u{a0}hi", "hi\u{7f}", "\u{d7}"] {
+            assert!(!valid_chat(outside), "{outside:?}");
+        }
+        let longest = ClientMessage::Chat("\u{e4}".repeat(CHAT_CHARACTERS));
+        assert!(matches!(ClientMessage::decode(&longest.encode()), Ok(ClientMessage::Chat(text)) if valid_chat(&text)));
+        assert!(!valid_chat(&"\u{e4}".repeat(CHAT_CHARACTERS + 1)));
+        assert!(ClientMessage::decode(&ClientMessage::Chat("x".repeat(CHAT_BYTES + 1)).encode()).is_err());
     }
 
     #[test]

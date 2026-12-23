@@ -465,13 +465,17 @@ impl Skate3PhysicsState {
         //82C02160..230C: a solver result the game rejects replaces the board's own update, and
         //Update4 82DB6D1C..6D58 has an on-board skater's wipeout requested for an exploded one.
         match board_explosion::check(self, skater)? {
-            board_explosion::SolverResult::Accepted => self.riding.finish_post_physics(
-                &mut self.board,
-                self.board_wiping_out,
-                self.processed_flags_2468,
-                self.settings.step.simulation.time_step,
-                &self.world_proxies.groups,
-            )?,
+            board_explosion::SolverResult::Accepted => {
+                self.riding.finish_post_physics(
+                    &mut self.board,
+                    self.board_wiping_out,
+                    self.processed_flags_2468,
+                    self.settings.step.simulation.time_step,
+                    &self.world_proxies.groups,
+                )?;
+                //82C087FC, the last step of 82C07D20. A board that was reset keeps its old frames.
+                skater.ground.drive_frame_targets = skater.ground.steering.targets;
+            }
             board_explosion::SolverResult::Exploded => {
                 if skater.player_input.processed.category_2512 != 500 {
                     skater.wipeout.state.request(22, 0.0);

@@ -194,11 +194,11 @@ const CHALLENGE_TYPE: u64 = 0x02b8_28cc_db47_85e4;
 const LOCATION: u64 = 0xf1c6_d5fa_4a23_951e;
 const TITLE: u64 = 0xe2a5_0788_b6c2_0c92;
 /// The online challenge types a Skate 3 map hosts: online free skate (`eChallengeTypes` 22),
-/// S.K.A.T.E. (4), Spot Battle (53, `own_the_spots_battles`), Hall of Meat (31), Death Race
-/// (19) and 1-Up (32), whose rounds run Skate 2's own over the game's Skate 3 data
-/// ([`Skate3Data::graft_online_challenges`]). Skate 3's Own the Spot (9) is its career's: the
-/// online flag on six of them names the Spot Battles of the same spots.
-const ONLINE_GAME_TYPES: [i32; 6] = [22, 4, SPOT_BATTLE_GAME_TYPE, 31, 19, ONE_UP_GAME_TYPE];
+/// S.K.A.T.E. (4), Spot Battle (53, `own_the_spots_battles`), Hall of Meat (31, its spots, and
+/// 33, its battles), Death Race (19) and 1-Up (32), whose rounds run Skate 2's own over the
+/// game's Skate 3 data ([`Skate3Data::graft_online_challenges`]). Skate 3's Own the Spot (9) is
+/// its career's: the online flag on six of them names the Spot Battles of the same spots.
+const ONLINE_GAME_TYPES: [i32; 7] = [22, 4, SPOT_BATTLE_GAME_TYPE, HALL_OF_MEAT_GAME_TYPE, HALL_OF_MEAT_BATTLE_GAME_TYPE, 19, ONE_UP_GAME_TYPE];
 /// 1-Up, the same `eChallengeTypes` in both games.
 const ONE_UP_GAME_TYPE: i32 = 32;
 /// `eChallengeTypes` online free skate, the one type without a challenge of its own to join.
@@ -207,10 +207,18 @@ const FREE_SKATE_GAME_TYPE: i32 = 22;
 /// Own the Spot (9), the menus' Spot Battle.
 const SPOT_BATTLE_GAME_TYPE: i32 = 53;
 const OWN_THE_SPOT_GAME_TYPE: i32 = 9;
+/// Hall of Meat, the same `eChallengeTypes` in both games, and Skate 3's battles of it (graph
+/// `hall_of_meat`), which Skate 2 has no type for either: its games are Skate 2's Hall of Meat.
+const HALL_OF_MEAT_GAME_TYPE: i32 = 31;
+const HALL_OF_MEAT_BATTLE_GAME_TYPE: i32 = 33;
 
 /// `GetNetChallengeType` of a Skate 3 `eChallengeTypes`.
 fn net_challenge_type(game_type: i32) -> Option<u8> {
-    crate::online::catalog::net_challenge_type(if game_type == SPOT_BATTLE_GAME_TYPE { OWN_THE_SPOT_GAME_TYPE } else { game_type })
+    crate::online::catalog::net_challenge_type(match game_type {
+        SPOT_BATTLE_GAME_TYPE => OWN_THE_SPOT_GAME_TYPE,
+        HALL_OF_MEAT_BATTLE_GAME_TYPE => HALL_OF_MEAT_GAME_TYPE,
+        other => other,
+    })
 }
 /// `challenges.LocalData`.
 const LOCAL_DATA: u64 = 0xd7bb_2b16_0caf_8ed6;
@@ -244,10 +252,15 @@ const DESCRIPTION: u64 = 0x6b0b_d2ba_e508_b742;
 const TIME_LIMIT: u64 = 0xf89b_fdfc_8899_0f17;
 const CUMULATIVE_SCORING: u64 = 0xdd21_d0f4_e716_d82f;
 const CONTEST_CUMULATIVE_SCORING: u64 = 0xbf51_d1ae_70a1_a24e;
-/// `challenge_local_data`: the spot volumes the sequence connector tracks (Skate 3's local data
-/// holds them as `SpotVolumes`), and `NumSequencesToEndTurn`, the lines a turn without the
+/// `challenge_global_data.SetManualAndWalkAsConnector`, whether manuals keep a line going while
+/// the challenge runs (`challenge::sequence_connector`): Skate 3 turns it off for its revert
+/// spots (Library Exit), where a landed trick banks even into a manual.
+const SET_MANUAL_AND_WALK_AS_CONNECTOR: u64 = 0x0661_a17a_a0e5_c774;
+/// `challenge_local_data`: `ManualWalkConnectInSpotVolumes`, the volumes in which manuals connect
+/// all the same while that setting is off (TU3 reads it in `AddSpotVolumes` 0x8256c738; it is not
+/// the spot's own `SpotVolumes`), and `NumSequencesToEndTurn`, the lines a turn without the
 /// session flag scores before it ends.
-const LOCAL_SPOT_VOLUMES: u64 = 0x0a67_5615_20c8_5c04;
+const MANUAL_WALK_CONNECT_IN_SPOT_VOLUMES: u64 = 0x0a67_5615_20c8_5c04;
 const NUM_SEQUENCES_TO_END_TURN: u64 = 0xbeba_1d8b_453f_8137;
 /// `challenge_local_data.NISFlythroughDefinition`, the spot's flythrough the online state graphs'
 /// `nis_flythrough` plays: Skate 3 keeps it under Skate 2's name (`ots_univ_03_intro`,
@@ -287,6 +300,8 @@ const RECORD_DEPTH: u32 = 4;
 enum Held {
     Global,
     Local,
+    /// The local data with what it inherits from Skate 3's shared local data records.
+    Inherited,
 }
 
 /// A Skate 2 online challenge a Skate 3 game of its type runs as: the template's state graph,
@@ -304,7 +319,7 @@ struct OnlineGraft {
     graph: Option<&'static str>,
 }
 
-const ONLINE_GRAFTS: [OnlineGraft; 5] = [
+const ONLINE_GRAFTS: [OnlineGraft; 6] = [
     // S.K.A.T.E.: `skate2_online`'s state graph; Skate 3 keeps the same fields.
     OnlineGraft {
         game_type: 4,
@@ -344,7 +359,7 @@ const ONLINE_GRAFTS: [OnlineGraft; 5] = [
             (DESCRIPTION, None),
         ],
         local_fields: &[
-            (LOCAL_SPOT_VOLUMES, SPOT_VOLUMES),
+            (MANUAL_WALK_CONNECT_IN_SPOT_VOLUMES, MANUAL_WALK_CONNECT_IN_SPOT_VOLUMES),
             (NUM_SEQUENCES_TO_END_TURN, NUM_SEQUENCES_TO_END_TURN),
             (NIS_FLYTHROUGH_DEFINITION, NIS_FLYTHROUGH_DEFINITION),
         ],
@@ -353,7 +368,7 @@ const ONLINE_GRAFTS: [OnlineGraft; 5] = [
     // Hall of Meat: Skate 3's hull holds the spot; the start as for Own the Spot; the local data
     // joins for the spot's flythrough.
     OnlineGraft {
-        game_type: 31,
+        game_type: HALL_OF_MEAT_GAME_TYPE,
         template: "ol_hom_20_svm05_megacompound",
         fields: &[
             (VISUAL_INDICATORS, Some((VISUAL_INDICATORS, Held::Local))),
@@ -361,6 +376,25 @@ const ONLINE_GRAFTS: [OnlineGraft; 5] = [
             (TURN_BASED_ATTEMPT_SPAWN_POINT, Some((START_LOCATION, Held::Local))),
             (TURN_BASED_WAITING_LOCATION, Some((START_LOCATION, Held::Local))),
             (MAP_START_LOCATION, Some((MAP_START_LOCATION, Held::Global))),
+            (INTRO_PRESENTATION_EVENTS, Some((INTRO_PRESENTATION_EVENTS, Held::Local))),
+            (DEBUG_NAME, None),
+            (DESCRIPTION, None),
+        ],
+        local_fields: &[(NIS_FLYTHROUGH_DEFINITION, NIS_FLYTHROUGH_DEFINITION)],
+        graph: None,
+    },
+    // Hall of Meat battle: as the spots, with an attempt and a waiting locator of its own and a
+    // turn as long as in Skate 3, whose battles share one time limit (15 seconds).
+    OnlineGraft {
+        game_type: HALL_OF_MEAT_BATTLE_GAME_TYPE,
+        template: "ol_hom_20_svm05_megacompound",
+        fields: &[
+            (VISUAL_INDICATORS, Some((VISUAL_INDICATORS, Held::Local))),
+            (START_LOCATION, Some((START_LOCATION, Held::Local))),
+            (TURN_BASED_ATTEMPT_SPAWN_POINT, Some((TURN_BASED_ATTEMPT_SPAWN_POINT, Held::Local))),
+            (TURN_BASED_WAITING_LOCATION, Some((TURN_BASED_WAITING_LOCATION, Held::Local))),
+            (MAP_START_LOCATION, Some((MAP_START_LOCATION, Held::Global))),
+            (TIME_LIMIT, Some((TIME_LIMIT, Held::Inherited))),
             (INTRO_PRESENTATION_EVENTS, Some((INTRO_PRESENTATION_EVENTS, Held::Local))),
             (DEBUG_NAME, None),
             (DESCRIPTION, None),
@@ -451,6 +485,8 @@ pub fn small_location_image(image: &str) -> String {
 pub struct OnlineSpot {
     /// Its `challenges` collection key in Skate 3's challenge bank.
     pub key: u64,
+    /// Its global data's `ChallengeType`, Skate 3's `eChallengeTypes`.
+    pub game_type: i32,
     /// Its network challenge type.
     pub net_type: u8,
     /// The challenge's `Name` (`freeskate_university_central`).
@@ -1089,8 +1125,8 @@ impl Skate3Data {
     /// PC port: each online challenge game at Skate 3's districts as a challenge of the challenge
     /// system's database `db`, so an online round of it runs: the Skate 2 online challenge of its
     /// type ([`ONLINE_GRAFTS`]: its fields and layout, under its state graph) over the game's
-    /// Skate 3 data, with its own name, global data (its `Location` and image over the
-    /// template's), hull and title, and the records its fields name (a race's heat
+    /// Skate 3 data, with its own name, global data (its `Location`, image and manual rule over
+    /// the template's), hull and title, and the records its fields name (a race's heat
     /// and leg). The challenge bank's and local data Vaults join `db` for the nodes to read in.
     /// A game that cannot join is left out of the menus. Returns how many joined.
     pub fn graft_online_challenges(&self, db: &mut AttribDb) -> usize {
@@ -1102,8 +1138,7 @@ impl Skate3Data {
         let mut added = 0;
         let mut unplayable = Vec::new();
         for graft in &ONLINE_GRAFTS {
-            let Some(net_type) = net_challenge_type(graft.game_type) else { continue };
-            let spots: Vec<&OnlineSpot> = self.online.iter().filter(|spot| spot.net_type == net_type).collect();
+            let spots: Vec<&OnlineSpot> = self.online.iter().filter(|spot| spot.game_type == graft.game_type).collect();
             if spots.is_empty() {
                 continue;
             }
@@ -1149,7 +1184,9 @@ impl Skate3Data {
         let node = |class, collection, field| self.graft_node(class, collection, field, adopted);
         let Some(location) = node(source_global_class, global, LOCATION) else { return false };
         let mut global_nodes = vec![(LOCATION, location)];
-        global_nodes.extend(node(source_global_class, global, FE_LARGE_IMAGE).map(|image| (FE_LARGE_IMAGE, image)));
+        for field in [FE_LARGE_IMAGE, SET_MANUAL_AND_WALK_AS_CONNECTOR] {
+            global_nodes.extend(node(source_global_class, global, field).map(|found| (field, found)));
+        }
         let identity = self.identity_nodes(spot, (source_global_class, global), adopted);
         if let Some(graph) = graft.graph {
             let records = GraphGame { template, global: (global_class, template_global), source_global: (source_global_class, global), local: (local_class, local) };
@@ -1164,15 +1201,17 @@ impl Skate3Data {
             let Some((key, held)) = held else { continue };
             let (class, collection) = match held {
                 Held::Global => (source_global_class, global),
-                Held::Local => (local_class, local),
+                Held::Local | Held::Inherited => (local_class, local),
             };
             if !self.graft_records(db, adopted, class, collection, key, RECORD_DEPTH) {
                 eprintln!("skate 3 data: {}'s records cannot join", spot.name);
                 return false;
             }
-            if let Some(found) = node(class, collection, key) {
-                nodes.push((field, found));
-            }
+            let found = match held {
+                Held::Inherited => source.foreign_node(class, collection, key, adopted).filter(|found| !found.is_layout()),
+                Held::Global | Held::Local => node(class, collection, key),
+            };
+            nodes.extend(found.map(|found| (field, found)));
         }
         let mut drop: Vec<u64> = graft.fields.iter().map(|&(field, _)| field).chain([CHALLENGE_NAME, GLOBAL_DATA, TITLE, REQUIRED_CHALLENGE_HULL]).collect();
         if !graft.local_fields.is_empty() {
@@ -1613,7 +1652,7 @@ fn online_spots(
             }
             let name = db.attribute(CHALLENGES, key, CHALLENGE_NAME).and_then(|value| value.text(0))?.to_owned();
             let title = text(title_id).filter(|title| !title.is_empty()).unwrap_or_else(|| name.clone());
-            Some(OnlineSpot { key, net_type, name, title, location, stream: district.spec.stream, render_location: district.render_location, transform })
+            Some(OnlineSpot { key, game_type, net_type, name, title, location, stream: district.spec.stream, render_location: district.render_location, transform })
         })
         .collect();
     // A pack's Vault may hold one of Skate 3's own challenges again: one game each.
@@ -2025,7 +2064,7 @@ mod tests {
 
     /// With `SKATE3_DATA` and `SKATE2_GAME_ROOT`, Skate 3's Spot Battles join Skate 2's challenge
     /// database with their own scoring: Library Exit scores one line, Stadium Bank two, Megapark
-    /// banks every line for 65 seconds, each over its own spot volumes.
+    /// banks every line for 65 seconds.
     #[test]
     fn skate3_spot_battles_join_with_their_scoring() {
         let (Some(root), Some(_)) = (std::env::var_os("SKATE3_DATA"), std::env::var_os("SKATE2_GAME_ROOT")) else { return };
@@ -2045,15 +2084,79 @@ mod tests {
             assert_eq!(local, key, "{name} reads its own local data");
             assert!(db.has_collection(class, local), "{name}'s local data joined");
             assert_eq!(db.attribute(class, local, NUM_SEQUENCES_TO_END_TURN).and_then(|value| value.i32(0)), Some(sequences), "{name} lines a turn");
-            let ours = db.attribute(class, local, LOCAL_SPOT_VOLUMES).and_then(|value| value.value_bytes(0)).unwrap();
-            let skate3_local = data.db.attribute(CHALLENGES, key, LOCAL_DATA).and_then(|value| value.ref_spec(0)).unwrap();
-            let theirs = data.db.attribute(skate3_local.0, skate3_local.1, SPOT_VOLUMES).and_then(|value| value.value_bytes(0)).unwrap();
-            assert_eq!(ours, theirs, "{name} tracks its own spot volume");
         };
         check("ots_univ_04_ol", false, 1, None);
         check("ots_univ_02_ol", false, 2, None);
         check("ots_univ_10_ol", true, 1, Some(65.0));
         check("ots_univ_14_ol", true, 1, Some(35.0));
+    }
+
+    /// With `SKATE3_DATA` and `SKATE2_GAME_ROOT`, a Spot Battle keeps Skate 3's manual rule: off at
+    /// its revert spots, on at Aletown Alley, unset (manuals connect) at the session spots; and of
+    /// its volumes only those Skate 3 names for it, not the spot's own, let manuals connect while
+    /// the rule is off.
+    #[test]
+    fn skate3_spot_battles_keep_their_manual_rule() {
+        let (Some(root), Some(_)) = (std::env::var_os("SKATE3_DATA"), std::env::var_os("SKATE2_GAME_ROOT")) else { return };
+        let data = Skate3Data::open(Path::new(&root)).unwrap();
+        let mut db = skate2_template_db();
+        data.graft_online_challenges(&mut db);
+        let rule = |name: &str| {
+            let (class, global) = db.attribute(CHALLENGES, crate::challenge::keys::hash64(name), GLOBAL_DATA).and_then(|value| value.ref_spec(0)).unwrap();
+            db.attribute(class, global, SET_MANUAL_AND_WALK_AS_CONNECTOR).and_then(|value| value.bool(0))
+        };
+        let volumes = |name: &str| -> Vec<u64> {
+            let (class, local) = db.attribute(CHALLENGES, crate::challenge::keys::hash64(name), LOCAL_DATA).and_then(|value| value.ref_spec(0)).unwrap();
+            let value = db.attribute(class, local, MANUAL_WALK_CONNECT_IN_SPOT_VOLUMES);
+            value.map_or_else(Vec::new, |value| (0..value.len()).map(|index| u64::from_be_bytes(value.value_bytes(index).unwrap()[8..16].try_into().unwrap())).collect())
+        };
+        let revert_spots: Vec<String> =
+            [("univ", 1..=5), ("dwtn", 1..=4), ("dwtn", 6..=6), ("indu", 1..=5)].into_iter().flat_map(|(district, spots)| spots.map(move |spot| format!("ots_{district}_{spot:02}_ol"))).collect();
+        for spot in data.online_spots(net_challenge_type(SPOT_BATTLE_GAME_TYPE).unwrap()) {
+            if !is_district_stream(spot.stream) {
+                continue;
+            }
+            let expected = match spot.name.as_str() {
+                "ots_dwtn_05_ol" => Some(true),
+                name if revert_spots.iter().any(|revert| revert == name) => Some(false),
+                _ => None,
+            };
+            assert_eq!(rule(&spot.name), expected, "{}", spot.name);
+        }
+        assert_eq!(volumes("ots_univ_04_ol"), [0], "the shared record's empty id, which no volume has");
+        assert_eq!(volumes("ots_dwtn_01_ol"), [0x0008_b0cf_03e3_8706]);
+        assert_eq!(volumes("ots_indu_03_ol"), [0x2c70_1706_0025_0473]);
+    }
+
+    /// With `SKATE3_DATA` and `SKATE2_GAME_ROOT`, Skate 3's Hall of Meat battles join beside its
+    /// Hall of Meat spots, on the same Skate 2 script: a turn as long as in Skate 3 (15 seconds, 20
+    /// at the one that sets its own) from the battle's own attempt locator, the others waiting at
+    /// its waiting locator; a spot keeps the template's time.
+    #[test]
+    fn skate3_hall_of_meat_battles_join() {
+        let (Some(root), Some(_)) = (std::env::var_os("SKATE3_DATA"), std::env::var_os("SKATE2_GAME_ROOT")) else { return };
+        let data = Skate3Data::open(Path::new(&root)).unwrap();
+        let mut db = skate2_template_db();
+        data.graft_online_challenges(&mut db);
+        let games = data.online_spots(net_challenge_type(HALL_OF_MEAT_GAME_TYPE).unwrap());
+        let battles: Vec<&&OnlineSpot> = games.iter().filter(|spot| spot.game_type == HALL_OF_MEAT_BATTLE_GAME_TYPE && is_district_stream(spot.stream)).collect();
+        for game in &games {
+            eprintln!("hall of meat type {} {} {} = {}", game.game_type, game.stream, game.name, game.title);
+        }
+        assert_eq!(battles.len(), 16);
+        assert!(games.iter().any(|spot| spot.game_type == HALL_OF_MEAT_GAME_TYPE));
+        let time = |name: &str| db.attribute(CHALLENGES, crate::challenge::keys::hash64(name), TIME_LIMIT).and_then(|value| value.f32(0));
+        let locator = |name: &str, field| db.attribute(CHALLENGES, crate::challenge::keys::hash64(name), field).and_then(|value| value.text(0)).map(str::to_owned);
+        for battle in battles {
+            let key = crate::challenge::keys::hash64(&battle.name);
+            assert_eq!(battle.key, key);
+            assert_eq!(time(&battle.name), Some(if battle.name == "hom_dwtn_02" { 20.0 } else { 15.0 }), "{}", battle.name);
+            let (class, global) = db.attribute(CHALLENGES, key, GLOBAL_DATA).and_then(|value| value.ref_spec(0)).unwrap();
+            assert_eq!(db.attribute(class, global, CHALLENGE_TYPE).and_then(|value| value.i32(0)), Some(HALL_OF_MEAT_GAME_TYPE), "{}", battle.name);
+        }
+        assert_eq!(locator("hom_univ_01", TURN_BASED_ATTEMPT_SPAWN_POINT).as_deref(), Some("hom_univ_01_startlocator"));
+        assert_eq!(locator("hom_univ_01", TURN_BASED_WAITING_LOCATION).as_deref(), Some("hom_univ_01_waitlocator"));
+        assert_eq!(time("hom_univ_01_sp"), Some(35.0));
     }
 
     fn skate2_template_db() -> AttribDb {
