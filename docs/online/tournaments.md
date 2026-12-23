@@ -16,7 +16,7 @@ the server has tournaments. It does not depend on the item cache.
 ## Messages
 
 Reliable channel. `setting` = `challenge type u8` (1-Up, Spot Battle, Best Trick or Jam), `challenge key u64` (0: none yet), `best of
-u8` (1, 3, 5 or 7).
+u8` (1, 3, 5 or 7), `round lock u8` (a 1-Up's: every round of it starts at this round, 0 each at its own; 0 for the other types).
 
 Client to server, tag `0xB0`, then the command. Only the host sends one: a guest's drops it, as any request only the host makes.
 
@@ -68,7 +68,8 @@ host arranges it; then who joins takes a free seat.
    to decide. Leaving the challenge loses that game.
 
 While it is a tournament, the game's own Start Challenge, End Challenge, challenge options (but for Custom Physics) and proposals do
-nothing; its place changes only by the host's request before it starts. Matchmaking never puts anyone in it.
+nothing; its place changes only by the host's request before it starts. A 1-Up's round lock comes with its
+match's setting: as the match starts the members are told it (`ChallengeOption`) where it is not the one before. Matchmaking never puts anyone in it.
 
 ## Who sees whom
 

@@ -6,7 +6,7 @@
 //! tournament's game or sent one of these messages.
 
 use crate::codec::{DecodeError, DecodeResult, Reader, Writer};
-use crate::protocol::{MAX_MEMBERS, MAX_NAME, challenge};
+use crate::protocol::{MAX_MEMBERS, MAX_NAME, challenge, option};
 
 /// The messages' tags: above the game's own and below the custom items' (`0xC0`).
 pub const TAG: u8 = 0xB0;
@@ -52,17 +52,19 @@ pub const fn plays(challenge_type: u8) -> bool {
     matches!(challenge_type, challenge::ONE_UP | challenge::OWN_THE_SPOT | challenge::BEST_TRICK | challenge::JAM)
 }
 
-/// What a match plays: the challenge (key 0 until the host picks one) and the most games.
+/// What a match plays: the challenge (key 0 until the host picks one), the most games, and the
+/// round a 1-Up starts every one of its rounds at (`option::ROUND_LOCK`; 0: each at its own).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Setting {
     pub challenge_type: u8,
     pub challenge_key: u64,
     pub best_of: u8,
+    pub round_lock: u8,
 }
 
 impl Default for Setting {
     fn default() -> Self {
-        Self { challenge_type: challenge::ONE_UP, challenge_key: 0, best_of: 1 }
+        Self { challenge_type: challenge::ONE_UP, challenge_key: 0, best_of: 1, round_lock: 0 }
     }
 }
 
@@ -71,11 +73,17 @@ impl Setting {
         w.u8(self.challenge_type);
         w.u64(self.challenge_key);
         w.u8(self.best_of);
+        w.u8(self.round_lock);
     }
 
     fn read(r: &mut Reader<'_>) -> DecodeResult<Self> {
-        let setting = Self { challenge_type: r.u8()?, challenge_key: r.u64()?, best_of: r.u8()? };
-        if !plays(setting.challenge_type) || setting.best_of % 2 == 0 || setting.best_of > MAX_BEST_OF {
+        let setting = Self { challenge_type: r.u8()?, challenge_key: r.u64()?, best_of: r.u8()?, round_lock: r.u8()? };
+        let most_locks = if setting.challenge_type == challenge::ONE_UP { option::MAX_ROUND_LOCK } else { 0 };
+        if !plays(setting.challenge_type)
+            || setting.best_of % 2 == 0
+            || setting.best_of > MAX_BEST_OF
+            || u32::from(setting.round_lock) > most_locks
+        {
             return Err(DecodeError("tournament setting"));
         }
         Ok(setting)
@@ -606,8 +614,8 @@ mod tests {
     #[test]
     fn the_state_survives_the_wire() {
         let mut bracket = Bracket::new(seeded(&[0, 1, 2]));
-        let jam = Setting { challenge_type: challenge::JAM, challenge_key: 77, best_of: 3 };
-        bracket.matches[1].setting = Some(jam);
+        let jam = Setting { challenge_type: challenge::JAM, challenge_key: 77, best_of: 3, round_lock: 0 };
+        bracket.matches[1].setting = Some(Setting { round_lock: 2, ..Setting::default() });
         bracket.matches[1].winner = Some(1);
         let state = State {
             phase: Phase::Running,
@@ -630,7 +638,13 @@ mod tests {
 
     #[test]
     fn a_setting_the_game_cannot_play_does_not_decode() {
-        for bad in [Setting { challenge_type: challenge::SKATE, ..Setting::default() }, Setting { best_of: 2, ..Setting::default() }, Setting { best_of: 9, ..Setting::default() }] {
+        for bad in [
+            Setting { challenge_type: challenge::SKATE, ..Setting::default() },
+            Setting { best_of: 2, ..Setting::default() },
+            Setting { best_of: 9, ..Setting::default() },
+            Setting { round_lock: 33, ..Setting::default() },
+            Setting { challenge_type: challenge::OWN_THE_SPOT, round_lock: 1, ..Setting::default() },
+        ] {
             let mut w = Writer::new();
             Command::Round { group: 0, setting: bad }.write(&mut w);
             assert!(Command::read(&mut Reader::new(w.as_slice())).is_err());

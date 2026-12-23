@@ -436,13 +436,11 @@ impl ServerCore {
         }
         self.end_challenge_proposal(game_id, crate::protocol::challenge_proposal::OVERRIDDEN);
         let Some(game) = self.games.get_mut(&game_id) else { return };
-        // A tournament's challenges run under the stock options, and its members propose none.
+        // A tournament's challenges run under the stock options but the round lock, which each
+        // match's setting has, and its members propose none.
         let mut told = Vec::new();
         if std::mem::take(&mut game.infinite_rounds) {
             told.push(option::INFINITE_ROUNDS);
-        }
-        if std::mem::take(&mut game.round_lock) != 0 {
-            told.push(option::ROUND_LOCK);
         }
         if std::mem::take(&mut game.proposals) {
             told.push(option::PROPOSALS);
@@ -453,7 +451,8 @@ impl ServerCore {
         // The place the game is at is the first choice for every match, where one can be played.
         let GameAttributes { challenge_type, challenge_key, .. } = game.attributes;
         if plays(challenge_type) {
-            tournament.settings = [Setting { challenge_type, challenge_key, best_of: 1 }; GROUPS];
+            let round_lock = u8::try_from(game.round_lock).unwrap_or(0);
+            tournament.settings = [Setting { challenge_type, challenge_key, best_of: 1, round_lock }; GROUPS];
         }
         game.tournament = Some(tournament);
         let members: Vec<u64> = game.members.iter().map(|member| member.user_id).collect();
@@ -633,6 +632,7 @@ impl ServerCore {
                 let kicked = entrants.map(|entry| entry.is_none_or(|entry| entry.kicked));
                 let waiting: Vec<u64> =
                     tournament.people.iter().filter(|entry| entry.role == Role::Commentator).filter_map(|entry| entry.user_id).collect();
+                let round_lock = u32::from(tournament.setting(index).round_lock);
                 let game = &*game;
                 let ready = users.map(|user| user.is_some_and(|user| game.settled(user, settled, now)));
                 let gone = [0, 1].map(|side| kicked[side] || failed[side] || (now >= until && !ready[side]));
@@ -645,7 +645,7 @@ impl ServerCore {
                     && ready == [true; 2]
                     && (now >= commentators || waiting.iter().all(|&user| game.settled(user, settled, now)))
                 {
-                    self.play_match(game_id, [a, b], now);
+                    self.play_match(game_id, [a, b], round_lock, now);
                 } else {
                     return;
                 }
@@ -663,7 +663,13 @@ impl ServerCore {
         (self.log)(&format!("game {game_id}'s tournament: match {index} is forfeited"));
     }
 
-    fn play_match(&mut self, game_id: u32, users: [u64; 2], now: Instant) {
+    fn play_match(&mut self, game_id: u32, users: [u64; 2], round_lock: u32, now: Instant) {
+        if let Some(game) = self.games.get_mut(&game_id)
+            && game.round_lock != round_lock
+        {
+            game.round_lock = round_lock;
+            self.broadcast(game_id, &ServerMessage::ChallengeOption { option: option::ROUND_LOCK, value: round_lock }, None);
+        }
         self.load_challenge(game_id, users.to_vec(), now);
         let Some(game) = self.games.get_mut(&game_id) else { return };
         let session = game.session;

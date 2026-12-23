@@ -3,11 +3,11 @@
 
 use super::{Net, frame, free_skate, play};
 use crate::frames::INTERVAL;
-use crate::protocol::{ClientMessage, GameResult, LobbyInfo, PlayNowMode, ServerMessage, challenge, leave, play_now, request, reset};
+use crate::protocol::{ClientMessage, GameResult, LobbyInfo, PlayNowMode, ServerMessage, challenge, leave, option, play_now, request, reset};
 use crate::tournament::{Command, EVERY_GROUP, MAX_ENTRANTS, NONE, Phase, Role, Setting, Stage, State, refusal};
 use std::net::SocketAddr;
 
-const JAM: Setting = Setting { challenge_type: challenge::JAM, challenge_key: 0x99, best_of: 1 };
+const JAM: Setting = Setting { challenge_type: challenge::JAM, challenge_key: 0x99, best_of: 1, round_lock: 0 };
 
 struct Event {
     net: Net,
@@ -198,6 +198,30 @@ fn a_match_of_several_games_and_a_draw() {
     let users = event.await_match();
     event.finish(users, 1);
     assert_eq!((event.state().matches[0].wins, event.state().matches[0].winner), ([1, 2], 1));
+}
+
+/// A 1-Up's round lock is its match's own, at the place before it too, and is told before the match
+/// loads.
+#[test]
+fn a_1up_starts_its_rounds_where_its_match_says() {
+    let one_up = |challenge_key, round_lock| Setting { challenge_type: challenge::ONE_UP, challenge_key, best_of: 1, round_lock };
+    let mut event = Event::new(2, one_up(0x55, 2));
+    event.command(Command::Match { index: 1, setting: Some(one_up(0x66, 2)) });
+    event.command(Command::Match { index: 2, setting: Some(one_up(0x66, 0)) });
+    event.command(Command::Start);
+    let mut heard = Vec::new();
+    for _ in 0..3 {
+        let users = event.await_match();
+        // The second seat wins each: the grand final's is the losers' side's, so a last match decides.
+        event.finish(users, 1);
+        heard.extend(event.net.messages(event.clients[1].0).into_iter().filter_map(|message| match message {
+            ServerMessage::ChallengeOption { option: option::ROUND_LOCK, value } => Some(Some(value)),
+            ServerMessage::GameReset { kind: reset::LOAD_CHALLENGE, .. } => Some(None),
+            _ => None,
+        }));
+        event.skate(12_000);
+    }
+    assert_eq!(heard, [Some(2), None, Some(2), None, Some(0), None]);
 }
 
 /// A player who drops out has two minutes to come back and play the match again; after that the
