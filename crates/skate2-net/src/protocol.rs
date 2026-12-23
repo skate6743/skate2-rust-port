@@ -8,6 +8,7 @@
 use crate::codec::{DecodeError, DecodeResult, Reader, Writer};
 use crate::frames::{EncodedRun, MAX_RUN};
 use crate::hardware::{self, HardwareId};
+use crate::tournament;
 use std::time::Duration;
 
 /// How long a participant of a challenge in play may send neither a replay frame nor `Busy`
@@ -24,6 +25,9 @@ pub const IDLE_INACTIVITY: Duration = Duration::from_secs(60);
 
 /// The most players a game holds: an unranked game's `MaxPlayerFilter` (`mMaxPlayers` 8).
 pub const MAX_PLAYERS: usize = 8;
+/// The most members a tournament's game holds (PC port addition, `crate::tournament`): its
+/// players, commentators and watchers. Every other game holds [`MAX_PLAYERS`], as every challenge.
+pub const MAX_MEMBERS: usize = 40;
 /// The most games one lobby browser listing carries.
 pub const MAX_LOBBIES: usize = 64;
 /// The longest nickname in bytes.
@@ -339,7 +343,7 @@ impl GameAttributes {
             max_players: r.u8()?,
             ranked: r.bool()?,
         };
-        if attributes.challenge_type >= challenge::COUNT || attributes.max_players == 0 || usize::from(attributes.max_players) > MAX_PLAYERS {
+        if attributes.challenge_type >= challenge::COUNT || attributes.max_players == 0 || usize::from(attributes.max_players) > MAX_MEMBERS {
             return Err(DecodeError("game attributes out of range"));
         }
         Ok(attributes)
@@ -390,7 +394,7 @@ impl PlayerInfo {
 
     fn read(r: &mut Reader<'_>) -> DecodeResult<Self> {
         let info = Self { user_id: r.u64()?, slot: r.u8()?, name: r.string(MAX_NAME)? };
-        if usize::from(info.slot) >= MAX_PLAYERS {
+        if usize::from(info.slot) >= MAX_MEMBERS {
             return Err(DecodeError("slot out of range"));
         }
         Ok(info)
@@ -509,7 +513,7 @@ impl LobbyInfo {
         let count = r.len(usize::from(players))?;
         let names = (0..count).map(|_| r.string(MAX_NAME)).collect::<DecodeResult<Vec<_>>>()?;
         let lobby = Self { game, challenge_type, challenge_key, players, max_players, phase, names };
-        if lobby.challenge_type >= challenge::COUNT || lobby.max_players == 0 || usize::from(lobby.max_players) > MAX_PLAYERS || lobby.players > lobby.max_players {
+        if lobby.challenge_type >= challenge::COUNT || lobby.max_players == 0 || usize::from(lobby.max_players) > MAX_MEMBERS || lobby.players > lobby.max_players {
             return Err(DecodeError("lobby out of range"));
         }
         Ok(lobby)
@@ -694,6 +698,9 @@ pub enum ClientMessage {
     /// [`challenge_proposal::READY`]. Sent only to a server that has told the game
     /// [`option::PROPOSALS`].
     ChallengeProposal { kind: u8, id: u32, challenge_type: u8, challenge_key: u64 },
+    /// What the host asks of the game's tournament (PC port addition), only on a connection
+    /// granted `ce_items::FEATURE_TOURNAMENT`.
+    Tournament(tournament::Command),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -778,6 +785,12 @@ pub enum ServerMessage {
     /// the milliseconds a broadcast leaves to vote or why a proposal was refused
     /// ([`challenge_proposal::refusal`]).
     ChallengeProposal { kind: u8, id: u32, challenge_type: u8, challenge_key: u64, user_id: u64, value: u32 },
+    /// The game's tournament as it stands (PC port addition), to every member at each change and
+    /// to one who joins. Every member of such a game has `ce_items::FEATURE_TOURNAMENT`.
+    Tournament(Box<tournament::State>),
+    /// The server did not do what the host asked of the tournament ([`tournament::refusal`]),
+    /// for [`tournament::refusal::MISSING`] with the member and the challenge it lacks.
+    TournamentRefused { reason: u8, user_id: u64, challenge_key: u64 },
 }
 
 /// A run: its first tick and length, the frames it is coded against as their distance back from
@@ -811,7 +824,7 @@ fn read_run(r: &mut Reader<'_>) -> DecodeResult<EncodedRun> {
 
 fn read_slot(r: &mut Reader<'_>) -> DecodeResult<u8> {
     let slot = r.u8()?;
-    if usize::from(slot) < MAX_PLAYERS { Ok(slot) } else { Err(DecodeError("slot out of range")) }
+    if usize::from(slot) < MAX_MEMBERS { Ok(slot) } else { Err(DecodeError("slot out of range")) }
 }
 
 impl ClientMessage {
@@ -948,6 +961,10 @@ impl ClientMessage {
                 w.u8(*challenge_type);
                 w.u64(*challenge_key);
             }
+            Self::Tournament(command) => {
+                w.u8(tournament::TAG);
+                command.write(&mut w);
+            }
         }
         w.into_vec()
     }
@@ -1014,11 +1031,11 @@ impl ClientMessage {
             12 => Self::Facts { tick: r.varint_u32()?, stint: r.varint_u32()?, notes: FactsNotes::read(&mut r)?, data: r.bytes(MAX_FACTS)?.to_vec() },
             13 => return Ok(Self::Frames(read_run(&mut r)?)),
             14 => {
-                let count = r.len(MAX_PLAYERS)?;
+                let count = r.len(MAX_MEMBERS)?;
                 let mut acks = Vec::with_capacity(count);
                 for _ in 0..count {
                     let slot = r.u8()?;
-                    if usize::from(slot) >= MAX_PLAYERS {
+                    if usize::from(slot) >= MAX_MEMBERS {
                         return Err(DecodeError("slot out of range"));
                     }
                     acks.push((slot, r.varint_u32()?, r.u32()?));
@@ -1063,6 +1080,7 @@ impl ClientMessage {
                 }
                 Self::ChallengeProposal { kind, id, challenge_type, challenge_key: r.u64()? }
             }
+            tournament::TAG => Self::Tournament(tournament::Command::read(&mut r)?),
             _ => return Err(DecodeError("unknown client message")),
         };
         r.finish()?;
@@ -1248,6 +1266,16 @@ impl ServerMessage {
                 w.u64(*user_id);
                 w.u32(*value);
             }
+            Self::Tournament(state) => {
+                w.u8(tournament::TAG);
+                state.write(&mut w);
+            }
+            Self::TournamentRefused { reason, user_id, challenge_key } => {
+                w.u8(tournament::REFUSED_TAG);
+                w.u8(*reason);
+                w.u64(*user_id);
+                w.u64(*challenge_key);
+            }
         }
         w.into_vec()
     }
@@ -1264,11 +1292,11 @@ impl ServerMessage {
             3 => {
                 let game = r.u32()?;
                 let slot = r.u8()?;
-                if usize::from(slot) >= MAX_PLAYERS {
+                if usize::from(slot) >= MAX_MEMBERS {
                     return Err(DecodeError("slot out of range"));
                 }
                 let attributes = GameAttributes::read(&mut r)?;
-                let count = r.len(MAX_PLAYERS)?;
+                let count = r.len(MAX_MEMBERS)?;
                 let players = (0..count).map(|_| PlayerInfo::read(&mut r)).collect::<DecodeResult<Vec<_>>>()?;
                 let phase = Phase::from_code(r.u8()?)?;
                 let count = r.len(MAX_PLAYERS)?;
@@ -1354,6 +1382,8 @@ impl ServerMessage {
                 }
                 Self::ChallengeProposal { kind, id, challenge_type, challenge_key: r.u64()?, user_id: r.u64()?, value: r.u32()? }
             }
+            tournament::TAG => Self::Tournament(Box::new(tournament::State::read(&mut r)?)),
+            tournament::REFUSED_TAG => Self::TournamentRefused { reason: r.u8()?, user_id: r.u64()?, challenge_key: r.u64()? },
             _ => return Err(DecodeError("unknown server message")),
         };
         r.finish()?;
@@ -1565,12 +1595,12 @@ mod tests {
     fn garbage_is_rejected() {
         assert!(ClientMessage::decode(&[200]).is_err());
         assert!(ClientMessage::decode(&[13, 5, 0, 0, 0, 0, 0]).is_err(), "a run of no frames");
-        assert!(ServerMessage::decode(&[18, 8, 5, 1, 0, 0, 0, 0]).is_err(), "a slot past the last");
+        assert!(ServerMessage::decode(&[18, 40, 5, 1, 0, 0, 0, 0]).is_err(), "a slot past the last");
         let lobby = |players: u8, max_players: u8, names: usize| {
             let names = (0..names).map(|name| format!("P{name}")).collect();
             ServerMessage::Lobbies(vec![LobbyInfo { game: 1, challenge_type: challenge::JAM, challenge_key: 2, players, max_players, phase: Phase::LobbySkate, names }]).encode()
         };
-        assert!(ServerMessage::decode(&lobby(9, 9, 0)).is_err(), "a game past the most players");
+        assert!(ServerMessage::decode(&lobby(41, 41, 0)).is_err(), "a game past the most players");
         assert!(ServerMessage::decode(&lobby(5, 4, 0)).is_err(), "more players than the game holds");
         assert!(ServerMessage::decode(&lobby(2, 8, 3)).is_err(), "more names than players");
         assert!(ServerMessage::decode(&lobby(2, 8, 2)).is_ok());

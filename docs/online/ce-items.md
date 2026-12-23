@@ -29,19 +29,19 @@ All integers little-endian; `varint` is LEB128 (`codec.rs`).
 | --- | --- |
 | 4 | `"S3CE"` |
 | 1 | extension version, 1 |
-| 4 | features asked, u32: bit 0 = items ([`FEATURE_ITEMS`]) |
+| 4 | features asked, u32: bit 0 = items ([`FEATURE_ITEMS`]), bit 1 = tournaments ([`FEATURE_TOURNAMENT`], [`tournaments.md`](tournaments.md)) |
 
 A server that predates this ignores bytes after the proof (it reads nonce, key, proof and stops), so a CE client connects to it as
 any client and simply gets no extension back. A connect without exactly these 9 trailing bytes, or with another magic or version,
 is a connect without the extension.
 
-**ACCEPT** (`transport::accept_datagram`) ends with the grant, only when the connect asked and the server has the feature on:
+**ACCEPT** (`transport::accept_datagram`) ends with the grant, only when the connect asked for a feature the server has on:
 
 | Bytes | Field |
 | --- | --- |
 | 4 | `"S3CE"` |
 | 1 | extension version, 1 |
-| 4 | features granted, u32 (bit 0 items) |
+| 4 | features granted, u32 (bit 0 items, bit 1 tournaments): those asked for that the server has on |
 | 4 | most bytes of one item ([`MAX_ITEM`], 8 MiB) |
 | 4 | most bytes of the items one player announces ([`MAX_MANIFEST_BYTES`], 32 MiB) |
 | 4 | the chunk size ([`CHUNK`], 16 KiB) |

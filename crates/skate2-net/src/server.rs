@@ -6,6 +6,7 @@
 //! [`ServerCore`] is the logic over datagrams; [`run`] puts it on a socket.
 
 mod items;
+mod tournament;
 
 use crate::ce_items::{self, ItemRef};
 use crate::crypto::{Build, Handshake, KEY_BYTES, PROOF_BYTES, Session};
@@ -43,6 +44,7 @@ fn host_only(message: &ClientMessage) -> Option<&'static str> {
         ClientMessage::GameRequest { request: request::END_CHALLENGE, .. } => Some("end the challenge"),
         ClientMessage::ResetAttributes(_) => Some("set the next challenge"),
         ClientMessage::RequestChange { .. } => Some("change the challenge"),
+        ClientMessage::Tournament(_) => Some("run a tournament"),
         _ => None,
     }
 }
@@ -233,6 +235,9 @@ struct Connection {
     /// server sends `ServerMessage::ChallengeProposal`, which an older game cannot decode, to no
     /// other.
     proposals: bool,
+    /// Its connect asked for tournaments (`ce_items::FEATURE_TOURNAMENT`, PC port addition): only
+    /// such a connection is offered or let into a tournament's game.
+    tournaments: bool,
 }
 
 #[derive(Debug)]
@@ -250,6 +255,8 @@ struct Member {
     acked_own: Option<(u32, u32)>,
     /// When the member last sent a replay frame or said it had none to send.
     alive: Instant,
+    /// When the server last took a replay frame of the member's.
+    frames_at: Option<Instant>,
     /// The server holds the member's recipe and a replay frame: its skater is in the game's
     /// world, so its chat lines are relayed and a challenge started now takes it.
     in_world: bool,
@@ -370,6 +377,8 @@ struct Game {
     /// The challenge loading or in play is a Spot Battle loaded again for a joiner
     /// (`restart_with`), whose battle before it had started.
     restarted: bool,
+    /// The tournament the game's host runs (PC port addition).
+    tournament: Option<tournament::Tournament>,
 }
 
 impl Game {
@@ -403,7 +412,7 @@ impl Game {
     }
 
     fn free_slot(&self) -> Option<u8> {
-        (0..MAX_PLAYERS)
+        (0..self.attributes.max_players.into())
             .filter_map(|slot| u8::try_from(slot).ok())
             .find(|slot| self.members.iter().all(|member| member.slot != *slot))
     }
@@ -458,7 +467,7 @@ impl Game {
     /// Whether the challenge the game plays takes in the members who join the game during it
     /// (PC port addition): a Spot Battle at its next turn, a 1-Up at its next run.
     fn takes_joiners(&self) -> bool {
-        self.spot_battle() || self.one_up()
+        self.tournament.is_none() && (self.spot_battle() || self.one_up())
     }
 
     /// The members a Spot Battle or 1-Up in play takes in at its next turn or run (PC port
@@ -698,7 +707,7 @@ impl ServerCore {
         let Some(session) = Session::server(self.build, &handshake, key, nonce, id) else { return };
         let server_key = handshake.public();
         let mut accept = transport::accept_datagram(nonce, id, &server_key, &self.build.accept_proof(nonce, id, key, &server_key));
-        let grant = self.item_grant(features);
+        let grant = self.grant(features);
         if let Some(grant) = grant {
             let mut writer = crate::codec::Writer::new();
             grant.write(&mut writer);
@@ -717,9 +726,10 @@ impl ServerCore {
                 messages: Bucket::full(MESSAGE_RATE, now),
                 play_now: Bucket::full(PLAY_NOW_RATE, now),
                 lobby_list: Bucket::full(LOBBY_LIST_RATE, now),
-                items: grant.map(|_| items::ItemConnection::new(now)),
+                items: grant.filter(|grant| grant.features & ce_items::FEATURE_ITEMS != 0).map(|_| items::ItemConnection::new(now)),
                 skate3: features.is_some(),
                 proposals: false,
+                tournaments: grant.is_some_and(|grant| grant.features & ce_items::FEATURE_TOURNAMENT != 0),
             },
         );
         self.by_addr.insert(addr, id);
@@ -889,7 +899,11 @@ impl ServerCore {
                     self.tell_open_challenge_proposal(id, user_id, now);
                 }
                 let Some(game) = self.game_of(id) else { return };
-                self.game_message(game, user_id, message, now);
+                if let ClientMessage::Tournament(command) = message {
+                    self.tournament_command(id, game, command, now);
+                } else {
+                    self.game_message(game, user_id, message, now);
+                }
             }
             _ => {}
         }
@@ -1025,6 +1039,7 @@ impl ServerCore {
                         && !game.kicked.contains(&address)
                         && !self.shadowbanned_member(game)
                         && game.activity.is_none()
+                        && game.tournament.is_none()
                         && content.is_none_or(|content| content.contains(&attributes.challenge_key))
                         && match play.mode {
                             PlayNowMode::Quick => ranked || attributes.challenge_type != challenge::ONLINE_FREE_SKATE,
@@ -1083,6 +1098,7 @@ impl ServerCore {
                         code,
                         end_again: false,
                         restarted: false,
+                        tournament: None,
                     },
                 );
                 (self.log)(&format!("game {game} created: type {} challenge {location:016x}", play.challenge_type));
@@ -1120,7 +1136,7 @@ impl ServerCore {
             return;
         }
         let attributes = game.upcoming_attributes();
-        let refused = attributes.game_version != version || attributes.ranked || content.is_some_and(|content| !content.contains(&attributes.challenge_key));
+        let refused = attributes.game_version != version || attributes.ranked || (game.tournament.is_some() && !self.connections[&id].tournaments) || content.is_some_and(|content| !content.contains(&attributes.challenge_key));
         let hidden = game.kicked.contains(&address) || self.matchmaking_shadowbans.contains(address) || self.shadowbanned_member(game);
         let result = if hidden {
             play_now::NO_MATCH
@@ -1157,10 +1173,12 @@ impl ServerCore {
     /// unranked, of the version, wherever a location change is taking it, not one whose host
     /// kicked a player from the address, with no freeskate activity under way, at a challenge the
     /// player's build has (`content`), and with neither the player nor a member
-    /// matchmaking-shadowbanned (PC port additions).
-    fn listed(&self, game: &Game, version: &str, address: IpAddr, content: Option<&BTreeSet<u64>>) -> Option<GameAttributes> {
+    /// matchmaking-shadowbanned (PC port additions); a tournament's game only to a connection that
+    /// has them (`tournaments`).
+    fn listed(&self, game: &Game, version: &str, address: IpAddr, content: Option<&BTreeSet<u64>>, tournaments: bool) -> Option<GameAttributes> {
         let attributes = game.upcoming_attributes();
         (attributes.game_version == version
+            && (tournaments || game.tournament.is_none())
             && !attributes.private
             && !attributes.ranked
             && !game.members.is_empty()
@@ -1185,10 +1203,11 @@ impl ServerCore {
     fn lobbies(&self, id: u32) -> Vec<LobbyInfo> {
         let Some(user) = self.connections.get(&id).and_then(|c| c.user.as_ref()) else { return Vec::new() };
         let Some(address) = self.address(id) else { return Vec::new() };
+        let tournaments = self.connections[&id].tournaments;
         let mut lobbies: Vec<(&Game, GameAttributes)> = self
             .games
             .values()
-            .filter_map(|game| Some((game, self.listed(game, &user.version, address, user.content.as_ref())?)))
+            .filter_map(|game| Some((game, self.listed(game, &user.version, address, user.content.as_ref(), tournaments)?)))
             .collect();
         lobbies.sort_by_key(|(game, _)| (game.full(), std::cmp::Reverse(game.members.len()), game.id));
         lobbies
@@ -1217,7 +1236,8 @@ impl ServerCore {
         }
         let Some((version, content)) = self.connections.get(&id).and_then(|c| c.user.as_ref()).map(|user| (user.version.clone(), user.content.clone())) else { return };
         let Some(address) = self.address(id) else { return };
-        let full = self.games.get(&game_id).filter(|game| self.listed(game, &version, address, content.as_ref()).is_some()).map(Game::full);
+        let tournaments = self.connections[&id].tournaments;
+        let full = self.games.get(&game_id).filter(|game| self.listed(game, &version, address, content.as_ref(), tournaments).is_some()).map(Game::full);
         match full {
             None => self.send(id, &ServerMessage::PlayNowResult { result: play_now::NO_MATCH }),
             Some(true) => self.send(id, &ServerMessage::PlayNowResult { result: play_now::FULL }),
@@ -1272,6 +1292,7 @@ impl ServerCore {
             holds: HashMap::new(),
             acked_own: None,
             alive: now,
+            frames_at: None,
             in_world: false,
             chat_sent: VecDeque::new(),
             bad_frames_logged: false,
@@ -1332,6 +1353,7 @@ impl ServerCore {
         }
         self.broadcast(game_id, &ServerMessage::PlayerJoin(PlayerInfo { user_id, slot, name: name.clone() }), Some(user_id));
         (self.log)(&format!("{name} joined game {game_id} in slot {slot}"));
+        self.tournament_joined(game_id, user_id, now);
         if self.games.get(&game_id).and_then(Game::host) == Some(user_id) {
             self.send_lobby_code(game_id);
         }
@@ -1374,6 +1396,7 @@ impl ServerCore {
             self.broadcast(game_id, &ServerMessage::HostChanged { user_id: host }, None);
             self.send_lobby_code(game_id);
         }
+        self.tournament_left(game_id, user_id, reason == leave::KICKED_BY_HOST, now);
         self.remove_participant(game_id, user_id, now);
     }
 
@@ -1418,7 +1441,8 @@ impl ServerCore {
             ClientMessage::GameRequest { request, value } => self.game_request(game_id, user_id, request, value, now),
             ClientMessage::ResetAttributes(attributes) => {
                 if self.is_host(game_id, user_id) {
-                    self.next_challenge(game_id, Some(attributes), now);
+                    let attributes = self.games.get(&game_id).is_some_and(|game| game.tournament.is_none()).then_some(attributes);
+                    self.next_challenge(game_id, attributes, now);
                 }
             }
             // No change of location while a freeskate activity is proposed (`HubStateOnlineHost::
@@ -1427,7 +1451,7 @@ impl ServerCore {
             // (`challenge_proposal::OVERRIDDEN`).
             ClientMessage::RequestChange { challenge_type, challenge_key } => {
                 let Some(game) = self.games.get(&game_id) else { return };
-                if game.host() != Some(user_id) || !matches!(game.phase, GamePhase::LobbySkate) || game.change.is_some() || game.proposal.is_some() {
+                if game.host() != Some(user_id) || !matches!(game.phase, GamePhase::LobbySkate) || game.change.is_some() || game.proposal.is_some() || game.tournament_runs() {
                     return;
                 }
                 self.end_challenge_proposal(game_id, challenge_proposal::OVERRIDDEN);
@@ -1495,6 +1519,7 @@ impl ServerCore {
                     game.left_challenge.insert(user_id);
                 }
                 self.broadcast(game_id, &ServerMessage::ChallengeLeave { user_id }, None);
+                self.tournament_left_challenge(game_id, user_id);
                 self.remove_participant(game_id, user_id, now);
             }
             ClientMessage::Stalled { user_id: stalled, tick } => self.stalled(game_id, user_id, stalled, tick, now),
@@ -1516,7 +1541,7 @@ impl ServerCore {
             GamePhase::Challenge { all_complete, .. } => !all_complete && game.ended != Some(game.session),
             _ => false,
         };
-        if !open || !game.spot_battle() || game.participants().contains(&user_id) || !game.left_challenge.remove(&user_id) {
+        if !open || !game.spot_battle() || game.tournament.is_some() || game.participants().contains(&user_id) || !game.left_challenge.remove(&user_id) {
             return;
         }
         let name = game.member(user_id).map(|member| member.name.clone()).unwrap_or_default();
@@ -1683,8 +1708,31 @@ impl ServerCore {
         }
     }
 
+    /// Loads the game's challenge, from lobby skate, for these of its members.
+    fn load_challenge(&mut self, game_id: u32, participants: Vec<u64>, now: Instant) {
+        let Some(game) = self.games.get_mut(&game_id) else { return };
+        let seed = self.random.next_u32();
+        game.session = game.session.wrapping_add(1);
+        game.left_challenge.clear();
+        game.left_addresses.clear();
+        game.end_again = false;
+        game.restarted = false;
+        let session = game.session;
+        let slots = game.slots(&participants);
+        game.phase = GamePhase::Loading { participants, loaded: BTreeSet::new(), deadline: now + LOAD_TIMEOUT };
+        (self.log)(&format!("game {game_id}: challenge {session} loading"));
+        self.broadcast(game_id, &ServerMessage::GameReset { kind: reset::LOAD_CHALLENGE, seed, session, participants: slots, activity: 0 }, None);
+    }
+
     fn game_request(&mut self, game_id: u32, user_id: u64, kind: u8, value: u64, now: Instant) {
         if !self.is_host(game_id, user_id) {
+            return;
+        }
+        // A tournament starts and ends its matches itself, under the stock options.
+        if self.games.get(&game_id).is_some_and(|game| game.tournament.is_some())
+            && (matches!(kind, request::START_GAME | request::END_CHALLENGE)
+                || (kind == request::SET_CHALLENGE_OPTION && value & 0xff != u64::from(option::CUSTOM_PHYSICS)))
+        {
             return;
         }
         match kind {
@@ -1704,18 +1752,7 @@ impl ServerCore {
                     return;
                 }
                 self.end_challenge_proposal(game_id, challenge_proposal::OVERRIDDEN);
-                let Some(game) = self.games.get_mut(&game_id) else { return };
-                let seed = self.random.next_u32();
-                game.session = game.session.wrapping_add(1);
-                game.left_challenge.clear();
-                game.left_addresses.clear();
-                game.end_again = false;
-                game.restarted = false;
-                let session = game.session;
-                let slots = game.slots(&participants);
-                game.phase = GamePhase::Loading { participants, loaded: BTreeSet::new(), deadline: now + LOAD_TIMEOUT };
-                (self.log)(&format!("game {game_id}: challenge {session} loading"));
-                self.broadcast(game_id, &ServerMessage::GameReset { kind: reset::LOAD_CHALLENGE, seed, session, participants: slots, activity: 0 }, None);
+                self.load_challenge(game_id, participants, now);
             }
             request::CHANGE_PRIVATE_STATUS => {
                 let Some(game) = self.games.get_mut(&game_id) else { return };
@@ -1878,6 +1915,7 @@ impl ServerCore {
             || !matches!(game.phase, GamePhase::LobbySkate)
             || game.change.is_some()
             || game.challenge_proposal.is_some()
+            || game.tournament.is_some()
             || activity == 0
             || !invited.contains(&user_id)
             || invited.len() < 2
@@ -2186,12 +2224,15 @@ impl ServerCore {
     /// Moves a game on once its barrier is met or timed out.
     fn advance(&mut self, game_id: u32, now: Instant) {
         let Some(game) = self.games.get_mut(&game_id) else { return };
-        let fewest = challenge::min_participants(game.attributes.challenge_type);
+        let fewest = tournament::fewest(game.tournament.is_some(), game.attributes.challenge_type);
         match &mut game.phase {
             GamePhase::Loading { participants, loaded, deadline } => {
                 let everyone = participants.iter().all(|participant| loaded.contains(participant));
                 if !(everyone || now >= *deadline) {
                     return;
+                }
+                if let Some(tournament) = &mut game.tournament {
+                    tournament.not_loaded(&participants.iter().copied().filter(|participant| !loaded.contains(participant)).collect::<Vec<_>>());
                 }
                 participants.retain(|participant| loaded.contains(participant));
                 if participants.len() < fewest {
@@ -2273,6 +2314,7 @@ impl ServerCore {
                     self.broadcast(game_id, &ServerMessage::AllPlayersComplete, None);
                 }
                 if let Some(rows) = rows {
+                    self.tournament_result(game_id, &rows, now);
                     (self.log)(&format!("game {game_id}: results"));
                     self.broadcast(game_id, &ServerMessage::FinalResults(rows), None);
                     self.broadcast(game_id, &ServerMessage::GameTimer { kind: timer::DISPLAY_RESULTS, value: DISPLAY_RESULTS }, None);
@@ -2355,10 +2397,11 @@ impl ServerCore {
             }
         };
         game.members[source].acked_own = game.members[source].frames.ack();
+        game.members[source].frames_at = Some(now);
         let slot = game.members[source].slot;
         let mut sends = Vec::new();
         for member in &game.members {
-            if member.user_id == user_id || game.hidden_from(user_id, member.user_id) {
+            if member.user_id == user_id || game.hidden_from(user_id, member.user_id) || game.apart_in_tournament(&game.members[source], member) {
                 continue;
             }
             let acks = member.holds.get(&user_id).copied().unwrap_or_default();
@@ -2419,6 +2462,7 @@ impl ServerCore {
         let games: Vec<u32> = self.games.keys().copied().collect();
         for game in games {
             self.advance(game, now);
+            self.advance_tournament(game, now);
         }
         // A game that stops sending replay frames, without saying it has none to send, is
         // frozen or paused: `KR_KickedForInactivity`, after as long as its place in the game
