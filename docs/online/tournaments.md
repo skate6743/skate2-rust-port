@@ -56,7 +56,8 @@ host arranges it; then who joins takes a free seat.
 
 ## A match
 
-1. A break: 5 s before the first match and between a match's games, 20 s between matches.
+1. A break: 5 s before the first match and between a match's games, 20 s between matches. The stage is `break`
+   with no time left while the last game's results still show.
 2. The game moves to the match's place, with everyone in it (`GameChange`).
 3. It waits for both players to be in the world there, and up to 30 s for the commentators. A player who is not there after 120 s
    forfeits, as does one whose game fails to load the challenge twice. An entrant who comes back is known by its name with its
