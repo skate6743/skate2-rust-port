@@ -478,7 +478,8 @@ impl Panel {
     fn list(&self, view: &View, now: Instant) {
         let mut shown = self.shown.lock().unwrap_or_else(PoisonError::into_inner);
         shown.retain(|_, (_, listed)| now.saturating_duration_since(*listed) < SHOWN_TIME);
-        let bans = view.chat_shadowbans.iter().chain(&view.matchmaking_shadowbans).chain(&view.item_shadowbans).chain(&view.ip_bans).map(|(address, _)| *address);
+        let shadowbans = view.chat_shadowbans.iter().chain(&view.matchmaking_shadowbans).chain(&view.item_shadowbans);
+        let bans = shadowbans.chain(&view.ip_bans).map(|(address, _)| *address);
         for address in view.players.iter().map(|player| player.address).chain(bans) {
             shown.insert(self.reference(address), (Target::Address(address), now));
         }
