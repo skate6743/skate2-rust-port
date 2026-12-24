@@ -1,5 +1,7 @@
 //! The client and server cores talking over a simulated network.
 
+use crate::ce_items;
+use crate::codec::Writer;
 use crate::client::{ClientCore, ClientEvent, Disconnect};
 use crate::crypto::{Build, Handshake, Session};
 use crate::frames::{HEADER_WORDS, INTERVAL, NetFrame};
@@ -30,6 +32,8 @@ struct Net {
     elapsed: u64,
     /// The clients whose game has stopped: they say no `Busy`, while their connection goes on.
     frozen: Vec<usize>,
+    /// The clients that ask for tournaments at connect, as a Skate 3 Community Edition game does.
+    tournaments: Vec<usize>,
 }
 
 impl Net {
@@ -42,6 +46,7 @@ impl Net {
             now: Instant::now(),
             elapsed: 0,
             frozen: Vec::new(),
+            tournaments: Vec::new(),
         }
     }
 
@@ -81,7 +86,12 @@ impl Net {
                     core.send(&ClientMessage::Busy);
                 }
                 core.update(self.now);
-                for datagram in core.take_outgoing() {
+                for mut datagram in core.take_outgoing() {
+                    if self.tournaments.contains(&index) && transport::read_header(&datagram).is_some_and(|(header, _)| header.kind == kind::CONNECT) {
+                        let mut extension = Writer::new();
+                        ce_items::write_extension(&mut extension, ce_items::FEATURE_TOURNAMENT);
+                        datagram.extend_from_slice(extension.as_slice());
+                    }
                     self.server.receive(*addr, &datagram, self.now);
                     self.wire.push(datagram);
                 }
@@ -3536,3 +3546,4 @@ fn a_challenge_and_an_activity_are_not_proposed_together() {
 }
 
 mod items;
+mod tournament;

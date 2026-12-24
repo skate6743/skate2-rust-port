@@ -218,7 +218,7 @@ fn a_connect_without_the_extension_gets_the_accept_it_always_did() {
     let old = transport::accept_datagram(peer.nonce, peer.connection, &peer.server_key, &Build::DEVELOPMENT.accept_proof(peer.nonce, peer.connection, &peer.key, &peer.server_key));
     assert_eq!(peer.accept, old);
     assert_eq!(peer.grant, None);
-    // Another magic, another version, a longer or shorter extension, or no item feature: none either.
+    // Another magic, another version, a longer or shorter extension, or a feature no server has: none either.
     let mut wrong = Writer::new();
     wrong.raw(b"S3CX");
     wrong.u8(1);
@@ -231,7 +231,7 @@ fn a_connect_without_the_extension_gets_the_accept_it_always_did() {
     ce_items::write_extension(&mut longer, 1);
     longer.u8(0);
     let mut other_feature = Writer::new();
-    ce_items::write_extension(&mut other_feature, 2);
+    ce_items::write_extension(&mut other_feature, 4);
     for extension in [wrong, version, longer, other_feature] {
         let index = world.connect_with(Some(extension.as_slice()));
         let peer = &world.peers[index];

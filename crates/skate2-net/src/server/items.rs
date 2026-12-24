@@ -6,7 +6,7 @@
 
 use super::{Bucket, MESSAGE_RATE, Member, Rate, RECIPE_SPACING, ServerCore};
 use crate::ce_items::{
-    self, CHUNK, Hash, ItemClientMessage, ItemRef, ItemServerMessage, MAX_PENDING_REQUESTS, MAX_UPLOAD_BYTES, MAX_UPLOADS, check_item,
+    CHUNK, Hash, ItemClientMessage, ItemRef, ItemServerMessage, MAX_PENDING_REQUESTS, MAX_UPLOAD_BYTES, MAX_UPLOADS, check_item,
 };
 use crate::protocol::{ServerMessage, leave};
 use sha2::{Digest, Sha256};
@@ -593,11 +593,6 @@ impl ServerCore {
                 }
             }
         }
-    }
-
-    /// The grant a connect that asked for `features` gets, if the server has them on.
-    pub(super) fn item_grant(&self, features: Option<u32>) -> Option<ce_items::Grant> {
-        features.filter(|features| features & ce_items::FEATURE_ITEMS != 0 && self.items_enabled()).map(|_| ce_items::Grant::server(ce_items::FEATURE_ITEMS))
     }
 
     /// Puts an item in the cache as an upload would (the tests').

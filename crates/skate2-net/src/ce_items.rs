@@ -15,6 +15,9 @@ pub const EXTENSION_MAGIC: [u8; 4] = *b"S3CE";
 pub const EXTENSION_VERSION: u8 = 1;
 /// Feature bit 0: custom items.
 pub const FEATURE_ITEMS: u32 = 1;
+/// Feature bit 1: tournaments (`crate::tournament`), which hold more members than another game
+/// and have messages of their own.
+pub const FEATURE_TOURNAMENT: u32 = 2;
 /// The most bytes of one item.
 pub const MAX_ITEM: u32 = 8 * 1024 * 1024;
 /// The most items one player announces.

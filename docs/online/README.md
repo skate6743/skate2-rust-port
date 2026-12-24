@@ -80,6 +80,7 @@ gets the host menus and sends `StartGame` (`EventSystem::HandleStartGame` 0x8278
 | [implementation.md](implementation.md) | the port's online play as built: the dedicated server, matchmaking, the Lobby Browser, the replay-frame codec, the challenge facts lockstep, the screens that follow the original, and what is not implemented |
 | [challenge-proposals.md](challenge-proposals.md) | PC port addition: a player who is not the host proposes a challenge or location and the game's players vote on it, after Skate 3's Online Challenge Map: what a player sees, the server's rules, the messages, the cases, the Skate 3 references |
 | [ce-items.md](ce-items.md) | PC port addition: the custom items extension Skate 3 Community Edition clients ask for at connect (manifests, requests, chunked uploads, the `S3CI` container check); Skate 2 games never take part |
+| [tournaments.md](tournaments.md) | PC port addition: a host runs a double elimination bracket of one-against-one matches in its game, with commentators; only clients that ask for it at connect take part |
 | [replay-data-netcode.md](replay-data-netcode.md) | feasibility of sending each skater's replay data (pose, root, audio record) plus challenge events instead of lockstep: sizes, bandwidth, what needs messages, how a remote puppet plugs into the port |
 
 ## Related material
