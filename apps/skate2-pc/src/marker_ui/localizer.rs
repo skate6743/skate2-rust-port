@@ -546,6 +546,7 @@ pub(super) fn format_custom(assets: &Assets, label: &str, arguments: &str) -> Re
 pub(super) fn mission_title(assets: &Assets, title: &MissionTitle) -> RenderResult<Vec<u16>> {
     Ok(match title {
         MissionTitle::Formatted(key) => format_custom(assets, key, "")?,
+        MissionTitle::Literal(title) => title.encode_utf16().collect(),
         MissionTitle::Missing => "Missing Instance Title...".encode_utf16().collect(),
         MissionTitle::Lobby => assets.initial_text("ID_FREESKATE_CHALLENGE_LOBBY"),
         MissionTitle::FreeskateLobby => assets.initial_text("ID_FREESKATE_LOBBY"),

@@ -160,6 +160,17 @@ impl Rules {
         }
     }
 
+    /// What ends a game's key, which only players whose games run the same script may share.
+    /// Skate 3 Community Edition has other keys for its battles, which run Skate 3's script. A
+    /// game of S.K.A.T.E. takes a spot entry before its turn is live; the first builds with
+    /// Skate 1's games did not, and had these keys without the suffix.
+    const fn key_suffix(self) -> &'static str {
+        match self {
+            Self::SpotBattle => "",
+            Self::Skate => "_2",
+        }
+    }
+
     /// The template's fields a copy does not have: what is about the template's own spot.
     const fn dropped(self) -> &'static [u64] {
         match self {
@@ -423,9 +434,7 @@ fn games(db: &AttribDb, strings: &HashMap<u32, String>, locators: &HashMap<u32, 
         let place = format!("skate1_{name}");
         found.push((order(&location), Game {
             rules,
-            // Not the key Skate 3 Community Edition has for a battle: its games run Skate 3's
-            // script, this game's Skate 2's, and one game cannot run both.
-            key: hash64(&format!("skate2-native/{place}")),
+            key: hash64(&format!("skate2-native/{place}{}", rules.key_suffix())),
             title,
             boundary: boundaries.get(&attempt).filter(|_| rules == Rules::SpotBattle).cloned().unwrap_or_else(|| name.clone()),
             indicators: value(field::VISUAL_INDICATORS).map(|value| names(value, db, 4)).unwrap_or_default(),
@@ -647,6 +656,12 @@ impl Skate1Data {
     pub fn is_skate(&self, key: u64) -> bool {
         self.game(key).is_some_and(|game| game.rules == Rules::Skate)
     }
+
+    /// The title of the game with this key.
+    #[must_use]
+    pub fn game_title(&self, key: u64) -> Option<&str> {
+        self.game(key).map(|game| game.title.as_str())
+    }
 }
 
 /// The free skates and games as online places: the whole city first, then each kind in its own
@@ -815,6 +830,7 @@ pub fn set_active(active: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::challenge::{keys::hash32, runtime::StateGraph};
 
     #[test]
     fn a_name_in_capitals_reads_in_title_case() {
@@ -897,6 +913,24 @@ mod tests {
             };
             assert!(spawns(&game.observers) >= Some(8), "{}: {:?}", game.name, spawns(&game.observers));
             assert!(spawns(&game.attempt).is_some(), "{}", game.name);
+        }
+        // A game of S.K.A.T.E.'s waiting states take the spot entries its live ones do.
+        let skates: Vec<(u64, String)> = data.games.iter().filter(|game| game.rules == Rules::Skate).map(|game| (game.key, game.name.clone())).collect();
+        let entries = |key| {
+            let graph = StateGraph::gather(&db, key);
+            ["wait_for_leader", "wait_for_scoring", "wait_for_follower", "wait_for_copy"].map(|name| {
+                let state = graph.state_by_hash(hash32(name)).unwrap_or_else(|| panic!("no {name}"));
+                let kind = hash32("cMsgTriggerEnterCollision");
+                graph.states[state].handlers.iter().filter(|handler| handler.kind == kind).map(|handler| handler.key).collect::<Vec<u64>>()
+            })
+        };
+        let [none, leader, none_either, follower] = entries(skates[0].0);
+        assert!(none.is_empty() && none_either.is_empty(), "Skate 2's own waiting states take none");
+        set_linked(Some(Arc::new(data)));
+        let linked: Vec<_> = skates.iter().map(|(key, name)| (name, entries(*key))).collect();
+        set_linked(None);
+        for (name, entries) in linked {
+            assert_eq!(entries, [leader.clone(), leader.clone(), follower.clone(), follower.clone()], "{name}");
         }
     }
 }

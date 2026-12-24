@@ -92,11 +92,16 @@ impl StateGraph {
     pub fn gather(db: &AttribDb, activity: u64) -> Self {
         let mut graph = Self::default();
         let global_hash = hash32("global");
+        // PC port: the entries a linked Skate 1 game's waiting states take.
+        let skate1 = crate::skate1::linked().is_some_and(|data| data.is_skate(activity));
+        let waiting: &[(u64, u64)] = if skate1 { &super::script_fixes::SKATE1_WAITING_HANDLERS } else { &[] };
         for (_, state_key) in refs(db, class::CHALLENGES, activity, field::STATES) {
             let name = text(db, class::CHALLENGE_STATES, state_key, field::NAME).unwrap_or_default();
             let handlers = refs(db, class::CHALLENGE_STATES, state_key, field::STATE_HANDLERS)
                 .into_iter()
-                .map(|(_, key)| Handler {
+                .map(|(_, key)| key)
+                .chain(waiting.iter().filter(|&&(state, _)| state == state_key).map(|&(_, key)| key))
+                .map(|key| Handler {
                     key,
                     kind: db
                         .attribute(class::CHALLENGE_MESSAGE_HANDLERS, key, field::HANDLER_KIND)

@@ -742,6 +742,10 @@ pub enum MissionTitle {
     /// The main challenge's `challenges` title, through `FormatStringCustom`
     /// (its `#` format prefix makes `SkateAptString` show the result as is).
     Formatted(String),
+    /// PC port: the main challenge is a linked Skate 1 game, whose title is its own text, not one
+    /// of the game's string ids. The game's records with such a title show a blank, which
+    /// `Formatted` keeps.
+    Literal(String),
     /// The main challenge has no title: `"#Missing Instance Title..."`.
     Missing,
     /// No main challenge, and `GetChallenge(sGameInfo.challengeKey)` is no online free skate
@@ -1727,6 +1731,9 @@ impl ChallengeSystem {
     pub fn mission_title(&self) -> MissionTitle {
         let Some(a) = self.world.activities.main else { return MissionTitle::Lobby };
         let key = self.world.activities.activities[a].key;
+        if let Some(title) = crate::skate1::linked().and_then(|data| data.game_title(key).map(str::to_owned)) {
+            return MissionTitle::Literal(title);
+        }
         self.world
             .db
             .attribute(keys::class::CHALLENGES, key, objective_hud::CHALLENGE_TITLE)

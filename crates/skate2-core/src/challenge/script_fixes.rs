@@ -38,26 +38,70 @@ pub(crate) const SKATE3_HANDLERS: [(u64, u8); 4] = [
 pub(crate) const SKATE_LEADER_READY: u64 = 0x50DC_F9C9_CD01_5A7D;
 pub(crate) const SKATE_FOLLOWER_READY: u64 = 0xDD08_E769_A162_9DFB;
 
+/// Its trigger entries of `wait_for_scoring` and `wait_for_copy`, which note the turn player's
+/// entry into a spot volume (`SpotVolumeEntered`, `OkToScore`); a trick counts only after it.
+pub(crate) const SKATE_LEADER_ENTERED: u64 = 0x9236_5F85_E2E0_3EA1;
+pub(crate) const SKATE_FOLLOWER_ENTERED: u64 = 0x4A51_5B02_50B8_7C18;
+
 /// PC port: the handlers a linked Skate 1 disc's games of S.K.A.T.E. run through
 /// `h_skate1_<key>` of [`SKATE1_SOURCE`].
-pub(crate) const SKATE1_HANDLERS: [u64; 2] = [SKATE_LEADER_READY, SKATE_FOLLOWER_READY];
+pub(crate) const SKATE1_HANDLERS: [u64; 4] = [SKATE_LEADER_READY, SKATE_FOLLOWER_READY, SKATE_LEADER_ENTERED, SKATE_FOLLOWER_ENTERED];
+
+/// PC port: the trigger entries those games' `wait_for_leader` and `wait_for_follower` states
+/// take as well (`challenge_states` key, handler), as Skate 1's own waiting states do.
+pub(crate) const SKATE1_WAITING_HANDLERS: [(u64, u64); 2] =
+    [(0x6D0A_98DE_4204_233F, SKATE_LEADER_ENTERED), (0x4461_1490_1A1A_EDB3, SKATE_FOLLOWER_ENTERED)];
 
 /// PC port: Skate 1's turn start over Skate 2's S.K.A.T.E.
 ///
-/// Skate 1's games have no start volume. Its own script takes a turn live a second after its
-/// player is placed (`NewWaitTimer`), 6 to 14 m from the spot: with Skate 2's five a player would
-/// be in the spot before the turn counts its volumes, and the trick would not.
+/// Skate 1's games have no start volume. Its own script holds a turn's player for a second
+/// (`NewWaitTimer`), 6 to 14 m from the spot, then takes every entry into a spot volume. Here the
+/// player moves as soon as they are placed, so a turn goes live after that second or as its player
+/// enters a spot volume, which counts that volume. The player may be in one already as the wait
+/// begins: its trigger state is reset, so that it reports the entry again. A copier's turn first
+/// announces itself (`WaitTimerID`), then goes live on an entry it has noted.
 pub(crate) const SKATE1_SOURCE: &str = r#"
+local function report_spot_again(self)
+    for i = 1, self.SpotVolumes.Count do
+        Trigger.ResetTriggerVolumeState(self.SpotVolumes[i])
+    end
+end
+
+local function in_spot(vars)
+    return vars.OkToScore == true and vars.Lockout == false
+end
+
 function h_skate1_50DCF9C9CD015A7D(self, message, vars)
     h_50DCF9C9CD015A7D(self, message, vars)
     ChallengeTimer.ResetCountdownTimer(vars.PreAttemptTimerID, 1.0)
+    report_spot_again(self)
+end
+
+function h_skate1_92365F85E2E03EA1(self, message, vars)
+    h_92365F85E2E03EA1(self, message, vars)
+    if in_spot(vars) then
+        ChangeState('wait_for_scoring')
+    end
 end
 
 function h_skate1_DD08E769A1629DFB(self, message, vars)
     local ready = message.TimerID == vars.WaitTimerID
     h_DD08E769A1629DFB(self, message, vars)
     if ready then
+        vars.WaitTimerID = nil
         ChallengeTimer.ResetCountdownTimer(vars.PreAttemptTimerID, 1.0)
+        if in_spot(vars) then
+            ChangeState('wait_for_copy')
+        else
+            report_spot_again(self)
+        end
+    end
+end
+
+function h_skate1_4A515B0250B87C18(self, message, vars)
+    h_4A515B0250B87C18(self, message, vars)
+    if in_spot(vars) and vars.WaitTimerID == nil then
+        ChangeState('wait_for_copy')
     end
 end
 "#;
@@ -1183,37 +1227,83 @@ mod tests {
         assert_eq!(skate3_one_up_rounds(5, 3, 3, 2), [(1.0, 1.0), (2.0, 2.0)], "a round the 1-Up has not got locks nothing");
     }
 
-    /// Skate 1's turn start over stand-ins for Skate 2's two handlers, which start timer 7 with
-    /// five seconds, the follower's only at its own wait's end (timer 3): the seconds timer 7 has
-    /// after `handler` took the end of timer `ended`.
-    fn skate1_turn_start(handler: u64, ended: i32) -> f32 {
+    /// What a Skate 1 turn did ([`skate1_turn`]).
+    #[derive(Debug, PartialEq)]
+    struct Turn {
+        /// The seconds its waiting timer (7) was given last.
+        seconds: f32,
+        /// The states it changed to, in order.
+        states: String,
+        /// The volumes whose trigger state it reset, in order.
+        reset: String,
+    }
+
+    /// Skate 1's turn start over stand-ins for Skate 2's handlers: a turn of player 4 at a spot of
+    /// volumes 101 and 102 takes `calls`, of the handlers `leader_ready`, `leader_entered`,
+    /// `follower_ready` (its own wait is timer 3) and `follower_entered` with a message each.
+    fn skate1_turn(calls: &str) -> Turn {
         use super::super::lua::{Lua, Value};
         let mut lua = Lua::<()>::new();
         let stubs = format!(
-            "seconds = 0
+            "seconds, states, reset = 0, '', ''
              ChallengeTimer = {{ ResetCountdownTimer = function(id, time) if id == 7 then seconds = time end end }}
+             Trigger = {{ ResetTriggerVolumeState = function(volume) reset = reset .. ' ' .. volume end }}
+             ChangeState = function(state) states = states .. ' ' .. state end
              local function start(vars) seconds = 5; vars.PreAttemptTimerID = 7 end
+             local function entered(self, message, vars)
+                 if message.PlayerID ~= 4 or vars.Lockout then return end
+                 for i = 1, self.SpotVolumes.Count do
+                     if self.SpotVolumes[i] == message.VolumeID then vars.SpotVolumeEntered[i] = true; vars.OkToScore = true end
+                 end
+             end
              function h_{SKATE_LEADER_READY:016X}(self, message, vars) start(vars) end
-             function h_{SKATE_FOLLOWER_READY:016X}(self, message, vars) if message.TimerID == vars.WaitTimerID then start(vars) end end"
+             function h_{SKATE_FOLLOWER_READY:016X}(self, message, vars) if message.TimerID == vars.WaitTimerID then start(vars) end end
+             h_{SKATE_LEADER_ENTERED:016X}, h_{SKATE_FOLLOWER_ENTERED:016X} = entered, entered"
         );
-        for (source, name) in [(stubs.as_str(), "stubs"), (SKATE1_SOURCE, "skate1_handlers")] {
+        let run = format!(
+            "local data = {{ SpotVolumes = {{ Count = 2, 101, 102 }} }}
+             vars = {{ WaitTimerID = 3, Lockout = false, OkToScore = false, SpotVolumeEntered = {{ false, false }} }}
+             local function call(handler) return function(message) handler(data, message, vars) end end
+             local leader_ready, leader_entered = call(h_skate1_{SKATE_LEADER_READY:016X}), call(h_skate1_{SKATE_LEADER_ENTERED:016X})
+             local follower_ready, follower_entered = call(h_skate1_{SKATE_FOLLOWER_READY:016X}), call(h_skate1_{SKATE_FOLLOWER_ENTERED:016X})
+             {calls}"
+        );
+        for (source, name) in [(stubs.as_str(), "stubs"), (SKATE1_SOURCE, "skate1_handlers"), (run.as_str(), "turn")] {
             let main = lua.load_source(source.as_bytes(), name).expect("source compiles");
             lua.call(&mut (), &main, &[]).expect("source runs");
         }
-        let call = format!("h_skate1_{handler:016X}({{}}, {{ TimerID = {ended} }}, {{ WaitTimerID = 3 }})");
-        let main = lua.load_source(call.as_bytes(), "call").expect("call compiles");
-        lua.call(&mut (), &main, &[]).expect("handler runs");
-        match lua.get_global("seconds") {
-            Value::Number(seconds) => seconds,
-            other => panic!("{other:?}"),
-        }
+        let Value::Number(seconds) = lua.get_global("seconds") else { panic!("the timer's seconds") };
+        let text = |name: &str| match lua.get_global(name) {
+            Value::String(text) => text.to_str_lossy().trim_start().to_owned(),
+            other => panic!("{name}: {other:?}"),
+        };
+        Turn { seconds, states: text("states"), reset: text("reset") }
+    }
+
+    fn turn(seconds: f32, states: &str, reset: &str) -> Turn {
+        Turn { seconds, states: states.to_owned(), reset: reset.to_owned() }
     }
 
     #[test]
     fn a_skate1_turn_goes_live_a_second_after_its_player_is_placed() {
-        assert_eq!(skate1_turn_start(SKATE_LEADER_READY, 0), 1.0);
-        assert_eq!(skate1_turn_start(SKATE_FOLLOWER_READY, 3), 1.0);
-        assert_eq!(skate1_turn_start(SKATE_FOLLOWER_READY, 4), 0.0, "another timer's end starts nothing");
+        assert_eq!(skate1_turn("leader_ready({})"), turn(1.0, "", "101 102"));
+        assert_eq!(skate1_turn("follower_ready({ TimerID = 3 })"), turn(1.0, "", "101 102"));
+        assert_eq!(skate1_turn("follower_ready({ TimerID = 4 })"), turn(0.0, "", ""), "another timer's end starts nothing");
+    }
+
+    #[test]
+    fn a_skate1_turn_goes_live_as_its_player_enters_the_spot() {
+        let entered = "leader_ready({}); leader_entered({ PlayerID = 4, VolumeID = 102 })";
+        assert_eq!(skate1_turn(entered), turn(1.0, "wait_for_scoring", "101 102"));
+        assert_eq!(skate1_turn("leader_ready({}); leader_entered({ PlayerID = 5, VolumeID = 102 })").states, "", "another player");
+        assert_eq!(skate1_turn("leader_ready({}); leader_entered({ PlayerID = 4, VolumeID = 900 })").states, "", "another volume");
+        assert_eq!(skate1_turn("leader_ready({}); vars.OkToScore, vars.Lockout = true, true; leader_entered({ PlayerID = 4, VolumeID = 101 })").states, "", "a turn already decided");
+
+        assert_eq!(skate1_turn("follower_ready({ TimerID = 3 }); follower_entered({ PlayerID = 4, VolumeID = 101 })").states, "wait_for_copy");
+        let early = skate1_turn("follower_entered({ PlayerID = 4, VolumeID = 101 })");
+        assert_eq!(early.states, "", "the copier's turn has not announced itself");
+        let early = skate1_turn("follower_entered({ PlayerID = 4, VolumeID = 101 }); follower_ready({ TimerID = 3 })");
+        assert_eq!(early, turn(1.0, "wait_for_copy", ""), "it goes live as it does");
     }
 
     /// Skate 3's split trigger rule over a stand-in for Skate 2's trigger entry (which records

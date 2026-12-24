@@ -55,9 +55,17 @@ has no Skate 1 games of S.K.A.T.E.
   (`UserAttemptTimeOut`: 12 seconds, 15 at one spot) are the record's.
 - Both games count a trick only from a player who has been in every spot volume during the turn.
 - Skate 2 takes a turn live when its player leaves the start volume, or after 5 seconds. Skate 1 has
-  no start volume and takes it live after 1 second, 6 to 14 m from the spot. The port keeps Skate 1's
-  second (`challenge::script_fixes::SKATE1_SOURCE`); with 5, a player would be in the spot before the
-  turn counts its volumes.
+  no start volume: it holds its player for a second, 6 to 14 m from the spot, then starts the clock
+  and takes every entry into a spot volume from there on (`wait_to_enter_spot_volume`,
+  `wait_to_enter_spot2`). In the port the player can move as soon as they are placed, so a turn goes
+  live after that second or as its player enters a spot volume, which counts that volume
+  (`challenge::script_fixes::SKATE1_SOURCE`). For this, Skate 2's `wait_for_leader` and
+  `wait_for_follower` states take the trigger entries of its live states as well
+  (`SKATE1_WAITING_HANDLERS`); without them an entry before the turn is live is lost, and no trick
+  counts until the player leaves the spot and comes back. A player already in the spot as the wait
+  begins counts too.
+- The scoreboard names the spot, as in this game's own games. Skate 1's titles are text rather than
+  string ids (`MissionTitle::Literal`).
 - The volumes and locators are not in the city's stream but in an arena for each game
   (`data\content\missions`), which Skate 1 loads with it. The port serves each arena in the city cell
   it stands in, so no challenge hull is loaded.
@@ -68,11 +76,14 @@ has no Skate 1 games of S.K.A.T.E.
 | --- | --- |
 | All of San Van | `StringHash64("skate3-native/whole_sanvanelonaskate1")` |
 | Free skate at a spot | `StringHash64("skate3-native/skate1_free_<z_ locator>")` |
-| Spot Battle, S.K.A.T.E. | `StringHash64("skate2-native/skate1_<name>")` |
+| Spot Battle | `StringHash64("skate2-native/skate1_<name>")` |
+| S.K.A.T.E. | `StringHash64("skate2-native/skate1_<name>_2")` |
 
 The free skates' keys are Community Edition's own, so its players and this game's meet in them. The
 battles' are not: Community Edition runs them on Skate 3's script and this game on Skate 2's, whose
-messages differ.
+messages differ. The first 0.3.9 builds had the S.K.A.T.E. keys without `_2` and did not take a spot
+entry before a turn is live. Every player's game runs the script, so the two must not share a game;
+with different keys the server never puts them in one.
 
 ## The stream
 
