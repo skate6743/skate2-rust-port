@@ -562,6 +562,9 @@ pub struct ServerCore {
     /// plays alone. Matchmaking and the lobby browser offer it no game and no one a game it is in,
     /// the statistics leave its game out, and one in a game with others is taken out of it.
     matchmaking_shadowbans: BanList,
+    /// The custom-items-shadowbanned addresses (`custom-items-shadowbans.json`): the others see a
+    /// player from one without its custom items.
+    item_shadowbans: BanList,
     /// The banned addresses (`ip-bans.json`): no datagram from one is read or answered.
     ip_bans: BanList,
     /// The hardware-banned machines (`hwid-bans.json`): no game signs in from one, and one signed
@@ -594,6 +597,7 @@ impl ServerCore {
             words: WordList::default(),
             chat_shadowbans: BanList::default(),
             matchmaking_shadowbans: BanList::default(),
+            item_shadowbans: BanList::default(),
             ip_bans: BanList::default(),
             hardware_bans: HardwareBans::default(),
             recent: VecDeque::new(),
@@ -614,6 +618,12 @@ impl ServerCore {
         self.chat_shadowbans = chat_shadowbans;
         self.matchmaking_shadowbans = matchmaking_shadowbans;
         self.ip_bans = ip_bans;
+        self.bans_checked = None;
+    }
+
+    /// The custom-items-shadowbanned addresses (PC port addition).
+    pub fn set_item_shadowbans(&mut self, item_shadowbans: BanList) {
+        self.item_shadowbans = item_shadowbans;
         self.bans_checked = None;
     }
 
@@ -1318,7 +1328,6 @@ impl ServerCore {
         };
         let recipes: Vec<(u64, Arc<Vec<u8>>)> =
             game.members.iter().filter_map(|member| Some((member.user_id, Arc::clone(member.recipe.as_ref()?)))).collect();
-        let manifests: Vec<(u64, Vec<ItemRef>)> = game.members.iter().filter_map(|member| Some((member.user_id, member.items.clone()?))).collect();
         // The options the host set reach the joiner before any challenge it could load. Custom
         // Physics goes off or on, so a client learns the server has the option and offers it;
         // so do Proposals, after which a game that takes challenge proposals says so
@@ -1354,7 +1363,7 @@ impl ServerCore {
             self.send(id, &ServerMessage::Recipe { user_id: owner, data: data.to_vec() });
         }
         // The custom items of the members that have them, for a joiner that has the extension.
-        self.send_manifests(id, manifests);
+        self.send_manifests(id, game_id);
         if let Some(pending) = pending {
             self.send(id, &pending);
         }
@@ -2475,8 +2484,8 @@ impl ServerCore {
     }
 
     /// Reads the ban lists' files again where they changed; an address the IP bans now hold
-    /// loses its connections, and a player the matchmaking shadowbans now hold leaves any game it
-    /// shares.
+    /// loses its connections, a player the matchmaking shadowbans now hold leaves any game it
+    /// shares, and the custom items of one the custom items shadowbans now hold go from it.
     fn refresh_bans(&mut self, now: Instant) {
         self.bans_checked = Some(now);
         if let Some(line) = self.chat_shadowbans.refresh() {
@@ -2485,6 +2494,11 @@ impl ServerCore {
         let matchmaking = self.matchmaking_shadowbans.refresh();
         if let Some(line) = &matchmaking {
             (self.log)(line);
+        }
+        let item_shadowbans = self.item_shadowbanned();
+        if let Some(line) = self.item_shadowbans.refresh() {
+            (self.log)(&line);
+            self.item_shadowbans_changed(&item_shadowbans);
         }
         if let Some(line) = self.ip_bans.refresh() {
             (self.log)(&line);
@@ -2662,6 +2676,7 @@ impl ServerCore {
                     hardware_ids: user.hardware.len(),
                     chat_shadowbanned: self.chat_shadowbans.contains(connection.addr.ip()),
                     matchmaking_shadowbanned: self.matchmaking_shadowbans.contains(connection.addr.ip()),
+                    items_shadowbanned: self.item_shadowbans.contains(connection.addr.ip()),
                 })
             })
             .collect();
@@ -2672,6 +2687,7 @@ impl ServerCore {
             games: self.games.len(),
             chat_shadowbans: bans(&self.chat_shadowbans),
             matchmaking_shadowbans: bans(&self.matchmaking_shadowbans),
+            item_shadowbans: bans(&self.item_shadowbans),
             ip_bans: bans(&self.ip_bans),
             hardware_bans: self
                 .hardware_bans
@@ -2716,6 +2732,20 @@ impl ServerCore {
                     taken => outcome.push(format!("{taken} players were taken out of games with others.")),
                 }
             }
+            panel::Action::ItemShadowban(players) => {
+                let before = self.item_shadowbanned();
+                for (address, name) in players {
+                    let written = self.item_shadowbans.insert(address, &name);
+                    outcome.push(self.moderated(
+                        written,
+                        address,
+                        format!("{name} is custom-items-shadowbanned"),
+                        format!("{name} was custom-items-shadowbanned already."),
+                        moderation::ITEM_SHADOWBANS_FILE,
+                    ));
+                }
+                self.item_shadowbans_changed(&before);
+            }
             panel::Action::IpBan(players) => {
                 for (address, name) in players {
                     let written = self.ip_bans.insert(address, &name);
@@ -2743,7 +2773,7 @@ impl ServerCore {
                     closed => outcome.push(format!("{closed} connections closed.")),
                 }
             }
-            panel::Action::Lift { chat, matchmaking, ip, hardware } => {
+            panel::Action::Lift { chat, matchmaking, items, ip, hardware } => {
                 for address in chat {
                     outcome.push(match self.chat_shadowbans.remove(address) {
                         Some((name, written)) => self.moderated(
@@ -2768,6 +2798,20 @@ impl ServerCore {
                         None => "A ticked matchmaking shadowban was not in force.".to_owned(),
                     });
                 }
+                let before = self.item_shadowbanned();
+                for address in items {
+                    outcome.push(match self.item_shadowbans.remove(address) {
+                        Some((name, written)) => self.moderated(
+                            Some(written),
+                            address,
+                            format!("The custom items shadowban on {name} is lifted"),
+                            String::new(),
+                            moderation::ITEM_SHADOWBANS_FILE,
+                        ),
+                        None => "A ticked custom items shadowban was not in force.".to_owned(),
+                    });
+                }
+                self.item_shadowbans_changed(&before);
                 for address in ip {
                     outcome.push(match self.ip_bans.remove(address) {
                         Some((name, written)) => {
@@ -2952,13 +2996,15 @@ pub fn run(config: &ServerConfig) -> std::io::Result<()> {
     let folder = moderation::folder();
     let mut chat_shadowbans = BanList::from_file(folder.join(moderation::CHAT_SHADOWBANS_FILE));
     let mut matchmaking_shadowbans = BanList::from_file(folder.join(moderation::MATCHMAKING_SHADOWBANS_FILE));
+    let mut item_shadowbans = BanList::from_file(folder.join(moderation::ITEM_SHADOWBANS_FILE));
     let mut ip_bans = BanList::from_file(folder.join(moderation::IP_BANS_FILE));
-    for list in [&mut chat_shadowbans, &mut matchmaking_shadowbans, &mut ip_bans] {
+    for list in [&mut chat_shadowbans, &mut matchmaking_shadowbans, &mut item_shadowbans, &mut ip_bans] {
         let read = list.refresh();
         let path = list.path().map(|path| path.display().to_string()).unwrap_or_default();
         console.line(&read.unwrap_or_else(|| format!("{path}: no bans")));
     }
     core.set_bans(chat_shadowbans, matchmaking_shadowbans, ip_bans);
+    core.set_item_shadowbans(item_shadowbans);
     let mut hardware_bans = HardwareBans::from_file(folder.join(moderation::HARDWARE_BANS_FILE));
     let read = hardware_bans.refresh();
     let path = hardware_bans.path().map(|path| path.display().to_string()).unwrap_or_default();

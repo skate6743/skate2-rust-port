@@ -2555,7 +2555,7 @@ fn an_ip_ban_closes_the_address_s_connections_without_a_word_and_a_lift_lets_it_
     assert_eq!(view.players.iter().map(|player| player.name.as_str()).collect::<Vec<_>>(), ["Host"]);
     assert_eq!(view.ip_bans, [(troll_address, "Troll".to_owned())]);
     assert_eq!(
-        ask(&mut net, Action::Lift { chat: vec![troll_address], matchmaking: Vec::new(), ip: vec![troll_address], hardware: Vec::new() }),
+        ask(&mut net, Action::Lift { chat: vec![troll_address], matchmaking: Vec::new(), items: Vec::new(), ip: vec![troll_address], hardware: Vec::new() }),
         "A ticked chat shadowban was not in force. The IP ban on Troll is lifted."
     );
     let back = net.add_at("Back", Build::DEVELOPMENT, SocketAddr::from(([10, 0, 0, 2], 4001)));
@@ -2663,7 +2663,7 @@ fn a_matchmaking_shadowban_takes_its_player_out_of_a_shared_game_at_once() {
         "a player alone is left where it is"
     );
     assert_eq!(
-        ask(&mut net, Action::Lift { chat: Vec::new(), matchmaking: vec![troll_address], ip: Vec::new(), hardware: Vec::new() }),
+        ask(&mut net, Action::Lift { chat: Vec::new(), matchmaking: vec![troll_address], items: Vec::new(), ip: Vec::new(), hardware: Vec::new() }),
         "The matchmaking shadowban on Troll is lifted."
     );
     assert_eq!(public_games(&mut net).len(), 2, "listed again");
@@ -2786,7 +2786,7 @@ fn a_hwid_ban_keeps_a_machine_from_signing_in_until_it_is_lifted() {
     assert_eq!(bans.iter().map(|ban| (ban.name.as_str(), ban.address)).collect::<Vec<_>>(), [("Troll", Some(IpAddr::from([10, 0, 0, 9])))], "the address it last came from");
     assert_eq!(ask(&mut net, Action::HwidBan(vec![(troll_address, "Troll".into())])), "Troll was HWID-banned already.", "its sign-in is remembered");
     assert_eq!(view(&mut net).hardware_bans, bans, "and the ban keeps the address it last came from");
-    let lift = |ban: &str| Action::Lift { chat: Vec::new(), matchmaking: Vec::new(), ip: Vec::new(), hardware: vec![ban.to_owned()] };
+    let lift = |ban: &str| Action::Lift { chat: Vec::new(), matchmaking: Vec::new(), items: Vec::new(), ip: Vec::new(), hardware: vec![ban.to_owned()] };
     assert_eq!(ask(&mut net, lift(&bans[0].id)), "The HWID ban on Troll is lifted.");
     assert_eq!(ask(&mut net, lift(&bans[0].id)), "A ticked HWID ban was not in force.");
     let lifted = net.add_machine("Lifted", SocketAddr::from(([10, 0, 0, 7], 4001)), machine("TROLL-PF2ABC12"));

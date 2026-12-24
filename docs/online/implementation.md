@@ -156,7 +156,7 @@ game's state:
   (`hardware::flaw`: at least 16 of the 32 different); without that the connection is forgotten
   as a banned machine's is, and the console says why. The server cannot tell a digest a changed
   game made up from a machine's own.
-- **Bans** (PC port addition, `crates/skate2-net/src/moderation.rs`): three lists of IP addresses,
+- **Bans** (PC port addition, `crates/skate2-net/src/moderation.rs`): four lists of IP addresses,
   each a JSON object of `"address": "name"` pairs (the nickname the address was banned under).
   `chat-shadowbans.json`: a member's chat line from one of its addresses comes back to that member
   as any line does and reaches no one else. `matchmaking-shadowbans.json`: matchmaking and the
@@ -167,9 +167,13 @@ game's state:
   out of it at once: the server closes its connection as a lost one, so the game shows its usual
   disconnected notice and the other members see the player leave (of a game of none but
   shadowbanned players, the first member stays). Nothing names the ban to the player.
+  `custom-items-shadowbans.json`: the custom items (textures, meshes and pictures) a Skate 3
+  Community Edition player from one of its addresses wears reach no one else
+  ([ce-items.md](ce-items.md)); the others see the player in the game's own clothes, at once when
+  shadowbanned during a game, and nothing tells the player.
   `ip-bans.json`: the server reads no datagram from one of its addresses and answers none; a ban
   closes the address's connections without a word to them, and their games' other members see
-  them lose their connection. The server looks at the three
+  them lose their connection. The server looks at the four
   files every second and reads one again when it changed, so a hand edit applies without a
   restart; a file that no longer reads as such a list leaves the bans in force, and a deleted one
   lifts its bans. A ban holds an address, not a nickname, so it covers every player behind that
@@ -194,9 +198,9 @@ game's state:
   `http://<server>:<port>/moderationpanel` at its own address. The page lists the
   signed-in players (name, client (Skate 3 for a Skate 3 Community Edition game, whose connect
   asks for the custom items extension, else Skate 2), game, time online, version, how many
-  hardware IDs its game sent, chat and matchmaking shadowbans), each with a box to tick, with Chat Shadowban, Matchmaking
-  Shadowban, IP Ban and HWID Ban beside them, and under them the bans in force, a row each, with
-  Lift Ban and the same four bans, which then ban the ticked bans' players (a hardware ban's
+  hardware IDs its game sent, chat, matchmaking and custom items shadowbans), each with a box to
+  tick, with Chat Shadowban, Matchmaking Shadowban, Custom Items Shadowban, IP Ban and HWID Ban
+  beside them, and under them the bans in force, a row each, with Lift Ban and the same five bans, which then ban the ticked bans' players (a hardware ban's
   player at the address its machine's game last came from; a player ticked twice under one name
   is banned once); an action adds to or removes from the lists above and shows its outcome once.
   HWID Ban bans the machine of each player shown under that name at that address: the hardware

@@ -27,6 +27,9 @@ pub const CHAT_SHADOWBANS_FILE: &str = "chat-shadowbans.json";
 /// offer them no game and no one a game they are in, and one in a game with others is taken out
 /// of it.
 pub const MATCHMAKING_SHADOWBANS_FILE: &str = "matchmaking-shadowbans.json";
+/// The custom-items-shadowbanned addresses: the custom items their players wear (a Skate 3
+/// Community Edition game's own textures, meshes and pictures) reach no one else.
+pub const ITEM_SHADOWBANS_FILE: &str = "custom-items-shadowbans.json";
 /// The banned addresses: the server ignores every datagram from them.
 pub const IP_BANS_FILE: &str = "ip-bans.json";
 /// The hardware-banned machines: no game signs in from one.
