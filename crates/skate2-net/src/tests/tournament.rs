@@ -458,6 +458,25 @@ fn what_a_tournament_needs_to_start() {
     assert_eq!(event.state().matches[0].setting, None);
 }
 
+/// Every command sends the whole bracket to every member: a stream of them is not done, and the
+/// host's next click is.
+#[test]
+fn a_stream_of_commands_is_not_done() {
+    let mut event = Event::new(3, JAM);
+    let guest = event.clients[1].0;
+    event.net.messages(guest);
+    for _ in 0..150 {
+        event.command(Command::Shuffle);
+    }
+    event.skate(1000);
+    let told = event.net.messages(guest).iter().filter(|message| matches!(message, ServerMessage::Tournament(_))).count();
+    assert!((10..45).contains(&told), "{told} brackets sent");
+    event.skate(1000);
+    event.command(Command::Start);
+    event.skate(300);
+    assert_eq!(event.state().phase, Phase::Running);
+}
+
 /// Only the host runs it.
 #[test]
 fn a_guest_s_command_drops_it() {

@@ -50,6 +50,7 @@ mod media_capture;
 mod raster_state;
 mod shadow_map;
 mod texture_bc;
+pub(crate) use texture_bc::square as square_texture;
 pub(crate) mod visual_indicator;
 pub(crate) mod particles;
 pub(crate) mod crowd;

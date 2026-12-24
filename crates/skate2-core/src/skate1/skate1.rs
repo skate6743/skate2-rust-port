@@ -71,19 +71,6 @@ const DATABASE: &str = "data\\db\\skater.vlt";
 /// The archives read, where the disc has them: the city's tiles and the places' boundaries, the
 /// strings, the sky, the challenges' arenas.
 const ARCHIVES: [&str; 5] = ["data\\big\\miscload.big", "data\\big\\miscgame.big", "data\\big\\miscboot.big", "data\\big\\english.big", "data\\big\\missions.big"];
-/// The colour cubes of `data\colourcubes`, by the region of the city's colour layer
-/// ([`Skate1Stream::colour_region`]) each grades.
-pub const COLOUR_CUBES: [(u32, &str); 9] = [
-    (0x87, "cc_financial.rgb"),
-    (0x88, "cc_suburbs.rgb"),
-    (0x89, "cc_oldtown.rgb"),
-    (0x8a, "cc_park.rgb"),
-    (0x8b, "cc_urbanrez.rgb"),
-    (0x8c, "cc_danny.rgb"),
-    (0x96, "cc_xgames.rgb"),
-    (0x97, "cc_planb.rgb"),
-    (0x99, "cc_outskirts.rgb"),
-];
 const TILES: &str = "data\\stream\\BAM.xml";
 const MISSIONS: &str = "data\\content\\missions";
 const ENGLISH: &str = "data\\fe\\languages\\english\\LANGUAGE_English";

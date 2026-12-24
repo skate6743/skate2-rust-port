@@ -18,7 +18,8 @@ the server has tournaments. It does not depend on the item cache.
 Reliable channel. `setting` = `challenge type u8` (1-Up, Spot Battle, Best Trick or Jam), `challenge key u64` (0: none yet), `best of
 u8` (1, 3, 5 or 7), `round lock u8` (a 1-Up's: every round of it starts at this round, 0 each at its own; 0 for the other types).
 
-Client to server, tag `0xB0`, then the command. Only the host sends one: a guest's drops it, as any request only the host makes.
+Client to server, tag `0xB0`, then the command. Only the host sends one: a guest's drops it, as any request only the host makes. A
+host has 30 at once and 5 a second; the server does none past that.
 
 | Command | Fields | |
 | --- | --- | --- |

@@ -67,6 +67,9 @@ const FOG_END_KEY: u64 = 0x23cf_effd_8097_9581;
 const SKATE3_LUMINANCE_SCALE: f32 = 2.515_000_1;
 /// The auto-exposure's luminance scale in a linked Skate 3 district (Skate 2 worlds use 1).
 const DISTRICT_LUMINANCE_SCALE: f32 = 0.9;
+/// The least and most exposure Skate 1's linked city takes. Its characters stand in full sun
+/// everywhere, which Skate 2's 2.0 burns out, and its sunlit plazas are brighter than Skate 2's.
+const SKATE1_EXPOSURE_RANGE: [f32; 2] = [0.4, 1.05];
 /// `1/255` as the native `fnmsubs` operand (0x3b808081).
 const INV_255: f32 = f32::from_bits(0x3b80_8081);
 /// `RenderMan::RenderMan` 0x82854268 starts the fog and sky blends on the
@@ -904,16 +907,24 @@ impl EnvironmentLighting {
 
     /// PC port, Skate 1's linked city (`skate2_core::skate1`), which has no `render_locations`
     /// collection. San Vanelona's painted regions, light probes and shadow map are at other places
-    /// of the same coordinates, so none is used.
-    pub(crate) fn with_skate1_city(&self, data: &skate2_core::skate1::Skate1Data) -> RenderResult<Self> {
+    /// of the same coordinates, so none is used. The PostFX stays the Skate 2 world's, as a Skate 3
+    /// district's does (user request), with [`SKATE1_EXPOSURE_RANGE`] for its exposure.
+    pub(crate) fn with_skate1_city(&self) -> Self {
         let mut environment = self.clone();
         environment.use_worldpainter = false;
         environment.painted_postfx = false;
         environment.sun_direction_map_requested = false;
         environment.use_world_sh_probes = false;
         environment.world_shadow.enabled = false;
-        environment.postfx = std::sync::Arc::new(self.postfx.with_skate1_collections(&data.mounts)?);
-        Ok(environment)
+        environment.luminance_scale = DISTRICT_LUMINANCE_SCALE;
+        let mut postfx = (*self.postfx).clone();
+        if let Some(&[target, _, _, damping]) = postfx.exposures.get(&postfx.location[1]) {
+            // Its own key: the blend changes with the key.
+            postfx.location[1] = string_hash64("skate1");
+            postfx.exposures.insert(postfx.location[1], [target, SKATE1_EXPOSURE_RANGE[0], SKATE1_EXPOSURE_RANGE[1], damping]);
+        }
+        environment.postfx = std::sync::Arc::new(postfx);
+        environment
     }
 
     /// PC port, a linked Skate 3 district (`skate2_core::skate3`): its `render_locations`

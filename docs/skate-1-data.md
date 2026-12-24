@@ -153,24 +153,27 @@ One WGSL program covers the 38 effects, with constants selecting what each does:
 - Normal maps add a lift from a fixed direction, faded in by the lightmap.
 - Highlights use the one sun direction the city was lit for, which the port also uses for its
   shadows there.
-- Fog, exposure and the constants are the original's. The programs output display-space colour, so
-  they take no part in Skate 2's tone curve. Skate 2's last pass multiplies the scene by 1.41, which
-  the original's does not, so the programs divide by it.
-- The picture is graded with Skate 1's nine colour cubes (`data\colourcubes`). The arenas paint the
-  ground with regions (record `0x00EB000F`, layer 19: 344 squares of 128 m, each a quadtree), and the
-  region under the camera names the cube. A change of cube blends over Skate 2's 6 seconds.
-- The characters are Skate 2's programs, held at the exposure the city's programs use (1.31).
+- Fog and the constants are the original's. The programs work in display-space colour, which the
+  original multiplies by an exposure of 0.89 to 1.31 and writes as it is. The port gives the city
+  Skate 2's picture instead, as it does a Skate 3 district: a colour's square, its light, goes
+  through Skate 2's exposure and tone curve, so bright colours no longer clip.
+- Skate 2's auto-exposure, bloom and colour cube run over the picture. The exposure keeps to 0.4 to
+  1.05: the characters, whose programs are Skate 2's, stand in full sun everywhere, as the
+  original's do, and burn out at the 2.0 San Vanelona goes up to. Skate 1's nine colour cubes
+  (`data\colourcubes`, chosen by the region painted under the camera) are not used.
+- A reflection map need not be a cube: `megapark_cubemap` is a flat 1024x256 picture, and the traffic
+  lights', an arrow's and a trailer's are flat too. The original's cube fetch reads the same picture
+  for every face, and so does the port.
 - Past the streamed cells the far city (`DIST_ProxyWorld`) is drawn, cut away within 500 m of the
   camera's tile.
 
 Not reproduced: the stencil bit some effects write, the bloom strength the original keeps in the
-scene's alpha, and its auto-exposure, which stays at its maximum of 1.31 in most of the city. Skate
-2's bloom runs over the picture, at a set strength.
+scene's alpha, its auto-exposure and its colour cubes.
 
 ## Differences from Skate 2's city
 
 - It has no security guards: neither the painted no-skate zones nor the guards' patrols are read.
-- Of the WorldPainter's layers only the colour cubes' and the population's four are read.
+- Of the WorldPainter's layers only the population's four are read.
 - It has no `render_locations` record. `EnvironmentLighting::with_skate1_city` stands in for one.
 
 ## Tests

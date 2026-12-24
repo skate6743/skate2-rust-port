@@ -357,9 +357,9 @@ impl Inspection {
         let linked_transition = skate3_location(self.render_location).is_some()
             || skate3_location(location).is_some()
             || skate1_location(self.render_location).is_some();
-        if let Some(data) = skate1_location(location) {
+        if skate1_location(location).is_some() {
             eprintln!("render location: skate 1");
-            self.environment = Arc::new(loaded.with_skate1_city(&data)?);
+            self.environment = Arc::new(loaded.with_skate1_city());
             self.render_location = location;
             self.painter.retarget(&self.environment);
             return Ok(());
@@ -803,13 +803,7 @@ impl RenderWindowClient for Inspection {
                 .painter
                 .update(&self.environment, dt, keys, light_direction)
         };
-        let mut postfx=self.painter.postfx(&self.environment,dt,keys,now);
-        // PC port: Skate 1 grades the picture by the region under the camera, and keeps the last
-        // one where none is painted.
-        if skate2_core::skate1::active()
-            && let Some(region)=skate2_core::skate1::linked().and_then(|data|data.stream.colour_region(view_position[0],view_position[2])) {
-            postfx.cube=u64::from(region);
-        }
+        let postfx=self.painter.postfx(&self.environment,dt,keys,now);
         scene.postfx=Some((self.environment.postfx.clone(),postfx));
         // Object transforms and colors are fixed per generation; camera and
         // WorldPainter blends change, uploaded once per frame.
@@ -1099,17 +1093,12 @@ impl TextureResolver<'_> {
         self.table.find_from(guid, self.game).or_else(|| self.table.find(guid))
     }
 
-    /// A sampled channel the material leaves out (some downloadable content world and city
-    /// surfaces have no normal or specular map). The original binds nothing for it
-    /// (`DispatchParamsHelper` skips a null `cTextureParam`), so the sampler keeps whatever
-    /// texture an earlier draw left there and the surface is still lit and shadowed. The port
-    /// stands in a flat normal map or an unlit specular mask (PC); any other absent channel
-    /// keeps the diagnostic path.
     /// A 2D texture where the effect samples a cube. Some downloadable content materials bind a
     /// plain texture to `environment` (DLC_School's `Suburbs_roadway_crosswalk`: the 64x64
-    /// `arrow` texture). The original has no type check: its cube fetch reads the 2D fetch
-    /// constant, the same image for every face, and the surface stays lit and shadowed. The
-    /// port uploads the square image as all six faces (PC); a non-square one stays refused.
+    /// `arrow` texture; Skate 1's Mega Park: a 1024x256 `megapark_cubemap`). The original has no
+    /// type check: its cube fetch reads the 2D fetch constant, the same image for every face, and
+    /// the surface stays lit and shadowed. The port uploads the image as all six faces (PC), one
+    /// that is not square at the size of its shorter side.
     fn as_cube(&mut self, guid: u64) -> RenderResult<Result<(TextureIdentity, GpuTexture), String>> {
         let Some(source) = self
             .find(guid)
@@ -1139,9 +1128,14 @@ impl TextureResolver<'_> {
                 .and_then(|a| a.textures.get(handle.texture_index))
         }
         .ok_or("bound texture handle lost its retained owner")?;
-        if texture.width != texture.height {
-            return Ok(Err(format!("{}x{} texture bound as a cube", texture.width, texture.height)));
-        }
+        let face = if texture.width == texture.height {
+            texture.clone()
+        } else {
+            match crate::gpu_renderer::square_texture(texture) {
+                Ok(face) => face,
+                Err(error) => return Ok(Err(format!("{}x{} texture bound as a cube: {error}", texture.width, texture.height))),
+            }
+        };
         let collection_id = if high {
             self.textures.collections[handle.collection_index].id
         } else {
@@ -1150,9 +1144,9 @@ impl TextureResolver<'_> {
                 .ok_or("texture collection owner absent")?
                 .id
         };
-        let mut cube = texture.clone();
+        let mut cube = face.clone();
         cube.texture_type = skate2_formats::material::TextureType::Cube;
-        cube.linear_levels = texture
+        cube.linear_levels = face
             .linear_levels
             .iter()
             .flat_map(|level| {
@@ -1171,6 +1165,12 @@ impl TextureResolver<'_> {
         Ok(result)
     }
 
+    /// A sampled channel the material leaves out (some downloadable content world and city
+    /// surfaces have no normal or specular map). The original binds nothing for it
+    /// (`DispatchParamsHelper` skips a null `cTextureParam`), so the sampler keeps whatever
+    /// texture an earlier draw left there and the surface is still lit and shadowed. The port
+    /// stands in a flat normal map or an unlit specular mask (PC); any other absent channel
+    /// keeps the diagnostic path.
     fn absent(&mut self, name: &str) -> RenderResult<Option<(TextureIdentity, GpuTexture)>> {
         let [skate1, skate3] = [TextureIds::Skate1, TextureIds::Skate3].map(|game| self.game == game);
         let (key, bgra): (&'static str, [u8; 4]) = match name {
@@ -1362,21 +1362,21 @@ fn environment_material(
                 continue;
             }
         };
-        match resolver.resolve(guid)? {
-            Ok((identity, texture)) => {
-                let (identity, texture) = if name == "environment" && !texture.is_cube() {
-                    match resolver.as_cube(guid)? {
-                        Ok(cube) => cube,
-                        Err(reason) => return Ok(Err(format!("{effect:?}: {name} {reason}"))),
-                    }
-                } else {
-                    (identity, texture)
-                };
-                identities.push(identity);
-                textures.push(texture);
-            }
-            Err(reason) => return Ok(Err(format!("{effect:?}: {name} {reason}"))),
-        }
+        let bound = match resolver.resolve(guid)? {
+            Ok((_, texture)) if name == "environment" && !texture.is_cube() => resolver.as_cube(guid)?,
+            bound => bound,
+        };
+        let (identity, texture) = match bound {
+            Ok(bound) => bound,
+            // PC port: Skate 2 has no technique for a Skate 1 surface, which would not be drawn at
+            // all: it goes without an input that cannot be read.
+            Err(reason) => match resolver.absent(name)?.filter(|_| matches!(effect, EnvironmentEffect::Skate1(_))) {
+                Some(stand_in) => stand_in,
+                None => return Ok(Err(format!("{effect:?}: {name} {reason}"))),
+            },
+        };
+        identities.push(identity);
+        textures.push(texture);
     }
     let class_variant = material
         .effect

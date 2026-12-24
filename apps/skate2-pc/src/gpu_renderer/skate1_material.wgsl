@@ -13,10 +13,9 @@
 @group(1) @binding(12) var cube_sampler: sampler;
 
 const SUN: vec3<f32> = vec3<f32>(0.79771, 0.443888, 0.408195);
-// Skate 2's last pass multiplies the scene by this; the original's has no gain, so every colour
-// here is divided by it.
+// Skate 2's last pass multiplies the scene by this; the original's has no gain, so what shines by
+// itself, which takes no exposure, is divided by it.
 const FINAL_GAIN: f32 = 1.41;
-const EXPOSURE: f32 = 1.31 / FINAL_GAIN;
 const FOG_COLOUR: vec3<f32> = vec3<f32>(0.7133, 0.7666, 0.8974);
 const SHADOW_COLOUR: vec3<f32> = vec3<f32>(0.4919, 0.5165, 0.609);
 // normal_map_brightness: the light in the normal map's space, the brightest lift, and the
@@ -105,8 +104,14 @@ fn fog_amount(world: vec3<f32>) -> f32 {
     return min(pow(clamp((length(across) - 70.0) * 0.001, 0.0, 1.0), 0.7), 0.45);
 }
 
+// Skate 2's exposure and tone curve over a display colour, whose square is its light.
+fn toned(colour: vec3<f32>, gain: f32) -> vec3<f32> {
+    let display = max(colour, vec3<f32>(0.0));
+    return fog_bloom_tone(vec4<f32>(display * display * gain, 1.0), vec4<f32>(0.0, 0.0, 0.0, 1.0), globals.envattributes2.x).rgb;
+}
+
 fn finish(colour: vec3<f32>, world: vec3<f32>, alpha: f32) -> vec4<f32> {
-    return vec4<f32>(mix(colour, FOG_COLOUR, fog_amount(world)) * EXPOSURE, alpha);
+    return vec4<f32>(toned(mix(colour, FOG_COLOUR, fog_amount(world)), 1.0), alpha);
 }
 
 // 1 is lit; the shadow fades out from 25 to 35 m.
@@ -294,5 +299,5 @@ struct SkyIn {
 
 @fragment fn skyPS(input: SkyIn) -> @location(0) vec4<f32> {
     let glow = pow(max(dot(normalize(SUN), normalize(input.direction)), 0.0), 3.0) * 0.6 + 1.0;
-    return vec4<f32>(textureSample(i_diffuse, wrap_sampler, input.uv).rgb * glow * EXPOSURE, 1.0);
+    return vec4<f32>(toned(textureSample(i_diffuse, wrap_sampler, input.uv).rgb, glow), 1.0);
 }

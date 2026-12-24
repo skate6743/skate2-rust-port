@@ -19,7 +19,7 @@ use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
     io::{Read, Seek, SeekFrom},
     path::PathBuf,
-    sync::{Arc, Mutex, OnceLock, PoisonError, RwLock},
+    sync::{Arc, Mutex, OnceLock, PoisonError},
 };
 
 /// The world's stream name. Skate 2's own city is `BAM` too.
@@ -73,8 +73,6 @@ const ROADS: u32 = 0x00eb_0013;
 /// What the first word of these objects' registered ids is changed by, for ids of Skate 1's own:
 /// most of its painted squares and half its road records have the ids of San Vanelona's.
 const REGISTERED_ID: u32 = 0x5331_0000;
-/// The layer that names the colour cube a place is graded with.
-const COLOUR_LAYER: u32 = 19;
 /// What an instance list of trigger volumes begins with. The same volumes are in a [`TRIGGERS`]
 /// object beside it; as instances their boxes would stand solid in the city.
 const TRIGGER_INSTANCES: u32 = 0x46db_86e5;
@@ -307,74 +305,6 @@ pub struct Skate1Stream {
     index: OnceLock<Result<Index, String>>,
     /// Collection files last read in ranges, newest first.
     recent: Mutex<VecDeque<(String, Arc<Vec<u8>>)>>,
-    /// The colour layer of the arenas read so far, by arena.
-    colours: RwLock<HashMap<u64, Vec<ColourTile>>>,
-}
-
-/// A square of the colour layer: a quadtree whose leaves each name one of `keys`.
-#[derive(Debug, PartialEq)]
-struct ColourTile {
-    centre: [f32; 2],
-    half: [f32; 2],
-    /// Each node's children, by (-x, -z), (-x, +z), (+x, -z) and (+x, +z), then a leaf's key.
-    nodes: Vec<[u16; 5]>,
-    keys: Vec<u32>,
-}
-
-impl ColourTile {
-    const NO_CHILD: u16 = u16::MAX;
-
-    /// The colour layer's squares in an arena.
-    fn all(arena: &[u8]) -> Result<Vec<Self>, String> {
-        let objects = objects(arena)?;
-        let object = |number: u32| objects.get(number as usize).map(|&(_, bytes)| bytes).ok_or("a painted square without its tree");
-        let mut tiles = Vec::new();
-        for &(kind, record) in &objects {
-            if kind == PAINTED_TILE && word(record, 8)? == COLOUR_LAYER {
-                tiles.push(Self::read(object(word(record, 0)?)?, object(word(record, 4)?)?)?);
-            }
-        }
-        Ok(tiles)
-    }
-
-    fn read(tree: &[u8], table: &[u8]) -> Result<Self, String> {
-        let pair = |at: usize| Ok::<_, String>([f32::from_bits(word(tree, at)?), f32::from_bits(word(tree, at + 4)?)]);
-        let (nodes, first) = (word(tree, 32)? as usize, word(tree, 36)? as usize);
-        let node = |number: usize| {
-            let at = first + number * 10;
-            let bytes = tree.get(at..at + 10).ok_or("truncated")?;
-            Ok(std::array::from_fn(|field| u16::from_be_bytes([bytes[field * 2], bytes[field * 2 + 1]])))
-        };
-        let (keys, entries) = (word(table, 4)? as usize, word(table, 12)? as usize);
-        Ok(Self {
-            centre: pair(0)?,
-            half: pair(16)?,
-            nodes: (0..nodes).map(node).collect::<Result<_, String>>()?,
-            keys: (0..keys).map(|key| word(table, word(table, entries + key * 8)? as usize)).collect::<Result<_, _>>()?,
-        })
-    }
-
-    fn key_at(&self, point: [f32; 2]) -> Option<u32> {
-        let (mut centre, mut half) = (self.centre, self.half);
-        if (0..2).any(|axis| (point[axis] - centre[axis]).abs() > half[axis]) {
-            return None;
-        }
-        let mut node = self.nodes.first()?;
-        // A tree is no deeper than it has nodes.
-        for _ in 0..self.nodes.len() {
-            let upper = [0, 1].map(|axis| point[axis] > centre[axis]);
-            let child = node[usize::from(upper[0]) * 2 + usize::from(upper[1])];
-            if child == Self::NO_CHILD {
-                break;
-            }
-            for axis in 0..2 {
-                half[axis] /= 2.0;
-                centre[axis] += if upper[axis] { half[axis] } else { -half[axis] };
-            }
-            node = self.nodes.get(usize::from(child))?;
-        }
-        self.keys.get(usize::from(node[4])).copied()
-    }
 }
 
 const RECENT_FILES: usize = 4;
@@ -396,7 +326,7 @@ impl Skate1Stream {
         let descriptors = toc.assets.iter().map(|asset| (asset.id, asset.resources)).collect();
         let space = CollectionSpace::parse(&sources.space).map_err(|error| format!("BAM.xss: {error:?}"))?;
         let cells = collections(&sources.collections, &space)?;
-        Ok(Self { sources, descriptors, cells, index: OnceLock::new(), recent: Mutex::new(VecDeque::new()), colours: RwLock::new(HashMap::new()) })
+        Ok(Self { sources, descriptors, cells, index: OnceLock::new(), recent: Mutex::new(VecDeque::new()) })
     }
 
     /// Reads where everything is, which a first use would otherwise wait for.
@@ -406,13 +336,6 @@ impl Skate1Stream {
     /// The disc's read error, or a stream that is not as its tables describe it.
     pub fn prepare(&self) -> Result<(), String> {
         self.index().map(|_| ())
-    }
-
-    /// The region of the colour layer at (`x`, `z`), which names the colour cube the place is
-    /// graded with; `None` where the arenas read so far paint none.
-    #[must_use]
-    pub fn colour_region(&self, x: f32, z: f32) -> Option<u32> {
-        self.colours.read().unwrap_or_else(PoisonError::into_inner).values().flatten().find_map(|tile| tile.key_at([x, z]))
     }
 
     fn index(&self) -> Result<&Index, String> {
@@ -736,10 +659,6 @@ impl Skate1Stream {
         let expected: usize = asset.resources.iter().map(|resource| resource.size as usize).sum();
         if bytes.len() != expected {
             return Err(format!("asset {:016x} unpacks to {} bytes, its table says {expected}", asset.id, bytes.len()));
-        }
-        if asset.class == Class::Simulation && !self.colours.read().unwrap_or_else(PoisonError::into_inner).contains_key(&asset.id) {
-            let tiles = ColourTile::all(&bytes).map_err(|error| format!("asset {:016x}: {error}", asset.id))?;
-            self.colours.write().unwrap_or_else(PoisonError::into_inner).insert(asset.id, tiles);
         }
         Ok(bytes)
     }
@@ -1230,34 +1149,6 @@ mod tests {
         println!("{:?} arenas in the Sim, Pres and Tex files, {} refused; {} collision triangles, {} without area", &served[..3], failures.len(), served[3], served[4]);
         assert!(failures.is_empty(), "{failures:#?}");
         assert_eq!(served[5..], [231, 91, 1304], "the pedestrians' ground, the road records and the painted squares of who is where");
-        let painted: usize = stream.colours.read().expect("no worker failed").values().map(Vec::len).sum();
-        assert_eq!(painted, 344, "squares of the colour layer");
-        // Zen Plaza, the Library and the Parkade.
-        for (locator, region) in [("Z_Zen", 0x88), ("Z_Library", 0x8c), ("Z_Parkade", 0x8a)] {
-            let table = crate::location::LocationTable::parse(&stream.sources.locations).expect("BAM.loc");
-            let place = table.locations.iter().find(|location| location.name.eq_ignore_ascii_case(locator)).expect(locator).transform;
-            assert_eq!(stream.colour_region(place[12], place[14]), Some(region), "{locator}");
-        }
-    }
-
-    #[test]
-    fn a_colour_square_is_read_down_to_its_leaves() {
-        let words = |values: &[u32]| values.iter().flat_map(|value| value.to_be_bytes()).collect::<Vec<u8>>();
-        let mut tree = words(&[(-1088.0_f32).to_bits(), (-2240.0_f32).to_bits(), 0, 0, 64.0_f32.to_bits(), 64.0_f32.to_bits(), 0, 0, 5, 48, 0, 0]);
-        let leaf = |key| [u16::MAX, u16::MAX, u16::MAX, u16::MAX, key];
-        for node in [[1, 2, 3, 4, u16::MAX], leaf(0), leaf(1), leaf(0), leaf(u16::MAX)] {
-            tree.extend(node.iter().flat_map(|field: &u16| field.to_be_bytes()));
-        }
-        let table = words(&[2, 2, 0, 20, 36, 36, 1, 40, 1, 0x89, 0x88]);
-        // The table's entries start at 20, a key's place and a count each.
-        let tile = ColourTile::read(&tree, &table).expect("a square");
-        assert_eq!(tile.keys, [0x89, 0x88]);
-        assert_eq!(tile.key_at([-1100.0, -2250.0]), Some(0x89));
-        assert_eq!(tile.key_at([-1100.0, -2230.0]), Some(0x88));
-        assert_eq!(tile.key_at([-1080.0, -2250.0]), Some(0x89));
-        assert_eq!(tile.key_at([-1080.0, -2230.0]), None, "an unpainted leaf");
-        assert_eq!(tile.key_at([-1000.0, -2240.0]), None, "outside the square");
-        assert!(ColourTile::read(&tree[..60], &table).is_err());
     }
 
     #[test]

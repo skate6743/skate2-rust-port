@@ -105,6 +105,9 @@ const PLAY_NOW_RATE: Rate = Rate { per_second: 1.0, burst: 4.0 };
 /// How often a connection may ask for the lobby browser's listing: the game asks as the browser
 /// opens and on its refresh, at most once a second; past this the requests go unanswered.
 const LOBBY_LIST_RATE: Rate = Rate { per_second: 1.0, burst: 5.0 };
+/// How often a host may have its tournament do something: the game sends one command a click.
+/// Each sends the whole bracket to every member, up to forty, so past this they go undone.
+const TOURNAMENT_RATE: Rate = Rate { per_second: 5.0, burst: 30.0 };
 /// How often an address may try a lobby code (PC port addition): a few typing slips pass, while
 /// trying codes until one names a private game takes days.
 const JOIN_CODE_RATE: Rate = Rate { per_second: 0.2, burst: 5.0 };
@@ -226,13 +229,14 @@ struct Connection {
     endpoint: Endpoint,
     user: Option<User>,
     /// The replay frames ([`FRAME_RATE`]), facts ([`FACTS_RATE`]), reliable messages
-    /// ([`MESSAGE_RATE`]), matchmaking requests ([`PLAY_NOW_RATE`]) and lobby listings
-    /// ([`LOBBY_LIST_RATE`]) it may still send.
+    /// ([`MESSAGE_RATE`]), matchmaking requests ([`PLAY_NOW_RATE`]), lobby listings
+    /// ([`LOBBY_LIST_RATE`]) and tournament commands ([`TOURNAMENT_RATE`]) it may still send.
     frames: Bucket,
     facts: Bucket,
     messages: Bucket,
     play_now: Bucket,
     lobby_list: Bucket,
+    tournament_commands: Bucket,
     /// The custom items extension's state, for a connection whose connect asked for it and
     /// whose accept granted it (PC port addition); `None` for every other, a Skate 2 game's.
     items: Option<items::ItemConnection>,
@@ -756,6 +760,7 @@ impl ServerCore {
                 messages: Bucket::full(MESSAGE_RATE, now),
                 play_now: Bucket::full(PLAY_NOW_RATE, now),
                 lobby_list: Bucket::full(LOBBY_LIST_RATE, now),
+                tournament_commands: Bucket::full(TOURNAMENT_RATE, now),
                 items: grant.filter(|grant| grant.features & ce_items::FEATURE_ITEMS != 0).map(|_| items::ItemConnection::new(now)),
                 skate3: features.is_some(),
                 proposals: false,
@@ -938,7 +943,9 @@ impl ServerCore {
                 }
                 let Some(game) = self.game_of(id) else { return };
                 if let ClientMessage::Tournament(command) = message {
-                    self.tournament_command(id, game, command, now);
+                    if self.connections.get_mut(&id).is_some_and(|connection| connection.tournament_commands.take(TOURNAMENT_RATE, now)) {
+                        self.tournament_command(id, game, command, now);
+                    }
                 } else {
                     self.game_message(game, user_id, message, now);
                 }
