@@ -147,6 +147,25 @@ pub fn lines(name: &str, text: &str) -> Vec<String> {
     lines
 }
 
+/// Prints a member's chat line in the console window, a quiet launch's too. A console with text
+/// selected holds its writers, so a thread of its own writes, and a line that cannot be written is
+/// let go.
+pub fn print_to_console(name: &str, text: &str) {
+    use std::io::Write;
+    static CONSOLE: std::sync::OnceLock<std::sync::mpsc::Sender<String>> = std::sync::OnceLock::new();
+    let console = CONSOLE.get_or_init(|| {
+        let (sender, lines) = std::sync::mpsc::channel::<String>();
+        let writer = move || {
+            for line in lines {
+                let _ = writeln!(std::io::stdout(), "{line}");
+            }
+        };
+        let _ = std::thread::Builder::new().name("chat console".to_owned()).spawn(writer);
+        sender
+    });
+    let _ = console.send(format!("[{name}]: {text}"));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

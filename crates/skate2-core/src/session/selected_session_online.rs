@@ -781,8 +781,8 @@ impl<T, C> SelectedLiveSession<T, C> {
         }
     }
 
-    /// A member's chat line from the server, into the event log as `[name]: line`; with Show
-    /// Lobby Chat off, nowhere.
+    /// A member's chat line from the server, into the event log and the console window as
+    /// `[name]: line`; with Show Lobby Chat off, nowhere.
     fn online_chat(&mut self, user_id: u64, text: &str) {
         if !self.options_menu.show_lobby_chat() {
             return;
@@ -792,6 +792,7 @@ impl<T, C> SelectedLiveSession<T, C> {
         if !valid_chat(text) {
             return;
         }
+        crate::online::chat::print_to_console(&player.name, text);
         for line in crate::online::chat::lines(&player.name, text) {
             self.online.event_log.add(EventText::chat(line));
         }

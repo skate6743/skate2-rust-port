@@ -798,8 +798,9 @@ T opens the cheat code prompt's popup as "Lobby Chat": up to 200 characters, pri
 one of the accented letters both Skate 2's and Skate 3's fonts draw (`protocol::CHAT_LETTERS`:
 ä, ö, ü, ß, é, ñ, ç and the like; not å, which neither game's chat font has), sent as UTF-8.
 Enter sends, Esc cancels. Every member's top-left event log shows the line as `[name]: line` in
-its own font, broken at spaces into lines of at most 50 characters. The server is what keeps it
-to the lobby:
+its own font, broken at spaces into lines of at most 50 characters, and the game's console
+window prints it whole, from a thread of its own: a console with text selected holds whoever
+writes to it. The server is what keeps it to the lobby:
 
 - A line goes to the game the server itself put the sender in (`game_of` of the connection),
   never one the message names, so no player can reach another game's chat.
@@ -813,7 +814,8 @@ to the lobby:
   and logs it; the name shown is the server's, never the sender's.
 - Settings' Online Settings page (PC port addition, in the front end and in game) has Show Lobby
   Chat, saved as `show_lobby_chat` in `online-config.json` and on by default. Off, T opens no
-  prompt and members' lines stay out of the event log; the change applies as the row turns.
+  prompt and members' lines stay out of the event log and the console window; the change applies
+  as the row turns.
 - `SKATE2_DIAGNOSTIC_ONLINE_CHAT=<line>` sends a line once the chat is enabled.
 
 ## What follows the original
