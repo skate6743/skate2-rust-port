@@ -4,6 +4,7 @@ use crate::{
     collision_line_collection::CollisionLineInput,
     collision_line_numeric::HostCollisionLineNumeric,
     living_world_mesh_store::MeshCell,
+    pedestrian_ground_skate1::{self, Ground},
     reckoning_numeric::{HostReckoningNumeric, try_length},
     simulation_assembly_backend::constraint_session::world_line_query::{
         SimulationWorldLineQueries, group::WorldLineGroup,
@@ -64,6 +65,8 @@ pub(crate) struct GroundDmoRequest {
     pub(crate) hit_distance: f32,
     pub(crate) surface_id: u32,
     pub(crate) hit_owner: Option<SimulationDmoAssemblyHandle>,
+    /// The hit is Skate 1's own ground test's, not this line's.
+    found: bool,
 }
 impl GroundDmoRequest {
     fn new(id: u32, test: GroundDmoTest, start: [f32; 4], end: [f32; 4],
@@ -76,7 +79,15 @@ impl GroundDmoRequest {
         };
         Ok(Self { pedestrian_id: id, test, start, end, fatness, submitted: false,
             hit_position: end, hit_normal: [0., 1., 0., 0.], hit_distance: distance,
-            surface_id: 0, hit_owner: None })
+            surface_id: 0, hit_owner: None, found: false })
+    }
+    /// Skate 1's ground; without one the pedestrian stays at its height.
+    fn stand_on(&mut self, ground: Option<Ground>, position: [f32; 4]) {
+        self.found = true;
+        (self.hit_position, self.hit_normal, self.surface_id, self.hit_owner) = match ground {
+            Some(ground) => (ground.position, ground.normal, ground.surface_id, ground.owner),
+            None => (position, [0., 1., 0., 0.], 0, None),
+        };
     }
     /// ReceiveGroundDMOLineTestBatch82e72e74..eb4: Vector3 epsilon compare.
     pub(crate) fn taze_obstructed(&self) -> bool {
@@ -187,6 +198,9 @@ impl PedestrianGroundDmoBatches {
             }, ground, dmos, numeric)?;
             request.submitted = accepted;
             buffer.accepting = accepted;
+            if accepted && matches!(request.test, GroundDmoTest::Positioning) && pedestrian_ground_skate1::in_its_city() {
+                request.stand_on(pedestrian_ground_skate1::find(facts, queries, ground, dmos)?, facts.core_position);
+            }
         }
         Ok(buffer.accepting)
     }
@@ -204,6 +218,7 @@ impl PedestrianGroundDmoBatches {
         let receive = &mut self.buffers[1 - self.send];
         receive.group.sync(queries).map_err(|e| format!("pedestrian default sync: {e:?}"))?;
         for (index, request) in receive.requests.iter_mut().enumerate() {
+            if request.found { continue; }
             if let Some(hit) = receive.group.result(queries, index as u32)
                 .map_err(|e| format!("pedestrian default result: {e:?}"))? {
                 request.hit_position = hit.position.known_lanes().ok_or("pedestrian default hit position unknown")?;

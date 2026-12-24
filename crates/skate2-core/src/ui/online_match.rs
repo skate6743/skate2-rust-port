@@ -23,13 +23,14 @@ pub const MATCH_TYPES: [&str; 2] = ["ID_CUSTOM_UNRANKED_MATCH_JOIN", "ID_CUSTOM_
 pub const FREESKATE_TYPES: [&str; 2] = ["ID_UNRANKEDFREESKATE_TYPE_JOIN", "ID_UNRANKEDFREESKATE_TYPE_CREATE"];
 /// `mDefaultImage`: the location image of "any location".
 pub const ANY_LOCATION_IMAGE: &str = "fe\\source\\images\\locations\\any_location";
-/// PC port: with Skate 3 data linked (`crate::skate3`), the first row picks the maps the screen
-/// lists (literal text, `#`): Skate 2's, Skate 3's districts', or the maps Skate 3's downloadable
-/// content adds. A pool without games of the screen's is left out.
+/// PC port: with Skate 3 or Skate 1 data linked (`crate::skate3`, `crate::skate1`), the first row
+/// picks the maps the screen lists (literal text, `#`): Skate 2's, Skate 3's districts', the maps
+/// Skate 3's downloadable content adds, or Skate 1's city's. A pool without games of the screen's is left out.
 pub const MAP_POOL_TITLE: &str = "#Map Pool";
 pub const SKATE2_POOL: &str = "#Skate 2";
 pub const SKATE3_POOL: &str = "#Skate 3";
 pub const SKATE3_DLC_POOL: &str = "#Skate 3 DLC";
+pub const SKATE1_POOL: &str = "#Skate 1";
 
 /// What the screen's A asks for.
 #[derive(Clone, Debug, PartialEq, Eq)]

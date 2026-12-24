@@ -301,6 +301,16 @@ impl LocatorKdTree {
         })
     }
 
+    /// PC port: gives the store `blocks` nodes, the ones it has kept.
+    pub(crate) fn grow(&mut self, blocks: usize) {
+        let held = self.nodes.len();
+        if blocks > held {
+            self.nodes.resize(blocks, None);
+            let added = (held..blocks).rev().map(|index| u16::try_from(index).expect("KD blocks index within u16"));
+            self.free.splice(0..0, added);
+        }
+    }
+
     /// `ClearSpatialLookups` 0x82d36770: `MemStore::Reset` then a null root.
     pub(crate) fn reset(&mut self) {
         let blocks = self.nodes.len();

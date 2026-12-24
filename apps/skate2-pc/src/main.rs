@@ -226,6 +226,7 @@ mod game_root;
 mod game_update;
 mod dlc_link;
 mod skate3_link;
+mod skate1_link;
 mod song_picker;
 mod clipboard;
 mod input_fuzz;
@@ -3595,6 +3596,15 @@ fn inventory_material_attribute_bindings(
     Ok(())
 }
 
+/// Names the materials of a linked Skate 1 disc's collection by Skate 1's material class.
+fn name_skate1_materials(arenas: &mut [skate2_core::presentation::PresentationArena]) {
+    for effect in arenas.iter_mut().flat_map(|arena| &mut arena.materials).filter_map(|material| material.effect.as_mut()) {
+        if effect.attribute_class_id != Some(skate2_core::skate1::materials::class_id()) {
+            *effect = PresentationMaterialEffect::from_skate1_name(&effect.serialized_name);
+        }
+    }
+}
+
 fn bind_runtime_material_attributes(
     mounts: &MountSet,
     scene: &mut PresentationScene,
@@ -3612,6 +3622,11 @@ fn bind_runtime_material_attributes(
     let content = if skate2_core::dlc::vaults(mounts).is_empty() { None } else { Some(vault_database(mounts)?) };
     // PC port: a linked Skate 3 district's world materials are collections of Skate 3's database.
     let skate3 = skate2_core::skate3::linked();
+    // And a linked Skate 1 disc's, of Skate 1's.
+    for collection in scene.resident_collections_mut().filter(|collection| skate2_core::skate1::is_collection(&collection.name)) {
+        name_skate1_materials(&mut collection.arenas);
+    }
+    let skate1 = skate2_core::skate1::linked();
     for effect in scene
         .resident_collections_mut()
         .flat_map(|collection| &mut collection.arenas)
@@ -3625,6 +3640,7 @@ fn bind_runtime_material_attributes(
                 known.contains(&key)
                     || content.as_ref().is_some_and(|db| db.has_collection(key.0, key.1))
                     || skate3.as_ref().is_some_and(|data| data.db.has_collection(key.0, key.1))
+                    || key.0 == skate2_core::skate1::materials::class_id() && skate1.as_ref().is_some_and(|data| data.material(key.1).is_some())
             })
         {
             let serialized_name = std::mem::take(&mut effect.serialized_name);
@@ -3806,6 +3822,12 @@ pub(crate) fn vault_database(mounts: &MountSet) -> Result<std::sync::Arc<skate2_
 /// ("default" for a null pointer, as `CreateEffectListFromMaterialKey` leaves it) and the
 /// `DrawOrder` reference's `GUID`.
 fn resolve_vault_material(mounts: &MountSet, class: u64, collection: u64) -> Result<PresentationMaterialBinding, Box<dyn std::error::Error>> {
+    // PC port: a linked Skate 1 disc's.
+    if class == skate2_core::skate1::materials::class_id() {
+        let data = skate2_core::skate1::linked().ok_or("skate 1 data unlinked")?;
+        let material = data.material(collection).ok_or("skate 1 data has no default material")?;
+        return Ok(PresentationMaterialBinding { manifest_name: material.manifest.clone(), draw_order: material.draw_order });
+    }
     let content = vault_database(mounts)?;
     // PC port: else a linked Skate 3 district's, in Skate 3's database.
     let skate3 = skate2_core::skate3::linked();
@@ -12901,6 +12923,10 @@ pub(crate) fn sync_loose_world(
         .collect();
     let Some(index) = scene.loose.iter().position(|collection| worlds.contains(&collection.id)) else { return false };
     let loaded = match district {
+        Some(spec) if skate2_core::skate1::is_world(spec.stream) => match skate2_core::skate1::linked() {
+            Some(data) => load_loose_world_collection(&data.mounts, mounts, paths),
+            None => Err("skate 1 data unlinked".into()),
+        },
         Some(_) => match skate2_core::skate3::linked() {
             Some(data) => load_loose_world_collection(&data.mounts, mounts, paths),
             None => Err("skate 3 data unlinked".into()),
@@ -12927,15 +12953,22 @@ fn load_loose_world_collection(
     paths: &[&str],
 ) -> Result<PresentationCollection, Box<dyn std::error::Error>> {
     let mounts = bind;
+    let skate1 = paths == skate2_core::skate1::SPEC.loose;
     let mut arenas = Vec::with_capacity(paths.len());
     for &path in paths {
         let bytes = read.read_path(path)?;
-        let resources = Rw4Arena::split_file_resources(&bytes)?;
+        let mut resources = Rw4Arena::split_file_resources(&bytes)?;
+        if skate1 {
+            skate2_formats::skate1_stream::translate_loose(&mut resources[0]).map_err(|error| format!("{path}: {error}"))?;
+        }
         let arena = Rw4Arena::parse(&resources)?;
         arenas.push(
             own_presentation_arena(&arena, &resources)
                 .map_err(|error| format!("{path}: {error}"))?,
         );
+    }
+    if skate1 {
+        name_skate1_materials(&mut arenas);
     }
     let keys = arenas
         .iter()
@@ -12949,7 +12982,7 @@ fn load_loose_world_collection(
         navigation: Vec::new(),
         // Host cache identity only; distinct from every stream collection GUID.
         id: loose_world_id(paths),
-        name: "OneOffLoadTexture loose assets".to_owned(),
+        name: if skate1 { skate2_core::skate1::LOOSE_COLLECTION.to_owned() } else { "OneOffLoadTexture loose assets".to_owned() },
         position: [0.0; 3],
         distance_xz: 0.0,
         arenas,

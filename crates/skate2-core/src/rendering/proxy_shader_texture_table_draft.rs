@@ -29,14 +29,31 @@ pub enum ShaderTextureRemoveTransition {
     Freed,
 }
 
+/// Whose a texture's ID is. Which game a texture is comes from where it was loaded: its ID says
+/// nothing of it.
+#[derive(Clone, Copy, Debug, Default, Eq, Ord, PartialEq, PartialOrd)]
+pub enum TextureIds {
+    #[default]
+    Skate2,
+    /// PC port: a linked Skate 3 data folder's.
+    Skate3,
+    /// PC port: a linked Skate 1 disc's.
+    Skate1,
+}
+
 /// The low-resolution bit of a texture ID: bit 0, as Skate 2's `FindTexture` clears it. PC port: a
 /// linked Skate 3 data folder's textures spend bit 0 on their IDs and mark the low-resolution
 /// texture with bit 62 instead (Skate 3's `TextureMan` slot lookup `sub_8280AC58` keys by the ID
 /// with it clear, its arena registration 0x8279ee58 tests it), so two neighbouring textures stay
-/// distinct. Which game a texture is comes from where it was loaded: its IDs say nothing of it.
+/// distinct. A linked Skate 1 disc's spend every bit: its low-detail textures have names of their
+/// own.
 #[must_use]
-pub const fn low_resolution_bit(skate3: bool) -> u64 {
-    if skate3 { 1 << 62 } else { 1 }
+pub const fn low_resolution_bit(ids: TextureIds) -> u64 {
+    match ids {
+        TextureIds::Skate2 => 1,
+        TextureIds::Skate3 => 1 << 62,
+        TextureIds::Skate1 => 0,
+    }
 }
 
 /// Table keys use the full 64-bit TOC texture ID with only its low-resolution bit clear (PC port:
@@ -48,7 +65,7 @@ pub const fn low_resolution_bit(skate3: bool) -> u64 {
 pub struct ShaderTextureTable<T> {
     slots: Vec<Option<ShaderTextureSlot<T>>>,
     free_indices: Vec<usize>,
-    by_normalized_id: BTreeMap<(bool, u64), usize>,
+    by_normalized_id: BTreeMap<(TextureIds, u64), usize>,
     null_texture: Option<T>,
 }
 
@@ -70,13 +87,13 @@ impl<T: Copy + Eq> ShaderTextureTable<T> {
 
     /// Source `FindTexture82e1a090`: `clrrdi` clears bit 0 of the full ID.
     pub fn find(&self, texture_asset_id: u64) -> Option<(usize, ShaderTextureSlot<T>)> {
-        self.find_from(texture_asset_id, false)
+        self.find_from(texture_asset_id, TextureIds::Skate2)
     }
 
-    /// [`Self::find`] among one game's textures (PC port: a linked Skate 3 data folder's clear
-    /// their own low-resolution bit, [`low_resolution_bit`]).
-    pub fn find_from(&self, texture_asset_id: u64, skate3: bool) -> Option<(usize, ShaderTextureSlot<T>)> {
-        let index = *self.by_normalized_id.get(&(skate3, texture_asset_id & !low_resolution_bit(skate3)))?;
+    /// [`Self::find`] among one game's textures (PC port: each clears its own low-resolution bit,
+    /// [`low_resolution_bit`]).
+    pub fn find_from(&self, texture_asset_id: u64, ids: TextureIds) -> Option<(usize, ShaderTextureSlot<T>)> {
+        let index = *self.by_normalized_id.get(&(ids, texture_asset_id & !low_resolution_bit(ids)))?;
         Some((
             index,
             self.slots[index].expect("mapped texture slot exists"),
@@ -90,7 +107,7 @@ impl<T: Copy + Eq> ShaderTextureTable<T> {
         texture_asset_id: u64,
         texture: T,
     ) -> Result<usize, ShaderTextureAddError> {
-        self.add_texture_from(texture_asset_id, texture, false)
+        self.add_texture_from(texture_asset_id, texture, TextureIds::Skate2)
     }
 
     /// [`Self::add_texture`] for one game's texture.
@@ -98,10 +115,10 @@ impl<T: Copy + Eq> ShaderTextureTable<T> {
         &mut self,
         texture_asset_id: u64,
         texture: T,
-        skate3: bool,
+        ids: TextureIds,
     ) -> Result<usize, ShaderTextureAddError> {
-        let low_resolution = low_resolution_bit(skate3);
-        let key = (skate3, texture_asset_id & !low_resolution);
+        let low_resolution = low_resolution_bit(ids);
+        let key = (ids, texture_asset_id & !low_resolution);
         if let Some(&index) = self.by_normalized_id.get(&key) {
             let slot = self.slots[index]
                 .as_mut()
@@ -139,7 +156,7 @@ impl<T: Copy + Eq> ShaderTextureTable<T> {
         texture_asset_id: u64,
         texture: T,
     ) -> ShaderTextureRemoveTransition {
-        let key = (false, texture_asset_id & !low_resolution_bit(false));
+        let key = (TextureIds::Skate2, texture_asset_id & !low_resolution_bit(TextureIds::Skate2));
         let Some(&index) = self.by_normalized_id.get(&key) else {
             return ShaderTextureRemoveTransition::Missing;
         };

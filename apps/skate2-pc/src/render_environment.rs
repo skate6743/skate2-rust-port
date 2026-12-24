@@ -902,6 +902,20 @@ impl EnvironmentLighting {
         Ok(Some(environment))
     }
 
+    /// PC port, Skate 1's linked city (`skate2_core::skate1`), which has no `render_locations`
+    /// collection. San Vanelona's painted regions, light probes and shadow map are at other places
+    /// of the same coordinates, so none is used.
+    pub(crate) fn with_skate1_city(&self, data: &skate2_core::skate1::Skate1Data) -> RenderResult<Self> {
+        let mut environment = self.clone();
+        environment.use_worldpainter = false;
+        environment.painted_postfx = false;
+        environment.sun_direction_map_requested = false;
+        environment.use_world_sh_probes = false;
+        environment.world_shadow.enabled = false;
+        environment.postfx = std::sync::Arc::new(self.postfx.with_skate1_collections(&data.mounts)?);
+        Ok(environment)
+    }
+
     /// PC port, a linked Skate 3 district (`skate2_core::skate3`): its `render_locations`
     /// collection in Skate 3's database (`db`, files in `mounts`), which lights it as Skate 3
     /// does: the sun vector, default SH probe, probe and shadow flags, `g_envattributes`, and the

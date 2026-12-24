@@ -165,8 +165,8 @@ impl MeshStore {
         let data = Arc::new(NavMeshAsset::new(asset).map_err(MeshStoreError::Nav)?);
         let mut neighbours = [Some(asset_id), None, None, None, None];
         if let Some(tile) = data.nav_power() {
-            // PC port: a Skate 3 tile's neighbours are the loaded tiles beside it on Skate 3's
-            // grid, its border edges linked to theirs (`living_world_nav_power`).
+            // PC port: a linked game's tile's neighbours are the loaded tiles beside it on that
+            // game's grid, its border edges linked to theirs (`living_world_nav_power`).
             for (&id, neighbour) in &mut fields.tile_map {
                 let Some(other) = neighbour.data.nav_power() else { continue };
                 let Some(i) = tile.slot_of(other) else { continue };
@@ -219,7 +219,7 @@ impl MeshStore {
             }
         }
         // `MeshMan::RemoveNavMeshData` (`0x82ce6ac0`) has the PedestrianMan release the tile
-        // (`ReleaseNavMeshTile`) before removing it. PC port: a Sim arena's removal (Skate 3's
+        // (`ReleaseNavMeshTile`) before removing it. PC port: a Sim arena's removal (a linked game's
         // tiles) cannot reach the pedestrians, so the tile's data stays alive until LivingWorld's
         // next frame releases it from them, before any pedestrian reads a path.
         if let Some(tile) = fields.tile_map.remove(&asset_id) {
@@ -260,9 +260,9 @@ impl MeshStore {
         // GetPosTileAssetId iterates sorted IDs and returns the first XZ match.
         // Do not search subsequent overlapping tiles if that tile has no cell.
         for tile in fields.tile_map.values() {
-            // PC port: a Skate 3 tile still loaded as its district is left never stands in for
-            // Skate 2's navigation at the same coordinates.
-            if tile.data.nav_power().is_some() && !crate::skate3::district_active() {
+            // PC port: a linked game's tile still loaded as its city is left never stands in for
+            // another city's navigation at the same coordinates.
+            if tile.data.nav_power().is_some_and(|tile| !tile.in_world()) {
                 continue;
             }
             if !tile

@@ -1,3 +1,4 @@
 Added Challenge Proposals into online lobbies
+Added Skate 1 data linking for getting Skate 1 map and online challenges
 More Skate 3 Physics parity fixes
 Fixed Skate 3 revert maps being manual maps, they are now cross compatible with Skate 3 Community Edition

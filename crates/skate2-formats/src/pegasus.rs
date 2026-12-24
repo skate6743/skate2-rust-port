@@ -1041,13 +1041,19 @@ impl CollisionModelData {
         let meshes = if mesh_count == u32::MAX {
             CollisionModelMeshes::Assembly(ObjectId(mesh_word))
         } else {
-            let table = counted_range(bytes, as_usize(mesh_word)?, mesh_count, C_MODEL_MESH_SIZE)?;
+            // A Skate 1 model's one mesh names no bone: its object ends at the mesh reference.
+            let unnamed = mesh_count == 1 && as_usize(mesh_word)?.checked_add(4) == Some(bytes.len());
+            let table = if unnamed {
+                &bytes[bytes.len() - 4..]
+            } else {
+                counted_range(bytes, as_usize(mesh_word)?, mesh_count, C_MODEL_MESH_SIZE)?
+            };
             let mut meshes = Vec::with_capacity(as_usize(mesh_count)?);
             for index in 0..as_usize(mesh_count)? {
                 let offset = index * C_MODEL_MESH_SIZE;
                 meshes.push(CollisionModelMesh {
                     mesh: ObjectId(be_u32(table, offset)?),
-                    bone_name: be_u32(table, offset + 4)?,
+                    bone_name: if unnamed { 0 } else { be_u32(table, offset + 4)? },
                 });
             }
             CollisionModelMeshes::Meshes(meshes)

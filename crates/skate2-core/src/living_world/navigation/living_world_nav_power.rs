@@ -15,6 +15,8 @@
 //! neighbouring tiles' graphs at their border edges (`0x82935460`), which stop about 0.14 m short
 //! of their 100 m tile's side; here those edges' points move onto the side and the MeshStore links
 //! each to the neighbouring tile's border edge it overlaps most.
+//!
+//! Skate 1's mesh becomes the same kind of tile (`skate1`).
 
 use super::{Cell, NavAssetError, point_in_triangle_xz};
 use crate::world_painter_layer_asset::{LayerAssetError, word};
@@ -23,8 +25,25 @@ use std::{
     sync::atomic::{AtomicU32, Ordering},
 };
 
-/// Skate 3's Sim tiles: `cSim_<x>_<z>_high`, 100 m square.
-const TILE: f32 = 100.0;
+#[path = "living_world_nav_skate1.rs"]
+pub(crate) mod skate1;
+
+/// The linked game a tile is of. Their cities share coordinates.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LinkedWorld {
+    Skate3,
+    Skate1,
+}
+impl LinkedWorld {
+    /// A tile's side: Skate 3's Sim tiles are `cSim_<x>_<z>_high`, 100 m square.
+    const fn tile(self) -> f32 {
+        match self {
+            Self::Skate3 => 100.0,
+            Self::Skate1 => 128.0,
+        }
+    }
+}
+
 /// How far from its tile's side a border edge's points lie.
 const SIDE_TOLERANCE: f32 = 0.5;
 /// `(flags1 & 0xe000) == 0x2000`: an edge NavPower stitches to a neighbouring graph.
@@ -43,6 +62,7 @@ pub(crate) struct NavPowerTile {
     borders: Vec<Border>,
     min: [f32; 3],
     max: [f32; 3],
+    world: LinkedWorld,
     tile: Option<[i32; 2]>,
     grid: Grid,
 }
@@ -78,7 +98,14 @@ impl NavPowerTile {
         for index in 0..count {
             builder.image(bytes, word(bytes, images + index * 4)? as usize)?;
         }
-        Ok(builder.finish())
+        Ok(builder.finish(LinkedWorld::Skate3))
+    }
+    /// Whether the world loaded in San Vanelona's place is the tile's.
+    pub(crate) fn in_world(&self) -> bool {
+        match self.world {
+            LinkedWorld::Skate3 => crate::skate3::skate3_district_active(),
+            LinkedWorld::Skate1 => crate::skate3::district_active() && crate::skate1::active(),
+        }
     }
     pub(crate) fn cell(&self, id: u32) -> Result<Cell, NavAssetError> {
         let cell = self.tile_cell(id)?;
@@ -121,7 +148,8 @@ impl NavPowerTile {
         p[0] >= self.min[0] && self.max[0] >= p[0] && p[2] >= self.min[2] && self.max[2] >= p[2]
     }
     /// Skate 2's `GetMeshCell` choice over the cells of the point's square: of those whose
-    /// triangle holds the point, the one whose centroid is nearest it in height.
+    /// triangle holds the point, the one whose centroid is nearest it in height. Skate 1's
+    /// `MeshStore::GetMeshCell` 0x82BE1A78 takes a cell at any height.
     pub(crate) fn get_cell(&self, p: [f32; 3], y_tolerance: f32) -> Option<Cell> {
         if !self.contains_xz(p) {
             return None;
@@ -140,10 +168,13 @@ impl NavPowerTile {
                 distance = delta;
             }
         }
-        if distance < y_tolerance { best } else { None }
+        if self.world == LinkedWorld::Skate1 || distance < y_tolerance { best } else { None }
     }
     /// The MeshStore's neighbour slot of the other tile, when it is beside this one.
     pub(crate) fn slot_of(&self, other: &Self) -> Option<usize> {
+        if self.world != other.world {
+            return None;
+        }
         let ([x, z], [other_x, other_z]) = (self.tile?, other.tile?);
         Some(match (other_x - x, other_z - z) {
             (-1, 0) => 1,
@@ -352,9 +383,10 @@ impl Builder {
             id
         })
     }
-    fn finish(mut self) -> NavPowerTile {
+    fn finish(mut self, world: LinkedWorld) -> NavPowerTile {
+        let size = world.tile();
         #[expect(clippy::cast_possible_truncation, reason = "tile coordinates")]
-        let tile = self.bounds.map(|(min, max)| [0, 2].map(|axis| ((min[axis] + max[axis]) * 0.5 / TILE).floor() as i32));
+        let tile = self.bounds.map(|(min, max)| [0, 2].map(|axis| ((min[axis] + max[axis]) * 0.5 / size).floor() as i32));
         let mut borders = Vec::new();
         if let Some(tile) = tile {
             for &(edge, [a, b]) in &self.border_edges {
@@ -363,7 +395,7 @@ impl Builder {
                 for (axis_index, axis) in [0, 2].into_iter().enumerate() {
                     for high in [false, true] {
                         #[expect(clippy::cast_precision_loss, reason = "tile coordinates")]
-                        let line = (tile[axis_index] + i32::from(high)) as f32 * TILE;
+                        let line = (tile[axis_index] + i32::from(high)) as f32 * size;
                         let far = (self.points[a as usize][axis] - line).abs().max((self.points[b as usize][axis] - line).abs());
                         if far <= nearest {
                             nearest = far;
@@ -399,7 +431,7 @@ impl Builder {
             }
         }
         let grid = Grid::build(&points, &cells, min, max);
-        NavPowerTile { points, cells, edges, across: self.across.into_iter().map(AtomicU32::new).collect(), borders, min, max, tile, grid }
+        NavPowerTile { points, cells, edges, across: self.across.into_iter().map(AtomicU32::new).collect(), borders, min, max, world, tile, grid }
     }
 }
 

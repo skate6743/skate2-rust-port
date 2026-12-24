@@ -94,19 +94,32 @@ impl LocationManager {
     /// directory's order: the game's archives', then the downloadable content's
     /// (`StateDLCFlow::LoadGlobalLocators` loads them again after a content refresh).
     pub(crate) fn with_global_locations(mounts: &MountSet) -> Result<Self, String> {
-        Self::with_global_locations_over(mounts, None)
+        Self::with_global_locations_over(mounts, None, &[])
     }
 
     /// [`Self::with_global_locations`], then `more`'s global locators after the game's (PC port: a
-    /// linked Skate 3 data folder's, for a Skate 3 online game, `crate::skate3`); a name both
-    /// hold finds the game's.
-    pub(crate) fn with_global_locations_over(mounts: &MountSet, more: Option<&MountSet>) -> Result<Self, String> {
+    /// linked Skate 3 data folder's, for a Skate 3 online game, `crate::skate3`), then `compiled`'s
+    /// locations (a linked Skate 1 disc's, for a Skate 1 one, `crate::skate1`); a name the game
+    /// holds as well finds the game's.
+    pub(crate) fn with_global_locations_over(mounts: &MountSet, more: Option<&MountSet>, compiled: &[Arc<Vec<LocationDescData>>]) -> Result<Self, String> {
         let mut global = Vec::new();
         Self::collect_global_locations(mounts, &mut global)?;
         if let Some(more) = more {
             Self::collect_global_locations(more, &mut global)?;
         }
+        for data in compiled.iter().flat_map(|cell| cell.iter()) {
+            push_locations(data, &mut global);
+        }
         Ok(Self::with_global(global))
+    }
+
+    /// The locations of `compiled` alone.
+    pub(crate) fn with_compiled_locations(compiled: &[Arc<Vec<LocationDescData>>]) -> Self {
+        let mut global = Vec::new();
+        for data in compiled.iter().flat_map(|cell| cell.iter()) {
+            push_locations(data, &mut global);
+        }
+        Self::with_global(global)
     }
 
     fn collect_global_locations(mounts: &MountSet, global: &mut Vec<Location>) -> Result<(), String> {

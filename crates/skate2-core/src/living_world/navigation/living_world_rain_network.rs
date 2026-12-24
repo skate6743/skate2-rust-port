@@ -85,6 +85,11 @@ pub(crate) struct SuperRoad {
     pub(crate) parking_vehicles: Vec<u32>,
     pub(crate) parking_positions: Vec<f32>,
 }
+/// `RAINMemory.Init` 0x826f3820: the size and count of the intersection, road, super road and
+/// spatial item stores' members, then the nodes of the intersection and road trees.
+const STORES: [(u32, u32); 4] = [(0xbf0, 72), (0xe0, 144), (0x98, 144), (8, 3168)];
+const INTERSECTION_NODES: usize = 288;
+const ROAD_NODES: usize = 2880;
 impl RainMemStoreConstructor {
     fn initialize(&mut self, size: u32, count: u32) -> Result<(), RainNetworkError> {
         if self.free_list.is_some() {
@@ -104,6 +109,30 @@ impl RainMemStoreConstructor {
         self.free_list = Some(free.into_boxed_slice());
         self.managed_memory = Some(memory.into_boxed_slice());
         self.free_list_index = Some(count as i32 - 1);
+        Ok(())
+    }
+    /// PC port: gives an initialized store `count` members, the ones it has kept.
+    pub(super) fn grow(&mut self, count: u32) -> Result<(), RainNetworkError> {
+        let held = self.maximum_members;
+        let (Some(free), Some(index)) = (self.free_list.as_ref(), self.free_list_index) else { return Ok(()) };
+        if count <= held {
+            return Ok(());
+        }
+        let left = usize::try_from(index + 1).map_err(|_| RainNetworkError::NotInitialized)?;
+        let mut grown = Vec::new();
+        grown.try_reserve_exact(count as usize).map_err(|_| RainNetworkError::Allocation)?;
+        grown.extend((held..count).rev());
+        grown.extend_from_slice(&free[..left]);
+        let index = i32::try_from(grown.len()).map_err(|_| RainNetworkError::Allocation)? - 1;
+        grown.resize(count as usize, 0xdead_beef);
+        let size = self.maximum_member_size as usize * count as usize;
+        let mut memory = self.managed_memory.take().map(<[_]>::into_vec).unwrap_or_default();
+        memory.try_reserve_exact(size - memory.len()).map_err(|_| RainNetworkError::Allocation)?;
+        memory.resize_with(size, MaybeUninit::uninit);
+        self.managed_memory = Some(memory.into_boxed_slice());
+        self.free_list = Some(grown.into_boxed_slice());
+        self.free_list_index = Some(index);
+        self.maximum_members = count;
         Ok(())
     }
     pub(crate) fn request(&mut self) -> Result<Option<u32>, RainNetworkError> {
@@ -225,22 +254,36 @@ impl Intersection {
 impl RainMan {
     /// RAINMemory.Init826f3820 and RAIN.Init8271330c/24 storage subsequence.
     pub(crate) fn initialize_storage(&mut self) -> Result<(), RainNetworkError> {
-        for (memory, (size, count)) in
-            self.memory
-                .iter_mut()
-                .zip([(0xbf0, 72), (0xe0, 144), (0x98, 144), (8, 3168)])
-        {
+        for (memory, (size, count)) in self.memory.iter_mut().zip(STORES) {
             memory.initialize(size, count)?;
         }
         use crate::living_world_grind_services::dmo_locators::LocatorKdTree;
         self.intersection_points =
-            Some(LocatorKdTree::try_with_blocks(288).ok_or(RainNetworkError::Allocation)?);
+            Some(LocatorKdTree::try_with_blocks(INTERSECTION_NODES).ok_or(RainNetworkError::Allocation)?);
         self.road_points =
-            Some(LocatorKdTree::try_with_blocks(2880).ok_or(RainNetworkError::Allocation)?);
+            Some(LocatorKdTree::try_with_blocks(ROAD_NODES).ok_or(RainNetworkError::Allocation)?);
         self.spatial_items
-            .try_reserve_exact(3168)
+            .try_reserve_exact(STORES[3].1 as usize)
             .map_err(|_| RainNetworkError::Allocation)?;
-        self.spatial_items.resize(3168, None);
+        self.spatial_items.resize(STORES[3].1 as usize, None);
+        Ok(())
+    }
+    /// PC port: a linked city's roads come in while the last tiles' are still held, which together
+    /// are more than Skate 2 sized its stores for (Skate 1's Financial district: 169 roads in the
+    /// tiles either side of a border). A road a full store refuses would stay missing.
+    fn make_room(&mut self) -> Result<(), RainNetworkError> {
+        let capacity = |native: u32| crate::skate3::stream_capacity(native as usize);
+        for (memory, (_, count)) in self.memory.iter_mut().zip(STORES) {
+            memory.grow(u32::try_from(capacity(count)).map_err(|_| RainNetworkError::Allocation)?)?;
+        }
+        for (tree, nodes) in [(&mut self.intersection_points, INTERSECTION_NODES), (&mut self.road_points, ROAD_NODES)] {
+            if let Some(tree) = tree {
+                tree.grow(crate::skate3::stream_capacity(nodes));
+            }
+        }
+        if !self.spatial_items.is_empty() && self.spatial_items.len() < capacity(STORES[3].1) {
+            self.spatial_items.resize(capacity(STORES[3].1), None);
+        }
         Ok(())
     }
     pub(crate) fn add_data(
@@ -252,6 +295,7 @@ impl RainMan {
             return Ok(());
         };
         let record = RainRecord::new(asset)?;
+        self.make_room()?;
         for source in record.super_roads()? {
             let data = source.super_road()?;
             if self.super_roads.contains_key(&data.id) {

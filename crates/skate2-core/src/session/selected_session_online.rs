@@ -25,6 +25,8 @@ mod remote_skater;
 mod spectate;
 #[path = "online/edit_skater.rs"]
 mod edit_skater;
+#[path = "online/whole_maps.rs"]
+mod whole_maps;
 
 use super::{SelectedLiveError, SelectedLiveSession, SelectedLiveStage};
 use crate::online::chat::{ChatOutcome, ChatPrompt};
@@ -47,6 +49,19 @@ fn trace(message: std::fmt::Arguments<'_>) {
     if std::env::var_os("SKATE2_TRACE_ONLINE").is_some() {
         eprintln!("online: {message}");
     }
+}
+
+/// The world location (an `fe_locations` key) and world file of a challenge in the database;
+/// none for the main world (`IsMainWorldLocation` 0x828a95b8: the invalid key or a missing
+/// collection).
+fn database_world(db: &crate::challenge::attrib_db::AttribDb, challenge: u64) -> Option<(u64, String)> {
+    let (class, global) = db.attribute(CHALLENGES, challenge, GLOBAL_DATA)?.ref_spec(0)?;
+    let (_, location) = db.attribute(class, global, WORLD_LOCATION)?.ref_spec(0)?;
+    if location == u64::MAX || !db.has_collection(FE_LOCATIONS, location) {
+        return None;
+    }
+    let file = db.attribute(FE_LOCATIONS, location, WORLD_FILE)?.text(0)?;
+    Some((location, file.to_owned()))
 }
 
 /// `Fesl::HubSingle::ConnInstance()->GetStatus()` as the port has it.
@@ -315,6 +330,8 @@ pub(super) struct Online {
     pub(super) locations: Option<Arc<super::career::locations::LocationManager>>,
     /// PC port: the same over the linked Skate 3 data's global locators, for a Skate 3 game's.
     pub(super) skate3_locations: Option<Arc<super::career::locations::LocationManager>>,
+    /// PC port: the compiled locations of a Skate 1 game's cells, by its key.
+    pub(super) skate1_locations: Option<(u64, Arc<super::career::locations::LocationManager>)>,
     /// The wipeout limit last given to the physics (`sync_turn_bail_limit`).
     turn_bail_limit: Option<f32>,
     /// The lobby skate HUD, and whether `SetupLobbyHUD` runs again.
@@ -629,12 +646,15 @@ impl<T, C> SelectedLiveSession<T, C> {
     /// Whether the game's challenge is one of its type's online challenges in this build's data
     /// (the list the menus offer): any other is one this console cannot load.
     fn online_challenge_known(&mut self, attributes: &GameAttributes) -> Result<bool, SelectedLiveError> {
+        if attributes.challenge_type == challenge::ONLINE_FREE_SKATE && self.online_is_whole_map(attributes.challenge_key)? {
+            return Ok(true);
+        }
         self.online_data()?;
         let (db, _) = self.freeskate.data.as_ref().ok_or_else(|| error("data absent"))?;
         let challenges = crate::online::catalog::online_challenges(db, attributes.challenge_type, &|name| self.online_location_known(name), &|title| title.to_owned());
         // PC port: or one of the linked Skate 3 data's games of the type.
         Ok(challenges.iter().any(|challenge| challenge.key == attributes.challenge_key)
-            || Self::skate3_online_spot(attributes.challenge_key).is_some_and(|spot| spot.net_type == attributes.challenge_type))
+            || Self::linked_online_spot(attributes.challenge_key).is_some_and(|spot| spot.net_type == attributes.challenge_type))
     }
 
     /// PC port: the online challenges this build has, every type's, sent once signed in so the
@@ -642,12 +662,18 @@ impl<T, C> SelectedLiveSession<T, C> {
     /// (0x8276c678) fits the original's search to the console's own challenges.
     pub(super) fn online_send_content(&mut self) -> Result<(), SelectedLiveError> {
         self.online_data()?;
+        let whole_maps = self.online_whole_maps()?;
         let (db, _) = self.freeskate.data.as_ref().ok_or_else(|| error("data absent"))?;
         let mut challenges: Vec<u64> = (0..challenge::COUNT)
             .flat_map(|net_type| crate::online::catalog::online_challenges(db, net_type, &|name| self.online_location_known(name), &|title| title.to_owned()))
             .map(|online| online.key)
             .collect();
-        // PC port: the linked Skate 3 data's games, which only consoles that have it are offered.
+        challenges.extend(whole_maps.iter().map(|map| map.listed.key));
+        // PC port: the linked Skate 1 and Skate 3 data's games, which only consoles that have it
+        // are offered.
+        if let Some(data) = crate::skate1::linked() {
+            challenges.extend(data.online.iter().map(|spot| spot.key));
+        }
         if let Some(data) = crate::skate3::linked() {
             challenges.extend(data.online.iter().map(|spot| spot.key));
         }
@@ -1065,9 +1091,10 @@ impl<T, C> SelectedLiveSession<T, C> {
     /// Where a player of the challenge `challenge` starts, as [`Self::online_location`]: an
     /// activity's own location for its players (`GetStreamerPosition` with the activity key).
     pub(super) fn online_spawn(&mut self, challenge: u64, player: u8) -> Result<[f32; 16], SelectedLiveError> {
-        if let Some(spot) = Self::skate3_online_spot(challenge) {
-            return self.skate3_online_spawn(&spot, player);
+        if let Some(spot) = Self::linked_online_spot(challenge) {
+            return self.linked_online_spawn(&spot, player);
         }
+        let challenge = self.online_data_challenge(challenge)?;
         let location = self.online_key_location_name(challenge)?;
         if self.online.locations.is_none() {
             let mounts = Arc::clone(&self.inner.assets.as_ref().ok_or_else(|| error("assets absent"))?.mounts);
@@ -1086,9 +1113,32 @@ impl<T, C> SelectedLiveSession<T, C> {
         self.online_key_location(attributes.challenge_key)
     }
 
-    /// PC port: the linked Skate 3 data's online game with this key (`crate::skate3`).
-    fn skate3_online_spot(challenge: u64) -> Option<crate::skate3::OnlineSpot> {
-        crate::skate3::linked().and_then(|data| data.online_spot(challenge).cloned())
+    /// PC port: the linked Skate 3 or Skate 1 data's online game with this key (`crate::skate3`,
+    /// `crate::skate1`).
+    fn linked_online_spot(challenge: u64) -> Option<crate::skate3::OnlineSpot> {
+        crate::skate3::linked_online_spot(challenge)
+    }
+
+    /// A linked game's start for a player.
+    fn linked_online_spawn(&mut self, spot: &crate::skate3::OnlineSpot, player: u8) -> Result<[f32; 16], SelectedLiveError> {
+        if crate::skate1::is_world(spot.stream) { self.skate1_online_spawn(spot, player) } else { self.skate3_online_spawn(spot, player) }
+    }
+
+    /// A Skate 1 battle's players start at their spawn points of its observers' locator, as the
+    /// round places them; a free skate's, whose locators have none, round theirs.
+    fn skate1_online_spawn(&mut self, spot: &crate::skate3::OnlineSpot, player: u8) -> Result<[f32; 16], SelectedLiveError> {
+        if self.online.skate1_locations.as_ref().is_none_or(|(key, _)| *key != spot.key) {
+            let data = crate::skate1::linked().ok_or_else(|| error("skate 1 data unlinked"))?;
+            let locations = super::career::locations::LocationManager::with_compiled_locations(&data.locations_of([spot.key]));
+            self.online.skate1_locations = Some((spot.key, Arc::new(locations)));
+        }
+        let hash = crate::challenge::keys::hash_value32(&spot.location);
+        Ok(self
+            .online
+            .skate1_locations
+            .as_ref()
+            .and_then(|(_, locations)| locations.online_spawn_location(hash, i32::from(player)))
+            .unwrap_or_else(|| crate::skate1::Skate1Data::grid_spawn(spot.transform, player)))
     }
 
     /// A Skate 3 game's start for a player: the spawn location of that index of its `Location`
@@ -1109,9 +1159,10 @@ impl<T, C> SelectedLiveSession<T, C> {
     }
 
     fn online_key_location(&mut self, challenge: u64) -> Result<(String, [f32; 16]), SelectedLiveError> {
-        if let Some(spot) = Self::skate3_online_spot(challenge) {
+        if let Some(spot) = Self::linked_online_spot(challenge) {
             return Ok((spot.location, spot.transform));
         }
+        let challenge = self.online_data_challenge(challenge)?;
         let location = self.online_key_location_name(challenge)?;
         let (_, table) = self.freeskate.data.as_ref().ok_or_else(|| error("data absent"))?;
         if let Some(found) = table.find(&location) {
@@ -1128,30 +1179,20 @@ impl<T, C> SelectedLiveSession<T, C> {
     /// main world (`IsMainWorldLocation` 0x828a95b8: the invalid key or a missing collection).
     pub(super) fn online_challenge_world(&mut self, challenge: u64) -> Result<Option<(u64, String)>, SelectedLiveError> {
         // A Skate 3 game's world is its district, lit by the district's render location.
-        if let Some(spot) = Self::skate3_online_spot(challenge) {
+        if let Some(spot) = Self::linked_online_spot(challenge) {
             return Ok(Some((spot.render_location, spot.stream.to_owned())));
         }
-        self.online_data()?;
+        let challenge = self.online_data_challenge(challenge)?;
         let (db, _) = self.freeskate.data.as_ref().ok_or_else(|| error("data absent"))?;
-        Ok(db
-            .attribute(CHALLENGES, challenge, GLOBAL_DATA)
-            .and_then(|global| global.ref_spec(0))
-            .and_then(|(class, key)| db.attribute(class, key, WORLD_LOCATION))
-            .and_then(|world| world.ref_spec(0))
-            .map(|(_, location)| location)
-            .filter(|&location| location != u64::MAX && db.has_collection(FE_LOCATIONS, location))
-            .and_then(|location| {
-                let file = db.attribute(FE_LOCATIONS, location, WORLD_FILE)?.text(0)?;
-                Some((location, file.to_owned()))
-            }))
+        Ok(database_world(db, challenge))
     }
 
     /// The challenge's `challenge_global_data.Location`.
     fn online_key_location_name(&mut self, challenge: u64) -> Result<String, SelectedLiveError> {
-        if let Some(spot) = Self::skate3_online_spot(challenge) {
+        if let Some(spot) = Self::linked_online_spot(challenge) {
             return Ok(spot.location);
         }
-        self.online_data()?;
+        let challenge = self.online_data_challenge(challenge)?;
         let (db, _) = self.freeskate.data.as_ref().ok_or_else(|| error("data absent"))?;
         Ok(db
             .attribute(CHALLENGES, challenge, GLOBAL_DATA)
@@ -1169,10 +1210,19 @@ impl<T, C> SelectedLiveSession<T, C> {
     /// `Name`.
     pub(super) fn online_load_area(&mut self) -> Result<(), SelectedLiveError> {
         let Some(attributes) = self.online.game.as_ref().map(|game| game.attributes.clone()) else { return Ok(()) };
+        if self.online_is_whole_map(attributes.challenge_key)? {
+            trace(format_args!("online area: the whole map"));
+            if let Some(terrain) = self.inner.terrain.as_mut() {
+                terrain.try_set_online_area(None).map_err(|e| error(format!("{e:?}")))?;
+            }
+            self.online.dmos.release_area();
+            return self.set_online_boundaries(Some(Arc::new(crate::challenge::invisible_boundary::InvisibleBoundaries::default())));
+        }
         let (location, transform) = self.online_challenge_location(&attributes)?;
         // A Skate 3 game's area is named by its challenge in Skate 3's bank; the game has no
-        // stream XML or boundary of that name, so the district's focus and edges stand.
-        let name = match Self::skate3_online_spot(attributes.challenge_key) {
+        // stream XML or boundary of that name, so the district's focus and edges stand. Skate 1's
+        // has no stream XML either.
+        let name = match Self::linked_online_spot(attributes.challenge_key) {
             Some(spot) => spot.name,
             None => {
                 let (db, _) = self.freeskate.data.as_ref().ok_or_else(|| error("data absent"))?;
@@ -1182,12 +1232,20 @@ impl<T, C> SelectedLiveSession<T, C> {
                     .to_owned()
             }
         };
-        // A Skate 3 game's boundary is Skate 3's (`data\boundary\<name>.xml`, the same format).
-        let mounts = match crate::skate3::linked().filter(|data| data.online_spot(attributes.challenge_key).is_some()) {
-            Some(data) => Arc::clone(&data.mounts),
-            None => Arc::clone(&self.inner.assets.as_ref().ok_or_else(|| error("assets absent"))?.mounts),
+        // A Skate 3 game's boundary is Skate 3's (`data\boundary\<name>.xml`, the same format), a
+        // Skate 1 battle's Skate 1's.
+        let skate1 = crate::skate1::linked().filter(|data| data.online_spot(attributes.challenge_key).is_some());
+        let boundaries = if let Some(data) = skate1 {
+            data.boundary(attributes.challenge_key)
+                .map(|file| crate::challenge::invisible_boundary::InvisibleBoundaries::load(&data.mounts, file))
+                .unwrap_or_default()
+        } else {
+            let mounts = match crate::skate3::linked().filter(|data| data.online_spot(attributes.challenge_key).is_some()) {
+                Some(data) => Arc::clone(&data.mounts),
+                None => Arc::clone(&self.inner.assets.as_ref().ok_or_else(|| error("assets absent"))?.mounts),
+            };
+            crate::challenge::invisible_boundary::InvisibleBoundaries::load(&mounts, &name)
         };
-        let boundaries = crate::challenge::invisible_boundary::InvisibleBoundaries::load(&mounts, &name);
         trace(format_args!("online area {name} at {location}{}", if boundaries.is_empty() { ", no boundary" } else { "" }));
         if let Some(terrain) = self.inner.terrain.as_mut() {
             terrain.try_set_online_area(Some((&name, [transform[12], transform[13], transform[14]]))).map_err(|e| error(format!("{e:?}")))?;

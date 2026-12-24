@@ -59,7 +59,7 @@ impl PresentationStreamArea {
                 };
                 Ok(picked.iter().map(|collection| collection.id).collect())
             };
-            return match is_area_loaded_tiled(position, radius, StreamKind::Presentation, true, loaded, wanted) {
+            return match is_area_loaded_tiled(position, radius, StreamKind::Presentation, HighTiles::of_district(self.records.as_deref()), loaded, wanted) {
                 Ok(loaded) => loaded,
                 Err(never) => match never {},
             };
@@ -113,13 +113,31 @@ pub fn high_collection_id(kind: StreamKind, point: [f32; 3]) -> u64 {
     rw_hash64_string(&high_detail_collection_filename(kind.suffix(), point))
 }
 
-/// [`high_collection_id`] on a linked Skate 3 district's tiles when `skate3` is set.
+/// PC port: whose tiles name a stream's high collections.
+#[derive(Clone, Copy, Debug)]
+pub enum HighTiles<'a> {
+    Skate2,
+    /// A linked Skate 3 district's.
+    Skate3,
+    /// The records' own: a linked Skate 1 disc's city.
+    Records(&'a TileRecords),
+}
+
+impl<'a> HighTiles<'a> {
+    /// The tiles of a linked world standing in San Vanelona's place, from its records.
+    #[must_use]
+    pub fn of_district(records: Option<&'a TileRecords>) -> Self {
+        records.filter(|records| records.is_whole()).map_or(Self::Skate3, Self::Records)
+    }
+}
+
+/// [`high_collection_id`] on `tiles`.
 #[must_use]
-pub fn tiled_high_collection_id(kind: StreamKind, point: [f32; 3], skate3: bool) -> u64 {
-    if skate3 {
-        rw_hash64_string(&tiled_high_detail_collection_filename(kind.suffix(), point, skate3_high_detail_tile(kind.suffix())))
-    } else {
-        high_collection_id(kind, point)
+pub fn tiled_high_collection_id(kind: StreamKind, point: [f32; 3], tiles: HighTiles<'_>) -> u64 {
+    match tiles {
+        HighTiles::Skate2 => high_collection_id(kind, point),
+        HighTiles::Skate3 => rw_hash64_string(&tiled_high_detail_collection_filename(kind.suffix(), point, skate3_high_detail_tile(kind.suffix()))),
+        HighTiles::Records(records) => records.tile_collection(point).unwrap_or_default(),
     }
 }
 
@@ -139,11 +157,10 @@ pub fn is_area_loaded<E>(
     collection_loaded: impl FnMut(u64) -> Result<bool, E>,
     wanted_at: impl FnOnce([f32; 3]) -> Result<Vec<u64>, E>,
 ) -> Result<bool, E> {
-    is_area_loaded_tiled(position, radius, kind, false, collection_loaded, wanted_at)
+    is_area_loaded_tiled(position, radius, kind, HighTiles::Skate2, collection_loaded, wanted_at)
 }
 
-/// [`is_area_loaded`], its test points' cells on a linked Skate 3 district's tiles when `skate3`
-/// is set.
+/// [`is_area_loaded`], its test points' cells on `tiles`.
 ///
 /// # Errors
 ///
@@ -152,7 +169,7 @@ pub fn is_area_loaded_tiled<E>(
     position: [f32; 3],
     radius: f32,
     kind: StreamKind,
-    skate3: bool,
+    tiles: HighTiles<'_>,
     mut collection_loaded: impl FnMut(u64) -> Result<bool, E>,
     wanted_at: impl FnOnce([f32; 3]) -> Result<Vec<u64>, E>,
 ) -> Result<bool, E> {
@@ -160,7 +177,7 @@ pub fn is_area_loaded_tiled<E>(
     let mut find = Some(wanted_at);
     let mut wanted: Option<Vec<u64>> = None;
     for point in area_test_points(position, radius) {
-        let id = tiled_high_collection_id(kind, point, skate3);
+        let id = tiled_high_collection_id(kind, point, tiles);
         if checked.contains(&id) {
             continue;
         }

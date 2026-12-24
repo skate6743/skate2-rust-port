@@ -161,3 +161,28 @@ fn tile_assertion_checks_only_xy_nan_after_native_self_comparison() {
         Err(WorldPainterLayerError::IntegerConversion)
     );
 }
+
+#[test]
+fn a_skate1_layer_has_its_own_slot_in_the_tile() {
+    let assets = SelectedSimulationAssetServices::construct();
+    let people = u64::from(PAINTED_LAYER | POPULATION_LAYERS[0]) << 32 | 0x03e3_87c2;
+    for (id, guid) in [(5, LAYER_GUIDS[0]), (6, people)] {
+        assets.try_process_plan(&fixture(id, guid, 0, Some([64.0; 8]))).unwrap();
+    }
+    let mut layer = WorldPainterLayerMan::construct();
+    layer.initialize(assets);
+    layer.try_register(5).unwrap();
+    layer.try_register(6).unwrap();
+    assert_eq!(layer.tile_count(), 1);
+    assert_eq!(layer.populated_layer_count(0), 1);
+    assert_eq!(layer.tiles[&100_000].skate1.each_ref().map(Option::is_some), [true, false, false, false]);
+    assert_eq!(layer.try_skate1_region(0, [1.0, 2.0]), Ok(0), "no node, no region");
+    assert_eq!(layer.try_skate1_region(1, [1.0, 2.0]), Ok(0), "no such layer in the tile");
+    assert_eq!(layer.try_skate1_region(0, [-1.0, 2.0]), Ok(0), "no tile");
+    assert_eq!(layer.try_skate1_region(4, [1.0, 2.0]), Err(WorldPainterLayerError::LayerIndex(4)));
+    layer.try_unregister(6).unwrap();
+    assert!(layer.tiles[&100_000].skate1.iter().all(Option::is_none));
+    assert_eq!(layer.populated_layer_count(0), 1);
+    layer.try_unregister(5).unwrap();
+    assert_eq!(layer.tile_count(), 0);
+}

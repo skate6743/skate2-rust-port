@@ -524,6 +524,8 @@ pub struct SelectedLiveSession<T, C> {
     dlc_link_request: bool,
     /// The screen's Link Skate 3 Data, not yet taken by the host.
     skate3_link_request: bool,
+    /// PC port: Link Skate 1 Data was selected (`take_skate1_link_request`).
+    skate1_link_request: bool,
     /// X on the Downloadable Content screen: the row of the pack the host unlinks.
     dlc_unlink_request: Option<usize>,
     /// What the pending travel does with the worlds, and the additional world the
@@ -690,6 +692,7 @@ impl<T, C> SelectedLiveSession<T, C> {
             linked_dlc: Vec::new(),
             dlc_link_request: false,
             skate3_link_request: false,
+            skate1_link_request: false,
             dlc_unlink_request: None,
             map_travel_world: world_travel::TravelWorld::Keep,
             presentation_additional_world: None,
@@ -2307,6 +2310,7 @@ impl<T, C> SelectedLiveSession<T, C> {
                     crate::ui::main_menu::Selection::OpenDlc => self.open_dlc(),
                     crate::ui::main_menu::Selection::LinkDlc => self.dlc_link_request = true,
                     crate::ui::main_menu::Selection::LinkSkate3 => self.skate3_link_request = true,
+                    crate::ui::main_menu::Selection::LinkSkate1 => self.skate1_link_request = true,
                     crate::ui::main_menu::Selection::UnlinkDlc(row) => self.dlc_unlink_request = Some(row),
                     // PC: the fade covers, then the host closes the window (`exit_to_desktop_ready`).
                     crate::ui::main_menu::Selection::ExitToDesktop => {
@@ -2488,7 +2492,9 @@ impl<T, C> SelectedLiveSession<T, C> {
         // PC port: a loaded Skate 3 district stands where San Vanelona does; while it is held its
         // regions are unpainted and its living world takes the default census
         // (`crate::skate3::district_active`).
-        crate::skate3::set_district_active(self.inner.terrain.as_ref().is_some_and(|terrain| terrain.exclusive_world_loaded()));
+        let exclusive = self.inner.terrain.as_ref().filter(|terrain| terrain.exclusive_world_loaded());
+        crate::skate1::set_active(exclusive.and_then(|terrain| terrain.additional_world()).is_some_and(crate::skate1::is_world));
+        crate::skate3::set_district_active(exclusive.is_some());
         let round_syncing = self.online_round_syncing();
         let online_loading_screen = self.online_loading_screen();
         let nis_on_round_ticks = self.online_round_ticking();
@@ -2514,15 +2520,14 @@ impl<T, C> SelectedLiveSession<T, C> {
                     self.apply_career_living_world()?;
                 }
                 let career = self.career.as_mut().expect("career map owner");
-                // PC port: a linked Skate 3 district's teleport travels into the district (an
+                // PC port: a linked area's teleport travels into the area (a Skate 3 district or Skate 1's city, an
                 // additional world standing in San Vanelona's place) at the spot's global locator;
                 // its world location is the district's `render_locations` key in Skate 3's
                 // database, which the presentation lights the district with.
                 if let MapAction::TeleportSkate3(key) = action {
-                    let target = crate::skate3::linked()
-                        .and_then(|data| data.spot(key).map(|(district, spot)| (district.spec.stream, district.render_location, spot.transform)));
-                    if let Some((stream, location, transform)) = target {
-                        eprintln!("travel: skate 3 teleport into {stream}");
+                    if let Some((stream, location, spot)) = crate::skate3::linked_teleport(key) {
+                        let transform = spot.transform;
+                        eprintln!("travel: linked teleport into {stream}");
                         let world = self.world_operation(location, Some(stream)).unwrap_or_default();
                         self.start_world_travel(world, transform, false);
                     } else {
@@ -2595,12 +2600,10 @@ impl<T, C> SelectedLiveSession<T, C> {
                         // PC port: a linked Skate 3 district's teleport travels into its district
                         // at the spot's global locator, lit by its render location, as the
                         // career's map's does.
-                        let skate3 = crate::skate3::linked()
-                            .and_then(|data| data.spot(key).map(|(district, spot)| (district.spec.stream, district.render_location, spot.transform)));
-                        let (world, transform) = match skate3 {
-                            Some((stream, location, transform)) => {
-                                eprintln!("travel: skate 3 teleport into {stream}");
-                                (self.world_operation(location, Some(stream)).unwrap_or_default(), transform)
+                        let (world, transform) = match crate::skate3::linked_teleport(key) {
+                            Some((stream, location, spot)) => {
+                                eprintln!("travel: linked teleport into {stream}");
+                                (self.world_operation(location, Some(stream)).unwrap_or_default(), spot.transform)
                             }
                             None => {
                                 let transform = assets.map_catalog.transform(key).ok_or_else(||
@@ -4323,7 +4326,7 @@ impl<T, C> SelectedLiveSession<T, C> {
     pub fn audio_reverb_key(&self) -> Option<u64> {
         // PC port: a linked Skate 3 district paints its own `aud_reverb` by key; TU3
         // `SFXObj_Reverb::UpdateParams` 0x824de548 takes 0xA2782D75A971CC8C where none is painted.
-        if crate::skate3::district_active() {
+        if crate::skate3::skate3_district_active() {
             let world = self.inner.world.as_ref()?;
             let terrain = self.inner.terrain.as_ref()?.terrain_for(&world.world).ok()?;
             let layers = terrain.layers.lock().ok()?;
@@ -4340,7 +4343,7 @@ impl<T, C> SelectedLiveSession<T, C> {
     pub fn audio_ambience_key(&self) -> Option<u64> {
         // PC port: a linked Skate 3 district paints its own `aud_wp_ambiences` by key (TU3
         // 0x82c0eac0).
-        if crate::skate3::district_active() {
+        if crate::skate3::skate3_district_active() {
             let world = self.inner.world.as_ref()?;
             let terrain = self.inner.terrain.as_ref()?.terrain_for(&world.world).ok()?;
             let layers = terrain.layers.lock().ok()?;
@@ -4353,7 +4356,7 @@ impl<T, C> SelectedLiveSession<T, C> {
     /// [`Self::audio_ambience_key`] names one of Skate 3's beds.
     #[must_use]
     pub fn audio_skate3_district(&self) -> bool {
-        crate::skate3::district_active()
+        crate::skate3::skate3_district_active()
     }
 
     /// PC port: the linked Skate 3 district the world shows, by its key less `dist_`
@@ -5042,7 +5045,7 @@ impl<T, C> SelectedLiveSession<T, C> {
         let position = [camera[0], camera[2]];
         // PC port: inside a linked Skate 3 district its own painted layers name Skate 3's
         // collections by key (TU3 0x82c0eac0).
-        let district = crate::skate3::district_active();
+        let district = crate::skate3::skate3_district_active();
         let key = |layer: usize| {
             if district {
                 layers.try_skate3_key(layer, position)

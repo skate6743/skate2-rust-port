@@ -125,3 +125,20 @@ fn road_consumer_uses_supplied_store_and_keeps_pending_tile_failure() {
     assert_eq!(mesh.try_add_tile(0xfedc_ba98_7654_3210), Err(error));
     assert_eq!(rain.try_point_on_road_network(&mesh, position), Err(error));
 }
+
+#[test]
+fn a_grown_store_keeps_its_members_and_gives_the_native_slots_first() {
+    let mut rain = RainMan::construct(&fixture());
+    rain.initialize_storage().unwrap();
+    let store = &mut rain.memory[0];
+    assert_eq!(store.request().unwrap(), Some(0));
+    store.grow(288).unwrap();
+    for slot in 1..288 {
+        assert_eq!(store.request().unwrap(), Some(slot));
+    }
+    assert_eq!(store.request().unwrap(), None);
+    store.release(0).unwrap();
+    assert_eq!(store.request().unwrap(), Some(0));
+    store.grow(72).unwrap();
+    assert_eq!(store.maximum_members, 288);
+}

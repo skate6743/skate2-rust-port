@@ -272,6 +272,26 @@ impl Assets {
         Ok(assets)
     }
 
+    /// PC port, Skate 1's linked city: its own colour cubes (`mounts` holds its archives), each
+    /// under its region's number, and the bloom and exposure its picture takes. Its programs
+    /// write the picture at one exposure, which the characters share: an adapting one would
+    /// measure a scene it does not light. The bloom keeps the colour of what glows, as the
+    /// original's does.
+    pub(crate) fn with_skate1_collections(&self, mounts: &MountSet) -> RenderResult<Self> {
+        let mut assets = self.clone();
+        let mut files = BTreeMap::new();
+        for (region, name) in skate2_core::skate1::COLOUR_CUBES {
+            if let Some(rgba) = cube_rgba(mounts, name.to_owned(), &mut files)? {
+                assets.cubes.insert(u64::from(region), rgba);
+            }
+        }
+        let key = string_hash64("skate1");
+        assets.blooms.insert(key, [0.65, 0.0, 1.0, 1.0, 1.0]);
+        assets.exposures.insert(key, [0.3, 1.31, 1.31, 0.2]);
+        assets.location = [0, key, key];
+        Ok(assets)
+    }
+
     pub(crate) fn read(
         vault: &VaultReader<'_>,
         mounts: &MountSet,

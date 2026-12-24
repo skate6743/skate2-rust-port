@@ -159,6 +159,22 @@ impl PresentationMaterialEffect {
             binding: None,
         }
     }
+
+    /// PC port: a linked Skate 1 disc's material, whose name is `model_` and a collection of
+    /// Skate 1's own material class (`crate::skate1::materials`).
+    #[must_use]
+    pub fn from_skate1_name(name: &str) -> Self {
+        use crate::skate1::materials::CLASS;
+        let variant = name.get(6..).filter(|variant| !variant.is_empty()).unwrap_or("default");
+        Self {
+            serialized_name: name.to_owned(),
+            attribute_class: Some(CLASS.to_owned()),
+            attribute_class_id: Some(string_hash64(CLASS)),
+            material_variant: Some(variant.to_owned()),
+            material_variant_id: Some(string_hash64(variant)),
+            binding: None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]

@@ -113,6 +113,7 @@ impl<T, C> SelectedLiveSession<T, C> {
         self.try_ensure_session_ai()?;
         self.try_unload_frontend_additional_world()?;
         // PC port: the front end's world is San Vanelona's whatever district a game left held.
+        crate::skate1::set_active(false);
         crate::skate3::set_district_active(self.inner.terrain.as_ref().is_some_and(|terrain| terrain.exclusive_world_loaded()));
         let position = [TRAINING_START[12], TRAINING_START[13], TRAINING_START[14]];
         let terrain = self.inner.terrain.as_mut().ok_or_else(|| error(Stage::TerrainResident, "terrain absent"))?;

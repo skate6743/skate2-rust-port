@@ -3,6 +3,7 @@
 use crate::{
     big::{BigArchive, BigEntry, BigEntryKey, BigError, EB_FIXED_HEADER_SIZE},
     refpack::{self, RefPackError},
+    skate1_stream::Skate1Stream,
     stfs::{StfsFile, StfsReader},
 };
 use std::{
@@ -397,6 +398,8 @@ pub struct MountSet {
     /// mounts to the `dlcbig:` device (`EnumerateContent` `0x825e86c8`). Linking more while the
     /// game runs adds to them.
     dlc: RwLock<Vec<Arc<MountedBig>>>,
+    /// PC port: a linked Skate 1 disc's city, whose files are made as they are read.
+    skate1: RwLock<Option<Arc<Skate1Stream>>>,
     /// PC port, a linked Skate 3 data folder's own set: the game folder, whose loose files a
     /// virtual path no archive holds is read from, as `xcore::FileLoader` does (Skate 3 keeps
     /// `data\content\global_locators` loose).
@@ -440,6 +443,15 @@ impl MountSet {
     #[must_use]
     pub fn dlc_archives(&self) -> Vec<Arc<MountedBig>> {
         self.dlc.read().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
+    /// Serves a linked Skate 1 disc's city, or none.
+    pub fn set_skate1(&self, stream: Option<Arc<Skate1Stream>>) {
+        *self.skate1.write().unwrap_or_else(PoisonError::into_inner) = stream;
+    }
+
+    fn skate1(&self) -> Option<Arc<Skate1Stream>> {
+        self.skate1.read().unwrap_or_else(PoisonError::into_inner).clone()
     }
 
     /// Reads paths no archive holds from the game folder `root`.
@@ -521,6 +533,7 @@ impl MountSet {
         let normalized = normalize_game_path(path);
         self.virtual_file(&normalized).is_some()
             || self.owner(&normalized, |_, _| ()).is_some()
+            || self.skate1().is_some_and(|stream| stream.holds(&normalized))
             || self.loose_file(&normalized).is_some()
     }
 
@@ -537,6 +550,9 @@ impl MountSet {
         }
         if let Some(read) = self.owner(&normalized, |mounted, entry| mounted.read_entry(entry)) {
             return read;
+        }
+        if let Some(read) = self.skate1().and_then(|stream| stream.read(&normalized)) {
+            return read.map_err(|error| skate1_error(&normalized, error));
         }
         if let Some(file) = self.loose_file(&normalized) {
             return crate::host_path::read(&file).map_err(|source| MountError::Io { path: file, source });
@@ -570,6 +586,9 @@ impl MountSet {
         let mut wanted = Some(range.clone());
         if let Some(read) = self.owner(&normalized, |mounted, entry| mounted.read_entry_range(entry, wanted.take().unwrap_or(0..0))) {
             return read;
+        }
+        if let Some(read) = self.skate1().and_then(|stream| stream.read_shared(&normalized)) {
+            return whole(&read.map_err(|error| skate1_error(&normalized, error))?, range);
         }
         if let Some(file) = self.loose_file(&normalized) {
             let bytes = crate::host_path::read(&file).map_err(|source| MountError::Io { path: file, source })?;
@@ -697,6 +716,10 @@ impl From<RefPackError> for MountError {
     fn from(value: RefPackError) -> Self {
         Self::RefPack(value)
     }
+}
+
+fn skate1_error(path: &str, error: String) -> MountError {
+    MountError::Io { path: PathBuf::from(path), source: io::Error::other(error) }
 }
 
 fn normalize_game_path(path: &str) -> String {

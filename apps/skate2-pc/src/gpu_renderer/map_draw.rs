@@ -88,6 +88,24 @@ impl InstanceMaterial {
         }
     }
 
+    /// PC port: a linked Skate 1 disc's material: the lightmap's channel and scale, the tint its
+    /// diffuse is multiplied by, its second layers' and scrolling's scales, its highlights' powers
+    /// and strengths, and their colour, or a tree's light.
+    pub(crate) fn skate1(selector: [f32; 4], constants: &skate2_core::skate1::materials::WorldMaterial) -> Self {
+        let [red, green, blue, _] = selector;
+        let [layer, fine] = constants.layer_scales;
+        let [across, along] = constants.scroll;
+        let [gloss, sheen] = constants.spec_powers;
+        let [strength, sheen_strength] = constants.spec_strengths;
+        Self {
+            lightmap_dot: [red, green, blue, constants.light_scale],
+            macro_overlay_uv_scale: constants.palette,
+            detail_normal_uv_scale: [layer, fine, across, along],
+            macro_overlay_opacity: [gloss, sheen, strength, sheen_strength],
+            m_params: constants.sunlight.map_or(constants.spec_tint, |[middle, range]| [middle, range, 0.0, 0.0]),
+        }
+    }
+
     fn bytes(&self) -> [u8; 80] {
         let mut bytes = [0; 80];
         let lanes = self

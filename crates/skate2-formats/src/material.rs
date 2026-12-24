@@ -22,7 +22,9 @@ const MATERIAL_DATA_SIZE: usize = 20;
 const MATERIAL_SIZE: usize = 12;
 const MATERIAL_SIZE_U32: u32 = 12;
 const CHANNEL_SIZE: usize = 32;
-const CHANNEL_SIZE_U32: u32 = 32;
+/// A Skate 1 channel has no flags or constants: its name, its stream name, the stream's identity
+/// and its image channel.
+const SKATE1_CHANNEL_SIZE: usize = 24;
 const TEXTURE_SIZE: usize = 52;
 const CHANNEL_SCALAR_CONSTANT: u16 = 2;
 
@@ -60,6 +62,20 @@ pub enum MaterialChannelValue {
     ScalarConstant([f32; 4]),
 }
 
+#[allow(clippy::cast_possible_truncation)] // Skate 1's image channels are 0 to 3, or all ones.
+fn skate1_channel(object: &[u8], record: &[u8]) -> Result<MaterialChannel, MaterialError> {
+    Ok(MaterialChannel {
+        shader_input: object_string(object, be_u32(record, 0)?)?,
+        flags: 0,
+        image_channel: be_u32(record, 20)? as u16,
+        value: MaterialChannelValue::Raster {
+            guid: be_u64(record, 8)?,
+            stream_name: object_string(object, be_u32(record, 4)?)?,
+            serialized_stream_pointer: 0,
+        },
+    })
+}
+
 impl RenderMaterialData {
     /// Parses the material, channel, and object-relative string tables.
     ///
@@ -80,17 +96,24 @@ impl RenderMaterialData {
             material_count,
             MATERIAL_SIZE,
         )?;
+        require(bytes, as_usize(string_list_offset)?, 0)?;
+        let skate1 = channel_count != 0
+            && as_usize(string_list_offset)?.checked_sub(as_usize(channels_offset)?) == channel_count.checked_mul(SKATE1_CHANNEL_SIZE);
+        let channel_size = if skate1 { SKATE1_CHANNEL_SIZE } else { CHANNEL_SIZE };
         let channel_bytes = counted_range(
             bytes,
             as_usize(channels_offset)?,
             channel_count,
-            CHANNEL_SIZE,
+            channel_size,
         )?;
-        require(bytes, as_usize(string_list_offset)?, 0)?;
 
         let mut channels = Vec::with_capacity(channel_count);
         for index in 0..channel_count {
-            let offset = index * CHANNEL_SIZE;
+            let offset = index * channel_size;
+            if skate1 {
+                channels.push(skate1_channel(bytes, &channel_bytes[offset..offset + channel_size])?);
+                continue;
+            }
             let flags = be_u16(channel_bytes, offset + 4)?;
             let value = if flags & CHANNEL_SCALAR_CONSTANT != 0 {
                 MaterialChannelValue::ScalarConstant(be_f32_array(channel_bytes, offset + 16)?)
@@ -117,10 +140,11 @@ impl RenderMaterialData {
             let relative = channel_offset
                 .checked_sub(channels_offset)
                 .ok_or(MaterialError::InvalidChannelOffset(channel_offset))?;
-            if relative % CHANNEL_SIZE_U32 != 0 {
+            let relative = as_usize(relative)?;
+            if relative % channel_size != 0 {
                 return Err(MaterialError::InvalidChannelOffset(channel_offset));
             }
-            let first = as_usize(relative / CHANNEL_SIZE_U32)?;
+            let first = relative / channel_size;
             if first
                 .checked_add(count)
                 .is_none_or(|end| end > channels.len())

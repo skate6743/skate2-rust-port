@@ -380,7 +380,7 @@ impl CityStreaming {
         let mut collections: BTreeSet<u64> = self
             .additional
             .iter()
-            .filter(|world| skate2_core::skate3::is_district_world(&world.world))
+            .filter(|world| skate2_core::skate3::is_district_world(&world.world) && !skate2_core::skate1::is_world(&world.world))
             .flat_map(|world| {
                 let tex = world.tex.iter().flat_map(|tex| tex.file.map.collections.iter());
                 world.pres.file.map.collections.iter().chain(tex).map(|entry| entry.id)
@@ -392,7 +392,9 @@ impl CityStreaming {
             collections.extend(proxy.collection_ids());
         }
         // And its loose sky and water (`crate::sync_loose_world`).
-        if let Some(spec) = self.exclusive().and_then(|world| skate2_core::skate3::district_spec(&world.world)) {
+        if let Some(spec) = self.exclusive().and_then(|world| skate2_core::skate3::district_spec(&world.world))
+            && !skate2_core::skate1::is_world(spec.stream)
+        {
             collections.insert(crate::loose_world_id(spec.loose));
         }
         collections

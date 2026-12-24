@@ -65,6 +65,7 @@ the netcode and the Lobby Browser are the port's own.
 | Session: challenge rounds, results | `crates/skate2-core/src/session/online/online_challenge.rs` |
 | Session: Online options screens, Lobby Browser, in-game hub, lobby board | `crates/skate2-core/src/session/online/{online_menu,lobby_browser,online_hub,lobby_hud}.rs` |
 | Session: freeskate activities, challenge proposals, spectating | `crates/skate2-core/src/session/online/{activity,challenge_proposal,spectate}.rs`, `crates/skate2-core/src/online/activities.rs` |
+| Session: free skates over a whole map | `crates/skate2-core/src/session/online/whole_maps.rs` |
 | Server statistics | `crates/skate2-net/src/stats.rs`, `crates/skate2-net/data/challenge_names.json` |
 | Moderation: ban lists, panel, hardware IDs | `crates/skate2-net/src/{moderation,panel,hardware}.rs` |
 | Front-end controllers | `crates/skate2-core/src/ui/{skate_reel,online_match,lobby_browser,online_hub}.rs` |
@@ -561,6 +562,22 @@ found by its `challenges.Name`:
   tests and resets, which reach no `Dmo::Body`
   (`crates/skate2-core/src/session/online/online_dmos.rs`). The hull is held through every
   round (a round's challenge system loads it too, flags 7) and goes when the game is left.
+- **Whole-map free skates** (PC port addition, after Skate 3 Community Edition's: "All of New
+  San Van", one a linked Skate 2 downloadable content world, "All of University", "All of
+  Downtown" and "All of Industrial" with linked Skate 3 data): the area is the map, so nothing
+  holds the focus, which follows the skater, no boundary loads and the game has no hulls or
+  objects of its own. The players start at one free skate location of the map (Waterfront, the
+  content world's own, University Central, Downtown Central, Industrial Docks), in their slots.
+  They lead their Map Pool's locations; Public Freeskate, which looks for the location the
+  skater stands in, leaves them out. No data holds them: their key is
+  `StringHash64("skate3-native/whole_<world stream>")`, Community Edition's own
+  (`catalog::shared_place_key`), so its players and this game's meet in them, and a server needs
+  nothing for them (`crates/skate2-core/src/session/online/whole_maps.rs`,
+  `skate3::WHOLE_DISTRICTS`).
+- **Free skates keyed as Community Edition's**: Skate 3's `freeskate_downtown_west` (Downtown
+  NorthWest), whose name San Vanelona's Downtown West has too, and the free skates at Skate 3
+  downloadable content maps stand at `StringHash64("skate3-native/<name>")`. Under the name's own
+  hash the two Downtown places were one game on two maps.
 - **Leaving** the game clears both (`BackToSP` 0x8273da50): career and free skate stream around
   the skater again.
 - Not ported: the rest of the original's network-game rules key on `sGameInfo.isNetworkGame`,

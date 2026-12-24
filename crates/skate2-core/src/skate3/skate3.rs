@@ -439,7 +439,7 @@ struct GraphGame {
 }
 
 /// A record's `Attrib::RefSpec` as an array element holds it: class, collection, then padding.
-fn record_reference(class: u64, key: u64) -> Vec<u8> {
+pub(crate) fn record_reference(class: u64, key: u64) -> Vec<u8> {
     [class.to_be_bytes(), key.to_be_bytes(), [0; 8]].concat()
 }
 
@@ -502,6 +502,28 @@ pub struct OnlineSpot {
     /// The locator's transform.
     pub transform: [f32; 16],
 }
+
+impl OnlineSpot {
+    /// Whether the place is a free skate over its whole district ([`WHOLE_DISTRICTS`]) or over
+    /// Skate 1's city.
+    #[must_use]
+    pub fn is_whole_map(&self) -> bool {
+        WHOLE_DISTRICTS.iter().any(|&(name, ..)| name == self.name) || crate::skate1::is_whole_city(&self.name)
+    }
+}
+
+/// PC port addition: the free skates over a whole district: the place, its title and the free
+/// skate its players start at. Skate 3 Community Edition has the same, under the same keys
+/// (`crate::online::catalog::shared_place_key`).
+const WHOLE_DISTRICTS: [(&str, &str, &str); 3] = [
+    ("whole_university", "All of University", "freeskate_university_central"),
+    ("whole_downtown", "All of Downtown", "freeskate_downtown_central"),
+    ("whole_industrial", "All of Industrial", "freeskate_industrial_docks"),
+];
+
+/// Skate 3's free skate in Downtown whose name, and so whose key, one of Skate 2's in San
+/// Vanelona has as well.
+const NAMED_AS_SKATE2S: &str = "freeskate_downtown_west";
 
 /// A teleport of a district's challenge map: an `fe_locations` collection.
 #[derive(Clone, Debug, PartialEq)]
@@ -634,7 +656,7 @@ pub fn validate(root: &Path) -> Result<(), Skate3Error> {
     Ok(())
 }
 
-fn open(path: &Path) -> Result<MountedBig, Skate3Error> {
+pub(crate) fn open(path: &Path) -> Result<MountedBig, Skate3Error> {
     MountedBig::open(skate2_formats::host_path::on_disk(path), false).map_err(|e| Skate3Error::Read(format!("{}: {e}", path.display())))
 }
 
@@ -814,7 +836,7 @@ fn english(mounts: &MountSet) -> Result<HashMap<u32, String>, String> {
 
 /// A language category's strings through its histogram, each joining `strings` unless a string of
 /// its id is there.
-fn decode_strings(histogram: &[u8], category: &[u8], strings: &mut HashMap<u32, String>) -> Result<(), String> {
+pub(crate) fn decode_strings(histogram: &[u8], category: &[u8], strings: &mut HashMap<u32, String>) -> Result<(), String> {
     let histogram = Histogram::parse(histogram).map_err(|e| e.to_string())?;
     let category = LanguageCategory::parse(category).map_err(|e| e.to_string())?;
     for (hash, packed) in category.packed_strings() {
@@ -1658,25 +1680,48 @@ fn online_spots(
     // A pack's Vault may hold one of Skate 3's own challenges again: one game each.
     spots.sort_by_key(|spot| spot.key);
     spots.dedup_by_key(|spot| spot.key);
+    share_free_skates(&mut spots);
     spots.sort_by(|a, b| a.title.to_ascii_lowercase().cmp(&b.title.to_ascii_lowercase()));
     spots
 }
 
-/// The district of a world stream name, linked or not, or a map downloadable content added this
-/// run ([`kept_spec`]).
+/// The free skates as Skate 3 Community Edition has them, so that its players and this game's meet
+/// in each: one over each whole district added, and the keys that are not the challenge's own (at
+/// a downloadable content map, or of [`NAMED_AS_SKATE2S`]).
+fn share_free_skates(spots: &mut Vec<OnlineSpot>) {
+    let whole: Vec<OnlineSpot> = WHOLE_DISTRICTS
+        .iter()
+        .filter_map(|&(name, title, start)| {
+            let start = spots.iter().find(|spot| spot.game_type == FREE_SKATE_GAME_TYPE && spot.name == start)?;
+            Some(OnlineSpot { key: crate::online::catalog::shared_place_key(name), name: name.to_owned(), title: title.to_owned(), ..start.clone() })
+        })
+        .collect();
+    for spot in spots.iter_mut().filter(|spot| spot.game_type == FREE_SKATE_GAME_TYPE) {
+        if spot.name == NAMED_AS_SKATE2S || !is_district_stream(spot.stream) {
+            spot.key = crate::online::catalog::shared_place_key(&spot.name);
+        }
+    }
+    spots.extend(whole);
+}
+
+/// The district of a world stream name, linked or not, a map downloadable content added this run
+/// ([`kept_spec`]), or Skate 1's city (`crate::skate1`).
 #[must_use]
 pub fn district_spec(stream: &str) -> Option<&'static DistrictSpec> {
+    if crate::skate1::is_world(stream) {
+        return Some(&crate::skate1::SPEC);
+    }
     DISTRICTS.iter().find(|spec| spec.stream.eq_ignore_ascii_case(stream)).or_else(|| {
         MAP_SPECS.lock().unwrap_or_else(PoisonError::into_inner).iter().copied().find(|spec| spec.stream.eq_ignore_ascii_case(stream))
     })
 }
 
 /// Every world [`district_spec`] knows: the districts, then the maps downloadable content added
-/// this run.
+/// this run, then Skate 1's city.
 #[must_use]
 pub fn district_specs() -> Vec<&'static DistrictSpec> {
     let maps = MAP_SPECS.lock().unwrap_or_else(PoisonError::into_inner).clone();
-    DISTRICTS.iter().chain(maps).collect()
+    DISTRICTS.iter().chain(maps).chain([&crate::skate1::SPEC]).collect()
 }
 
 /// The specs of the maps downloadable content added, each kept for the run once made
@@ -1725,19 +1770,52 @@ fn kept_spec(key: &str, world: &str, stream: &str, title: &str, loose: &[String]
     spec
 }
 
-/// How many linked areas (the districts, then the downloadable content's maps) the challenge
-/// maps' downloaded content lists.
+/// How many linked areas ([`linked_areas`]) the challenge maps' downloaded content lists.
 pub const AREA_SLOTS: usize = 12;
 
-/// The challenge maps' label of linked area `index` (a district, then a downloadable content
-/// map, as [`Skate3Data::districts`] holds them): `#<title> (%d)`, its count of teleports at `%d`.
+/// The challenge maps' label of linked area `index` ([`linked_areas`]): `#<title> (%d)`, its count of teleports at `%d`.
 #[must_use]
 pub fn area_label(index: usize) -> &'static str {
-    let title = linked()
-        .and_then(|data| data.districts.get(index).map(|district| district.spec.title))
+    let title = linked_areas()
+        .get(index)
+        .map(|area| area.spec.title)
         .or_else(|| DISTRICTS.get(index).map(|spec| spec.title))
         .unwrap_or_default();
     kept(&format!("#{title} (%d)"))
+}
+
+/// The linked areas in the challenge maps' order: Skate 3's districts, its downloadable content's
+/// maps, then Skate 1's city.
+#[must_use]
+pub fn linked_areas() -> Vec<District> {
+    let mut areas = linked().map(|data| data.districts.clone()).unwrap_or_default();
+    areas.extend(crate::skate1::linked().map(|data| data.district.clone()));
+    areas
+}
+
+/// The online game with this key at a map of the linked data, Skate 3's or Skate 1's.
+#[must_use]
+pub fn linked_online_spot(key: u64) -> Option<OnlineSpot> {
+    linked()
+        .and_then(|data| data.online_spot(key).cloned())
+        .or_else(|| crate::skate1::linked().and_then(|data| data.online_spot(key).cloned()))
+}
+
+/// The network challenge type of the online game with this key at a map of the linked data.
+#[must_use]
+pub fn linked_game_type(key: u64) -> Option<u8> {
+    linked()
+        .and_then(|data| data.online_spot(key).map(|spot| spot.net_type))
+        .or_else(|| crate::skate1::linked().and_then(|data| data.online_spot(key).map(|spot| spot.net_type)))
+}
+
+/// The teleport with this key in the linked data, with its world's stream and render location.
+#[must_use]
+pub fn linked_teleport(key: u64) -> Option<(&'static str, u64, Spot)> {
+    linked_areas().into_iter().find_map(|area| {
+        let (stream, location) = (area.spec.stream, area.render_location);
+        area.spots.into_iter().find(|spot| spot.key == key).map(|spot| (stream, location, spot))
+    })
 }
 
 /// Whether a linked area is one of Port Carverton's districts, not a downloadable content map.
@@ -1767,9 +1845,15 @@ pub fn world_stream_xml(stream: &str, suffix: &str) -> Option<Vec<u8>> {
 /// PC port: the records a linked Skate 3 world's stream file of type `suffix` selects from
 /// (`TileRecords`), with the world's stream XML of that type for Pres and Sim
 /// (`cGameAssetManager::UpdateGameStreamFileLoaded` 0x82477da8 loads none for textures). A
-/// malformed XML is reported and left out, as is one the world does not ship.
+/// malformed XML is reported and left out, as is one the world does not ship. Skate 1's city has
+/// its own disc's records.
 #[must_use]
 pub fn world_records(stream: &str, space: &skate2_formats::stream::CollectionSpace, suffix: &str) -> skate2_formats::stream_xml::TileRecords {
+    if crate::skate1::is_world(stream)
+        && let Some(data) = crate::skate1::linked()
+    {
+        return data.stream.records(suffix);
+    }
     let mut records = skate2_formats::stream_xml::TileRecords::new(space, suffix);
     if suffix.eq_ignore_ascii_case("Tex") {
         return records;
@@ -1783,7 +1867,7 @@ pub fn world_records(stream: &str, space: &skate2_formats::stream::CollectionSpa
 }
 
 /// Whether a world (`fe_locations.WorldFile`, an additional world's stream) is one of Skate 3's
-/// districts, which stand in place of San Vanelona: while one is loaded the city's collections
+/// districts or Skate 1's city, which stand in place of San Vanelona: while one is loaded the city's collections
 /// leave the simulation, presentation and texture selections, its proxies are not drawn and its
 /// living world and boundaries stand down.
 #[must_use]
@@ -1808,12 +1892,19 @@ pub fn is_scene(name: &str) -> bool {
 }
 static DISTRICT_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// Whether a Skate 3 district is loaded in San Vanelona's place: the WorldPainter paints no
+/// Whether a linked world, a Skate 3 district or Skate 1's city, is loaded in San Vanelona's place:
+/// the WorldPainter paints no
 /// region (Skate 3's regions name its own palette, which its data holds), and Skate 2's
 /// pedestrians and traffic take the default census over the district's own roads.
 #[must_use]
 pub fn district_active() -> bool {
     DISTRICT_ACTIVE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Whether that world is a Skate 3 district, whose painted layers name Skate 3's collections.
+#[must_use]
+pub fn skate3_district_active() -> bool {
+    district_active() && !crate::skate1::active()
 }
 
 /// The skater's bone a linked Skate 3 clothing model's helper bone follows. Skate 3's rig adds a
@@ -1884,12 +1975,12 @@ pub fn set_district_active(active: bool) {
     DISTRICT_ACTIVE.store(active, std::sync::atomic::Ordering::Relaxed);
 }
 
-/// A native streaming table's fixed capacity, four times over while Skate 3 data is linked: a
-/// district's collections join San Vanelona's registered ones (Industrial's Sim stream alone holds
-/// 1215), past the tables Skate 2 sized for its own city.
+/// A native streaming table's fixed capacity, four times over while Skate 3 or Skate 1 data is
+/// linked: a district's collections join San Vanelona's registered ones (Industrial's Sim stream
+/// alone holds 1215), past the tables Skate 2 sized for its own city.
 #[must_use]
 pub fn stream_capacity(native: usize) -> usize {
-    if linked().is_some() { native * 4 } else { native }
+    if is_linked() || crate::skate1::is_linked() { native * 4 } else { native }
 }
 
 /// The `material_character` collections Skate 3's clothing models name that Skate 2 lacks, with
@@ -1984,7 +2075,7 @@ pub fn is_linked() -> bool {
     IS_LINKED.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-/// How many times the host linked or unlinked Skate 3 data: a holder of what it read compares it
+/// How many times the host linked or unlinked Skate 3 or Skate 1 data: a holder of what it read compares it
 /// to read the data again.
 static LINK_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 #[must_use]
@@ -1996,6 +2087,11 @@ pub fn link_generation() -> u64 {
 pub fn set_linked(data: Option<Arc<Skate3Data>>) {
     IS_LINKED.store(data.is_some(), std::sync::atomic::Ordering::Relaxed);
     *LINKED.write().unwrap_or_else(PoisonError::into_inner) = data;
+    count_link();
+}
+
+/// [`link_generation`]'s next.
+pub(crate) fn count_link() {
     LINK_GENERATION.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
 }
 
@@ -2031,6 +2127,49 @@ mod tests {
         assert!(is_district_world("DIST_DownTown"));
         assert!(!is_district_world("BAM"));
         assert_eq!(district_spec("DIST_Industrial").map(|spec| spec.title), Some("Industrial District"));
+    }
+
+    /// The free skates over whole districts start where their named free skate does, and the keys
+    /// shared with Skate 3 Community Edition are its own at the places Skate 2's data cannot name.
+    #[test]
+    fn free_skates_are_shared_with_skate_3_community_edition() {
+        use crate::challenge::keys::hash64;
+        use crate::online::catalog::shared_place_key;
+        let spot = |name: &str, stream: &'static str, x: f32| {
+            let mut transform = [0.0; 16];
+            transform[12] = x;
+            OnlineSpot {
+                key: hash64(name),
+                game_type: FREE_SKATE_GAME_TYPE,
+                net_type: 8,
+                name: name.to_owned(),
+                title: name.to_owned(),
+                location: format!("{name}_locator"),
+                stream,
+                render_location: 1,
+                transform,
+            }
+        };
+        let mut spots = vec![
+            spot("freeskate_university_central", "DIST_University", 3.0),
+            spot("freeskate_downtown_west", "DIST_DownTown", 4.0),
+            spot("freeskate_dlc_maloof", "DIST_MaloofMoneyCup", 5.0),
+        ];
+        share_free_skates(&mut spots);
+        let keys: Vec<u64> = spots.iter().map(|spot| spot.key).collect();
+        assert_eq!(
+            keys,
+            [
+                hash64("freeskate_university_central"),
+                shared_place_key("freeskate_downtown_west"),
+                shared_place_key("freeskate_dlc_maloof"),
+                shared_place_key("whole_university"),
+            ],
+            "a district without its start has no whole map"
+        );
+        let (start, whole) = (&spots[0], &spots[3]);
+        assert!(whole.is_whole_map() && !start.is_whole_map());
+        assert_eq!((whole.title.as_str(), &whole.location, whole.stream, whole.transform), ("All of University", &start.location, start.stream, start.transform));
     }
 
     /// Skate 3's ids, which one float holds under `(float)(double)` (skate_indu_01's spot volumes

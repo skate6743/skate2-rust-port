@@ -362,3 +362,18 @@ fn locator_blocks_run_out_after_1024() {
     assert_eq!(man.locator_count(), 1024);
     assert!(man.locator(0x1000 + 1024).is_none());
 }
+
+#[test]
+fn a_grown_tree_keeps_its_nodes() {
+    let mut tree = LocatorKdTree::try_with_blocks(1).unwrap();
+    assert!(tree.insert(1, [0.0, 0.0]));
+    assert!(!tree.insert(2, [1.0, 0.0]));
+    tree.grow(3);
+    assert!(tree.insert(2, [1.0, 0.0]));
+    assert!(tree.insert(3, [2.0, 0.0]));
+    assert!(!tree.insert(4, [3.0, 0.0]));
+    for (id, x) in [(1, 0.0), (2, 1.0), (3, 2.0)] {
+        let found = tree.nearest([x, 0.0], &mut crate::reckoning_numeric::HostReckoningNumeric).unwrap();
+        assert_eq!(found.map(|(found, _)| found), Some(id));
+    }
+}

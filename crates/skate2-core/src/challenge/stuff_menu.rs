@@ -49,8 +49,8 @@ pub mod category {
     pub const SPAWN_POINTS: i32 = 23;
     pub const DLC_SPAWN_POINTS: i32 = 24;
     pub const DLC_CAREER: i32 = 25;
-    /// PC port: linked Skate 3 data's areas under the downloaded content (its districts, then
-    /// its downloadable content's maps, `crate::skate3::Skate3Data::districts` in order), each
+    /// PC port: the linked areas under the downloaded content (Skate 3's districts, its
+    /// downloadable content's maps, then Skate 1's city, `crate::skate3::linked_areas`), each
     /// listing its challenge map teleports: `crate::skate3::AREA_SLOTS` categories from this one.
     pub const SKATE3_FIRST_AREA: i32 = 26;
     /// `eFEStuffMenuCategory_Max`, past the port's Skate 3 areas.
@@ -58,7 +58,7 @@ pub mod category {
 }
 use category as cat;
 
-/// The linked Skate 3 areas' categories, in `crate::skate3::Skate3Data::districts` order.
+/// The linked areas' categories, in `crate::skate3::linked_areas` order.
 const SKATE3_DISTRICTS: [i32; crate::skate3::AREA_SLOTS] = [
     cat::SKATE3_FIRST_AREA,
     cat::SKATE3_FIRST_AREA + 1,
@@ -640,14 +640,13 @@ impl StuffMenu {
         }
     }
 
-    /// PC port: each linked Skate 3 area's teleports (`crate::skate3`: its districts', then its
-    /// downloadable content maps'), named by Skate 3's English strings; none without linked Skate
-    /// 3 data.
+    /// PC port: each linked area's teleports (`crate::skate3::linked_areas`), named by its game's
+    /// English strings; none without linked data.
     fn populate_skate3_districts(&mut self) {
-        let linked = crate::skate3::linked();
+        let areas = crate::skate3::linked_areas();
         for (index, category) in SKATE3_DISTRICTS.into_iter().enumerate() {
             self.clear(category);
-            let Some(district) = linked.as_ref().and_then(|data| data.districts.get(index)) else { continue };
+            let Some(district) = areas.get(index) else { continue };
             for spot in &district.spots {
                 self.push(category, spot.title.clone(), spot.key);
             }
@@ -797,7 +796,7 @@ impl StuffMenu {
     pub fn category_hal(&mut self, world: &World, category: i32) -> MenuText {
         if let Some(index) = SKATE3_DISTRICTS.iter().position(|&district| district == category) {
             let count = self.num_sub_menu_items(world, category);
-            let title = crate::skate3::linked().and_then(|data| data.districts.get(index).map(|district| district.spec.title)).unwrap_or_default();
+            let title = crate::skate3::linked_areas().get(index).map(|district| district.spec.title).unwrap_or_default();
             return MenuText::Copied(format!("{title} ({count})"));
         }
         match slot(category) {
@@ -1494,9 +1493,7 @@ impl ChallengeMap {
                 .db
                 .layout_text(class::FE_LOCATIONS, key, 2)
                 .map_or(MenuText::Empty, |name| MenuText::Copied(name.to_owned())),
-            Info::Skate3Location(key) => crate::skate3::linked()
-                .and_then(|data| data.spot(key).map(|(_, spot)| spot.title.clone()))
-                .map_or(MenuText::Empty, MenuText::Copied),
+            Info::Skate3Location(key) => crate::skate3::linked_teleport(key).map_or(MenuText::Empty, |(_, _, spot)| MenuText::Copied(spot.title)),
             Info::Challenge(key) | Info::Property(key) => match world
                 .db
                 .attribute(class::CHALLENGES, key, field::TITLE)

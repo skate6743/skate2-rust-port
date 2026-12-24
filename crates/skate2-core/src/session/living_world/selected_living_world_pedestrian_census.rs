@@ -57,8 +57,8 @@ where N::Error:std::fmt::Debug {
             let point=census.census.point_info::<std::convert::Infallible>(PopulationKind::Pedestrian,
                 [position[0],position[1],position[2]],census.vault,census.painter,census.cvars)
                 .map_err(|e|format!("prop point census: {e:?}"))?;
-            if point.spawn_minimum==0||count>=point.spawn_minimum||point.group==0{continue;}
-            let Some(key)=prop_target(point.group,source_key,census.vault)? else{continue;};
+            if point.spawn_minimum==0||count>=point.spawn_minimum||point.group.is_null(){continue;}
+            let Some(key)=prop_target(&point.group,source_key,census.vault)? else{continue;};
             let look=std::array::from_fn(|i|if offset>0.{position[i]-orientation[i]}else{position[i]+orientation[i]});
             let transform=crate::reckoning_numeric::try_look_at_up_eye(look,[0.,1.,0.,0.],position,numeric)
                 .map_err(|e|format!("prop pedestrian transform: {e:?}"))?;

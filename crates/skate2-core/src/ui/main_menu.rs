@@ -100,6 +100,8 @@ pub enum Selection {
     LinkDlc,
     /// PC: its Link Skate 3 Data; the owner opens the file picker for Skate 3's `default.xex`.
     LinkSkate3,
+    /// The same row for Skate 1's data.
+    LinkSkate1,
     /// PC: X on a linked pack; the owner unlinks the pack at this row.
     UnlinkDlc(usize),
     /// PC: row 7, Exit to Desktop.
@@ -611,6 +613,7 @@ impl Controller {
                 super::dlc_menu::Action::None => Selection::None,
                 super::dlc_menu::Action::Link => Selection::LinkDlc,
                 super::dlc_menu::Action::LinkSkate3 => Selection::LinkSkate3,
+                super::dlc_menu::Action::LinkSkate1 => Selection::LinkSkate1,
                 super::dlc_menu::Action::Unlink(row) => Selection::UnlinkDlc(row),
                 // OnUpdate 0x8265b990's SetState(22): the main menu again, its picker at row 0.
                 super::dlc_menu::Action::Back => {

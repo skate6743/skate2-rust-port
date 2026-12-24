@@ -667,9 +667,10 @@ impl<Effects: WorldStreamEffects> SelectedSessionTerrain<Effects> {
         use SelectedSessionTerrainError as E;
         let space = self.focus_space.as_ref().ok_or(E::Focus("simulation XSS missing"))?;
         let additional = self.additional.as_ref().and_then(additional::AdditionalWorld::selectable);
-        // A Skate 3 district alone is known, on Skate 3's tiles.
+        // A Skate 3 district alone is known, on Skate 3's tiles, or Skate 1's city on its own.
         let district = self.additional.as_ref().and_then(additional::AdditionalWorld::exclusive);
         let terrain = self.terrain.as_ref().ok_or(E::Pending)?;
+        use crate::streaming::area_loaded::HighTiles;
         let known = |id| match district {
             Some(district) => district.collections.iter().any(|entry| entry.lod == 0 && entry.id == id),
             None => std::iter::once(&**space).chain(additional).any(|space| space.collections.iter().any(|entry| entry.lod == 0 && entry.id == id)),
@@ -678,7 +679,10 @@ impl<Effects: WorldStreamEffects> SelectedSessionTerrain<Effects> {
             position,
             radius,
             crate::game_stream::StreamKind::Simulation,
-            district.is_some(),
+            match district {
+                Some(_) => HighTiles::of_district(self.additional.as_ref().and_then(additional::AdditionalWorld::exclusive_records).map(|(_, records)| records)),
+                None => HighTiles::Skate2,
+            },
             |id| Ok(!known(id) || terrain.collection_registered(id)),
             |at| Ok(self.focus_selection(at)?.iter().map(|collection| collection.id).collect()),
         )

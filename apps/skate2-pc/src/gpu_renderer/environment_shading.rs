@@ -26,6 +26,10 @@
 use super::{DEPTH_FORMAT, multisample, raster_state::RasterState};
 use std::sync::Arc;
 
+#[path = "skate1_shading.rs"]
+mod skate1;
+pub(crate) use skate1::Skate1Effect;
+
 /// `GlobalShaderData` subset read by these effects, in WGSL `Globals` order,
 /// then the WorldPainter-blended `material_sky/default` `m_params[0..2]`.
 pub(crate) const GLOBALS_SIZE: u64 = 464;
@@ -167,6 +171,8 @@ pub(crate) enum EnvironmentEffect {
     S3Tree,
     S3TreeAnimate,
     S3VertexAnimate,
+    /// A linked Skate 1 disc's world effect.
+    Skate1(Skate1Effect),
 }
 
 impl EnvironmentEffect {
@@ -229,6 +235,12 @@ impl EnvironmentEffect {
             "sky" => Self::S3Sky,
             other => return Self::from_manifest(other).or_else(|| Self::skate3_stand_in(other)),
         })
+    }
+
+    /// PC port: a linked Skate 1 disc's effect, by the manifest name its materials are bound under
+    /// (`skate2_core::skate1::materials`).
+    pub(crate) fn from_skate1_manifest(name: &str) -> Option<Self> {
+        Skate1Effect::named(name.strip_prefix(skate2_core::skate1::materials::MANIFEST)?).map(Self::Skate1)
     }
 
     /// Skate 3 world effects with no ported program, drawn by the nearest family (logged once
@@ -377,6 +389,7 @@ impl EnvironmentEffect {
             Self::S3TransparentReflective => &["diffuse", "specular", "lightmap", "environment"],
             Self::S3Tree | Self::S3VertexAnimate => &["diffuse", "lightmap"],
             Self::S3TreeAnimate => &["diffuse", "lightmap", "noise"],
+            Self::Skate1(_) => skate1::CHANNELS,
             // Skate 3's sky names no detail; its default fills the slot the program never reads.
             Self::Sky | Self::S3Sky => &["diffuse", "detail", "specular"],
             Self::DecalZBias => &["diffuse", "specular", "normal", "lightmap", "chromaticity"],
@@ -428,7 +441,8 @@ impl EnvironmentEffect {
             | Self::S3TransparentReflective
             | Self::S3Tree
             | Self::S3TreeAnimate
-            | Self::S3VertexAnimate => &[],
+            | Self::S3VertexAnimate
+            | Self::Skate1(_) => &[],
             Self::Base
             | Self::Decal
             | Self::S3Base
@@ -484,6 +498,7 @@ impl EnvironmentEffect {
             Self::S3TransparentReflective => (4, false),
             Self::S3Tree => (2, false),
             Self::S3TreeAnimate | Self::S3VertexAnimate => (4, false),
+            Self::Skate1(effect) => (if effect.is_sky() { 0 } else { 4 }, false),
         }
     }
 
@@ -561,6 +576,7 @@ pub(super) struct EnvironmentPipelines {
     s3_tree: Arc<wgpu::RenderPipeline>,
     s3_tree_animate: Arc<wgpu::RenderPipeline>,
     s3_vertex_animate: Arc<wgpu::RenderPipeline>,
+    skate1: skate1::Skate1Pipelines,
 }
 
 fn texture_entry(
@@ -1539,6 +1555,14 @@ impl EnvironmentPipelines {
                     ..target(wgpu::ColorWrites::COLOR)
                 },
             )),
+            skate1: skate1::Skate1Pipelines::new(
+                device,
+                &common,
+                (format, sample_count),
+                [globals_layout, &resources_layout],
+                mesh_attributes,
+                instance_stride,
+            ),
             simple_layout,
             base_layout,
             terrain_layout,
@@ -1605,6 +1629,7 @@ impl EnvironmentPipelines {
             EnvironmentEffect::S3Tree => &self.s3_tree,
             EnvironmentEffect::S3TreeAnimate => &self.s3_tree_animate,
             EnvironmentEffect::S3VertexAnimate => &self.s3_vertex_animate,
+            EnvironmentEffect::Skate1(effect) => return self.skate1.pipeline(effect),
         })
     }
 
@@ -1736,6 +1761,10 @@ impl EnvironmentPipelines {
             EnvironmentEffect::S3TreeAnimate => (
                 &self.s3_tree_animate_layout,
                 vec![&self.wrap_sampler, &self.clamp_sampler, &self.pass_reset_sampler],
+            ),
+            EnvironmentEffect::Skate1(_) => (
+                &self.skate1.material_layout,
+                vec![&self.wrap_sampler, &self.clamp_sampler, &self.cube_sampler],
             ),
         };
         let first_sampler = u32::try_from(views.len()).unwrap_or(u32::MAX);

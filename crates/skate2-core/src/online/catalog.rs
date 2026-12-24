@@ -17,6 +17,14 @@ const CHALLENGE_TYPE: u64 = 0x02B8_28CC_DB47_85E4;
 const LOCATION: u64 = 0xF1C6_D5FA_4A23_951E;
 const FE_LARGE_IMAGE: u64 = 0x7974_27ED_230C_9980;
 
+/// PC port addition: the key of an online place that Skate 2's data does not hold, or holds for
+/// another place: Skate 3 Community Edition's key of it, so that its players and this game's meet
+/// there.
+#[must_use]
+pub fn shared_place_key(name: &str) -> u64 {
+    crate::challenge::keys::hash64(&format!("skate3-native/{name}"))
+}
+
 /// `Sk8::Net::GetSk8ChallengeType` 0x827840b0: the game's `eChallengeTypes` of a network
 /// challenge type.
 #[must_use]
@@ -146,6 +154,16 @@ pub fn unranked_match_types(db: &AttribDb, valid_location: &dyn Fn(&str) -> bool
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The keys Skate 3 Community Edition's games of these places have.
+    #[test]
+    fn whole_maps_have_the_keys_of_skate_3_community_edition() {
+        assert_eq!(shared_place_key("whole_university"), 0x0e23_490a_dff9_a71b);
+        assert_eq!(shared_place_key("whole_downtown"), 0x78ff_e074_fbb3_30ef);
+        assert_eq!(shared_place_key("whole_industrial"), 0x61a0_5209_5f48_c070);
+        assert_eq!(shared_place_key("whole_sanvanelona"), 0x709b_11f7_05ce_25de);
+        assert_eq!(shared_place_key("whole_dlc_community_center"), 0x6e28_2bb7_a64b_22cb);
+    }
 
     /// With `SKATE2_GAME_ROOT`, the game's online 1-Ups are online challenges of their type, which
     /// the custom match lists.

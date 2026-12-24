@@ -104,13 +104,14 @@ impl<T, C> SelectedLiveSession<T, C> {
         if locations.is_empty() {
             return Err(error("free skate has no unlocked valid location"));
         }
-        // PC port: a linked Skate 3 data folder's districts (`crate::skate3`) are District choices
-        // after San Vanelona, each with its teleports, titled in Skate 3's English and named
-        // "Skate 3 <district>".
+        // PC port: the linked areas (`crate::skate3::linked_areas`) are District choices after San
+        // Vanelona, each with its teleports, titled in its game's English and named "Skate 3
+        // <district>" or "Skate 1 San Van".
         let mut areas = Vec::new();
-        if let Some(data) = crate::skate3::linked() {
+        let linked = crate::skate3::linked_areas();
+        if !linked.is_empty() {
             areas.push(freeskate_option::Area { label: "#San Vanelona".into(), locations: locations.clone() });
-            for district in data.districts.iter().filter(|district| !district.spots.is_empty()) {
+            for district in linked.iter().filter(|district| !district.spots.is_empty()) {
                 let locations = district
                     .spots
                     .iter()
@@ -122,7 +123,8 @@ impl<T, C> SelectedLiveSession<T, C> {
                     })
                     .collect();
                 let name = district.spec.title.trim_end_matches(" District");
-                areas.push(freeskate_option::Area { label: format!("#Skate 3 {name}"), locations });
+                let game = if crate::skate1::is_world(district.spec.stream) { 1 } else { 3 };
+                areas.push(freeskate_option::Area { label: format!("#Skate {game} {name}"), locations });
             }
         }
         let menu = self.main_menu.as_mut().ok_or_else(|| error("main menu absent"))?;
@@ -199,14 +201,13 @@ impl<T, C> SelectedLiveSession<T, C> {
         self.freeskate.pending_character = Some(game.character.marquee);
         self.apply_pending_character()?;
         let (db, table) = self.freeskate.data.as_ref().ok_or_else(|| error("free skate data absent"))?;
-        // PC port: a linked Skate 3 district's teleport (the Area row's, `crate::skate3`) starts at
-        // its locator, in its district, lit by the district's render location.
-        let skate3 = crate::skate3::linked();
-        let district = skate3
-            .as_deref()
-            .filter(|_| freeskate_option::location_world(db, game.location.key).is_none())
-            .and_then(|data| data.spot(game.location.key))
-            .map(|(district, spot)| (district.spec.stream, district.render_location, spot.transform));
+        // PC port: a linked area's teleport (the Area row's, `crate::skate3::linked_areas`) starts at
+        // its locator, in its area, lit by the area's render location.
+        let district = if freeskate_option::location_world(db, game.location.key).is_none() {
+            crate::skate3::linked_teleport(game.location.key).map(|(stream, location, spot)| (stream, location, spot.transform))
+        } else {
+            None
+        };
         if let Some((stream, location, start)) = district {
             self.map_travel_world = super::world_travel::TravelWorld::of_location(stream, location);
             self.map_travel = Some(start);
@@ -263,9 +264,9 @@ impl<T, C> SelectedLiveSession<T, C> {
         const CHALLENGE_GLOBAL_DATA: u64 = 0xA4F3_5B15_9D74_32B5;
         const LOCATION: u64 = 0xF1C6_D5FA_4A23_951E;
         const WORLD_LOCATION: u64 = 0x6C81_4DB5_9F16_EBD2;
-        // PC port: a linked Skate 3 data folder's game (`crate::skate3`) starts at its spot, in its
-        // district, lit by the district's render location.
-        if let Some(spot) = crate::skate3::linked().and_then(|data| data.online_spot(global_data).cloned()) {
+        // PC port: a game of the linked Skate 3 or Skate 1 data (`crate::skate3`, `crate::skate1`)
+        // starts at its spot, in its area, lit by the area's render location.
+        if let Some(spot) = crate::skate3::linked_online_spot(global_data) {
             return Ok((spot.transform, super::world_travel::TravelWorld::of_location(spot.stream, spot.render_location)));
         }
         let (db, table) = self.freeskate.data.as_ref().ok_or_else(|| error("party play data absent"))?;

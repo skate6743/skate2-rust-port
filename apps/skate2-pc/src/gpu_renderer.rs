@@ -2731,13 +2731,18 @@ impl GpuResourceBuilder {
     }
 
     pub fn upload_mesh(&self, geometry: &NativeMeshGeometry) -> RenderResult<GpuMesh> {
-        self.upload_mesh_storage(geometry, true, false)
+        self.upload_mesh_storage(geometry, true, LightingInputs::Declared)
     }
 
     /// World shader fetches supply (0,0,0,1) for an absent declaration
     /// element: D3D::PatchVertexShaderToMatchVertexDeclaration82c43eb0..ebc.
     pub(crate) fn upload_world_mesh(&self, geometry: &NativeMeshGeometry) -> RenderResult<GpuMesh> {
-        self.upload_mesh_storage(geometry, true, true)
+        self.upload_mesh_storage(geometry, true, LightingInputs::World)
+    }
+
+    /// PC port: a linked Skate 1 disc's world mesh, with the inputs its programs read.
+    pub(crate) fn upload_skate1_mesh(&self, geometry: &NativeMeshGeometry) -> RenderResult<GpuMesh> {
+        self.upload_mesh_storage(geometry, true, LightingInputs::Skate1)
     }
 
     /// Character upload replaces the vertex stream with a different stride.
@@ -2746,14 +2751,14 @@ impl GpuResourceBuilder {
         &self,
         geometry: &NativeMeshGeometry,
     ) -> RenderResult<GpuMesh> {
-        self.upload_mesh_storage(geometry, false, false)
+        self.upload_mesh_storage(geometry, false, LightingInputs::Declared)
     }
 
     fn upload_mesh_storage(
         &self,
         geometry: &NativeMeshGeometry,
         shared: bool,
-        world_vertex_defaults: bool,
+        inputs: LightingInputs,
     ) -> RenderResult<GpuMesh> {
         if geometry.positions.is_empty() || geometry.indices.is_empty() {
             return Err("cannot upload empty mesh".into());
@@ -2821,7 +2826,10 @@ impl GpuResourceBuilder {
             .iter()
             .flat_map(|v| v.to_ne_bytes())
             .collect::<Vec<_>>();
-        let lighting = lighting_stream(geometry, world_vertex_defaults)?;
+        let lighting = match inputs {
+            LightingInputs::Skate1 => Some(skate1_lighting_stream(geometry)),
+            _ => lighting_stream(geometry, inputs == LightingInputs::World)?,
+        };
         let allocation = if shared {
             self.mesh_arena
                 .lock()
@@ -3004,6 +3012,63 @@ impl GpuResourceBuilder {
             capacity,
         )
     }
+}
+
+/// How a mesh's vertex slot 2 is made.
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum LightingInputs {
+    /// What the mesh declares.
+    Declared,
+    /// With the world shaders' default for an absent TEXCOORD1.
+    World,
+    /// Skate 1's world programs' inputs ([`skate1_lighting_stream`]).
+    Skate1,
+}
+
+/// Two components of a direction on the octahedron, as `skate1_material.wgsl` unfolds it.
+fn fold_direction(direction: [f32; 3]) -> [f32; 2] {
+    let size = direction.iter().map(|v| v.abs()).sum::<f32>();
+    if size <= 0.0 {
+        return [0.0, 0.0];
+    }
+    let [x, y, z] = direction.map(|v| v / size);
+    if z >= 0.0 {
+        return [x, y];
+    }
+    [(1.0 - y.abs()).copysign(x), (1.0 - x.abs()).copysign(y)]
+}
+
+/// Skate 1's world programs read the lightmap's coordinates, a tangent and a binormal or a normal
+/// alone, and a decal's own coordinates (TEXCOORD2). The binormal, or the normal, goes folded in
+/// the lightmap lane's zw.
+fn skate1_lighting_stream(geometry: &NativeMeshGeometry) -> LightingStream {
+    const BINORMAL: VertexSemantic = VertexSemantic::Other { usage: 7, index: 0 };
+    let count = geometry.positions.len();
+    let find = |semantic: VertexSemantic| {
+        geometry.attributes.iter().find(|attribute| attribute.semantic == semantic).map(|attribute| &attribute.values)
+    };
+    let pairs = |semantic| match find(semantic) {
+        Some(NativeVertexAttributeValues::Float2(values)) if values.len() == count => values.clone(),
+        Some(NativeVertexAttributeValues::Float4(values)) if values.len() == count => values.iter().map(|v| [v[0], v[1]]).collect(),
+        _ => vec![[0.0; 2]; count],
+    };
+    let directions = |semantic| match find(semantic) {
+        Some(NativeVertexAttributeValues::Float3(values)) if values.len() == count => Some(values.clone()),
+        Some(NativeVertexAttributeValues::Float4(values)) if values.len() == count => Some(values.iter().map(|v| [v[0], v[1], v[2]]).collect()),
+        _ => None,
+    };
+    let lightmap = pairs(VertexSemantic::TextureCoordinate(1));
+    let decal = pairs(VertexSemantic::TextureCoordinate(2));
+    let frame = directions(VertexSemantic::Tangent(0)).zip(directions(BINORMAL));
+    let (tangents, folded) = frame.unwrap_or_else(|| {
+        (vec![[0.0; 3]; count], directions(VertexSemantic::Normal(0)).unwrap_or_else(|| vec![[0.0, 1.0, 0.0]; count]))
+    });
+    let mut bytes = Vec::with_capacity(count * 36);
+    for index in 0..count {
+        let lanes = lightmap[index].into_iter().chain(fold_direction(folded[index])).chain(tangents[index]).chain(decal[index]);
+        bytes.extend(lanes.flat_map(f32::to_ne_bytes));
+    }
+    LightingStream { bytes, components: 4, tangent: true, normal: false, decal_uv: true }
 }
 
 /// Vertex slot 2 contents for the original effects' TEXCOORD1, TANGENT and

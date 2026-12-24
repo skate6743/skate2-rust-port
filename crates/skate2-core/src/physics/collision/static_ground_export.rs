@@ -218,6 +218,8 @@ fn decode_job(job: &ResidentGroundJob) -> Result<ResidentGroundGeometry, Residen
         .expect("successful triangle export initializes its decode")
         .as_ref().map_err(Clone::clone)?;
     let features = native_features(mesh, decoded, &triangles)?;
+    #[cfg(feature = "skate3-runtime")]
+    let (triangles, features) = with_area(triangles, features);
     let features_ms = features_start.elapsed().as_secs_f64() * 1000.;
     crate::diagnostics::test_log::event("skate3_ground_mesh_decode", format_args!(
         "slot={:?} triangles={} triangle_ms={triangle_ms:.3} features_ms={features_ms:.3}",
@@ -228,6 +230,38 @@ fn decode_job(job: &ResidentGroundJob) -> Result<ResidentGroundGeometry, Residen
         features,
         owner: Arc::clone(&job.owner),
     })
+}
+
+/// PC port: the triangles Skate 3's triangle constructor takes, with their features. A linked
+/// Skate 1 disc's city has 42 of 2.7 million without area, which nothing can touch; the game's own
+/// maps have none.
+#[cfg(feature = "skate3-runtime")]
+fn with_area(triangles: Vec<MeshTriangle>, features: Vec<ResidentGroundFeatures>) -> (Vec<MeshTriangle>, Vec<ResidentGroundFeatures>) {
+    if triangles.iter().all(|triangle| has_area(&triangle.vertices)) {
+        return (triangles, features);
+    }
+    triangles.into_iter().zip(features).filter(|(triangle, _)| has_area(&triangle.vertices)).unzip()
+}
+
+/// Whether the constructor takes a triangle with these corners. One with a corner that is not a
+/// number passes, for the constructor to report.
+#[cfg(feature = "skate3-runtime")]
+fn has_area(corners: &[[f32; 3]; 3]) -> bool {
+    use skate3_core::{
+        math::Vector3,
+        physics::{board_world::WorldTriangle, contact::RetailContactMaterial},
+    };
+    /// Twice the area, squared, above which the constructor need not be asked.
+    const CLEAR: f32 = 1.0e-6;
+    let [a, b, c] = corners;
+    let edge = |to: &[f32; 3]| -> [f32; 3] { std::array::from_fn(|axis| to[axis] - a[axis]) };
+    let (one, other) = (edge(b), edge(c));
+    let normal = [(1, 2), (2, 0), (0, 1)].map(|(i, j)| one[i] * other[j] - one[j] * other[i]);
+    if normal.iter().map(|part| part * part).sum::<f32>() > CLEAR || corners.iter().flatten().any(|part| !part.is_finite()) {
+        return true;
+    }
+    let material = RetailContactMaterial { static_friction: 0., dynamic_friction: 0., restitution: 0. };
+    WorldTriangle::from_vertices(corners.map(|[x, y, z]| Vector3::new(x, y, z)), material, 0, 0, [0.; 3], 0.).is_some()
 }
 
 /// One rigidly placed mesh (a PC Object Dropper prop): the same native-order
@@ -364,4 +398,25 @@ fn native_features(
         primitive += 1;
     }
     Ok(features)
+}
+
+#[cfg(all(test, feature = "skate3-runtime"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_triangles_without_area_are_left_out() {
+        let triangle = |vertices| MeshTriangle { cluster_index: 0, unit_stream_offset: 0, vertices, group_id: None, surface_id: None };
+        let corners = [
+            [[0., 0., 0.], [1., 0., 0.], [0., 0., 1.]],
+            [[5., 1., 2.], [5., 1., 2.], [6., 1., 2.]],
+            [[0., 0., 0.], [1., 1., 1.], [2., 2., 2.]],
+            [[0., 0., 0.], [0.001, 0., 0.], [0., 0., 0.001]],
+        ];
+        let features = (0..4).map(|flags| ResidentGroundFeatures { flags, edge_cosines: [0.; 3] }).collect();
+        let (triangles, features) = with_area(corners.map(triangle).to_vec(), features);
+        assert_eq!(triangles.iter().map(|triangle| triangle.vertices).collect::<Vec<_>>(), [corners[0], corners[3]]);
+        assert_eq!(features.iter().map(|feature| feature.flags).collect::<Vec<_>>(), [0, 3]);
+        assert!(has_area(&[[f32::NAN, 0., 0.], [0.; 3], [0.; 3]]), "the constructor reports it");
+    }
 }

@@ -1,9 +1,10 @@
 //! NavMesh2 Fixup829c7a20 / GetMeshCell82e580c8 over retained arena bytes.
 //! Offsets are native fields, not a second navigation representation; a linked Skate 3 data
-//! folder's NavPower record is read into its own cells (`nav_power`).
+//! folder's NavPower record and a linked Skate 1's mesh are read into their own cells
+//! (`nav_power`).
 use crate::{
     simulation_inner_registry_asset::SimulationInnerRegistryAsset,
-    simulation_normal_arena_plan::{NAV_POWER_DATA_TYPE_ID, SimulationRegistryAssetKind},
+    simulation_normal_arena_plan::{NAV_POWER_DATA_TYPE_ID, SKATE1_NAV_MESH_DATA_TYPE_ID, SimulationRegistryAssetKind},
     world_painter_layer_asset::{
         LayerAssetError, quad_tree_lookup, referenced_object, vector, word,
     },
@@ -124,9 +125,14 @@ impl NavMeshAsset {
         if asset.kind != SimulationRegistryAssetKind::NavMesh {
             return Err(NavAssetError::WrongKind);
         }
-        if asset.object_type().map_err(|e| NavAssetError::Data(e.into()))? == NAV_POWER_DATA_TYPE_ID {
+        let object_type = asset.object_type().map_err(|e| NavAssetError::Data(e.into()))?;
+        if object_type == NAV_POWER_DATA_TYPE_ID || object_type == SKATE1_NAV_MESH_DATA_TYPE_ID {
             let bytes = asset.bytes().map_err(|e| NavAssetError::Data(e.into()))?;
-            let tile = nav_power::NavPowerTile::read(bytes)?;
+            let tile = if object_type == NAV_POWER_DATA_TYPE_ID {
+                nav_power::NavPowerTile::read(bytes)?
+            } else {
+                nav_power::skate1::read(bytes)?
+            };
             return Ok(Self { asset, nav_power: Some(tile) });
         }
         let result = Self { asset, nav_power: None };

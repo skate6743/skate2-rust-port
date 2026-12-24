@@ -323,6 +323,44 @@ impl RenderMeshData {
     }
 }
 
+impl RenderMeshData {
+    /// The same mesh as Skate 2's optimized form, `bytes` being the object it was parsed from:
+    /// one island, drawn by the mesh's own draw parameters. Skate 1's world meshes are of this
+    /// type.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RenderError`] when the draw parameters lie outside the object.
+    pub fn optimized(&self, bytes: &[u8]) -> Result<OptimizedRenderMeshData, RenderError> {
+        let start = as_usize(self.draw_parameters_offset)?;
+        let draw = counted_range(bytes, start, 1, DRAW_INDEXED_PARAMETERS_SIZE)?;
+        Ok(OptimizedRenderMeshData {
+            bounding_box: self.bounding_box,
+            vertex_count: self.vertex_count,
+            material: None,
+            vertex_descriptor: Some(self.vertex_descriptor),
+            mesh_helper: Some(self.mesh_helper),
+            index_buffer: self.index_buffer,
+            vertex_buffer: self.vertex_buffer,
+            island_count: 1,
+            island_areas: None,
+            island_bounding_boxes: None,
+            island_draw_parameters_offset: Some(self.draw_parameters_offset),
+            island_draw_parameters: vec![DrawIndexedParameters {
+                primitive_type: be_u32(draw, 0)?,
+                base_vertex_index: be_i32(draw, 4)?,
+                start_index: be_u32(draw, 8)?,
+                index_count: be_u32(draw, 12)?,
+            }],
+            remap_index_count: 0,
+            remap_table_offset: None,
+            remap_indices: Vec::new(),
+            blend_shape_names_offset: None,
+            blend_shapes: Vec::new(),
+        })
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct OptimizedRenderMeshData {
     pub bounding_box: AxisAlignedBox,

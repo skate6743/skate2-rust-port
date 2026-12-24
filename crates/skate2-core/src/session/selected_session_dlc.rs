@@ -31,6 +31,12 @@ impl<T, C> SelectedLiveSession<T, C> {
         std::mem::take(&mut self.skate3_link_request)
     }
 
+    /// Link Skate 1 Data was selected since the last call: as [`Self::take_skate3_link_request`],
+    /// for Skate 1's.
+    pub fn take_skate1_link_request(&mut self) -> bool {
+        std::mem::take(&mut self.skate1_link_request)
+    }
+
     /// X on a linked pack since the last call: the row of the pack the host unlinks, then
     /// answers [`SelectedLiveSession::dlc_linked`] with the packs left.
     pub fn take_dlc_unlink_request(&mut self) -> Option<usize> {
@@ -53,6 +59,7 @@ impl<T, C> SelectedLiveSession<T, C> {
             self.freeskate.data = None;
             self.online.locations = None;
             self.online.skate3_locations = None;
+            self.online.skate1_locations = None;
             // The server's matchmaking and lobby browser offer games at the new content's
             // challenges as well.
             if self.online.signed_in()

@@ -233,6 +233,10 @@ pub struct TileRecords {
     registered: HashMap<u64, usize>,
     /// Each registered collection's record: the XSS indices of the collections it selects.
     records: HashMap<u64, Vec<usize>>,
+    /// The records were given whole ([`Self::authored`]): a texture focus keeps all of one.
+    whole: bool,
+    /// What the collections' names have before the tile's centre.
+    name: &'static str,
 }
 
 impl TileRecords {
@@ -270,7 +274,21 @@ impl TileRecords {
                 (entry.id, held)
             })
             .collect();
-        Self { suffix: suffix.to_owned(), tile, registered, records }
+        Self { suffix: suffix.to_owned(), tile, registered, records, whole: false, name: "" }
+    }
+
+    /// Records given whole, by the ID of each tile's high collection name: a linked Skate 1
+    /// disc's ([`crate::skate1_stream`]). `tile` is the tile size and its centres' offset, `name`
+    /// what the collections' names have before the centre.
+    #[must_use]
+    pub fn authored(suffix: &str, name: &'static str, tile: (i32, i32), records: HashMap<u64, Vec<usize>>) -> Self {
+        Self { suffix: suffix.to_owned(), tile: Some(tile), registered: HashMap::new(), records, whole: true, name }
+    }
+
+    /// Whether the records were given whole ([`Self::authored`]).
+    #[must_use]
+    pub fn is_whole(&self) -> bool {
+        self.whole
     }
 
     /// A stream XML's tiles (`data\stream\<world>_<type>.xml`), as `cStreamFile::Update` reads
@@ -317,7 +335,7 @@ impl TileRecords {
             Some(cell.wrapping_mul(size).wrapping_add(offset))
         };
         let (x, z) = (center(focus[0])?, center(focus[2])?);
-        Some(rw_hash64_string(&format!("c{}_{x}_{z}_high", self.suffix)))
+        Some(rw_hash64_string(&format!("c{}_{}{x}_{z}_high", self.suffix, self.name)))
     }
 
     /// `cAssetStreamSystem::FindCollections` (0x8247b3a0) on this stream file at `focus`: the
@@ -341,7 +359,7 @@ impl TileRecords {
             .map(|&index| space.focus_collection(index, focus))
             .collect();
         selected.sort_by(|left, right| square(left).total_cmp(&square(right)));
-        if self.suffix.eq_ignore_ascii_case("Tex") {
+        if self.suffix.eq_ignore_ascii_case("Tex") && !self.whole {
             selected.truncate(SKATE3_TEXTURE_FOCUS_COLLECTIONS);
         }
         selected

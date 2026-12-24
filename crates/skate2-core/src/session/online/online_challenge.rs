@@ -2124,7 +2124,7 @@ impl<T, C> SelectedLiveSession<T, C> {
     /// screen fades go to black where Skate 2's go to white, over the same timing.
     #[must_use]
     pub fn online_skate3_round(&self) -> bool {
-        self.online.round.is_some() && self.online_game_is_skate3()
+        self.online.round.is_some() && self.online_game_is_linked()
     }
 
     /// `ChallengeLoadState` holds the simulation (`kPAUSE_STATE_ONLINE` with `Net::PauseGame`).

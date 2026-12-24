@@ -206,17 +206,18 @@ impl<T, C> SelectedLiveSession<T, C> {
         let created = created_skater_record()?.is_some();
         let characters = freeskate_option::characters(&db, &world.unlockables, created.then_some(name.as_str()));
         let mut locations = Game::ALL.map(|game| party_play::locations(&db, &world.unlockables, game, &points));
-        // PC port: a linked Skate 3 data folder's games of each kind follow the game's own
-        // (`crate::skate3`), titled in Skate 3's English as the online Map Pool's are.
-        if let Some(data) = crate::skate3::linked() {
-            for (game, list) in Game::ALL.into_iter().zip(locations.iter_mut()) {
-                let Some(net_type) = crate::online::catalog::net_challenge_type(game.challenge_type()) else { continue };
-                list.extend(data.online_spots(net_type).into_iter().map(|spot| party_play::Location {
-                    key: spot.key,
-                    title: format!("#{}", spot.title),
-                    image: crate::skate3::LOCATION_IMAGE.to_owned(),
-                }));
-            }
+        // PC port: the linked Skate 3 and Skate 1 data's games of each kind follow the game's own
+        // (`crate::skate3`, `crate::skate1`), titled in English as the online Map Pool's are.
+        let (skate3, skate1) = (crate::skate3::linked(), crate::skate1::linked());
+        for (game, list) in Game::ALL.into_iter().zip(locations.iter_mut()) {
+            let Some(net_type) = crate::online::catalog::net_challenge_type(game.challenge_type()) else { continue };
+            let of_skate3 = skate3.iter().flat_map(|data| data.online_spots(net_type));
+            let of_skate1 = skate1.iter().flat_map(|data| data.online_spots(net_type));
+            list.extend(of_skate3.chain(of_skate1).map(|spot| party_play::Location {
+                key: spot.key,
+                title: format!("#{}", spot.title),
+                image: crate::skate3::LOCATION_IMAGE.to_owned(),
+            }));
         }
         if std::env::var_os("SKATE2_DIAGNOSTIC_PARTY_PLAY_LIST").is_some() {
             let all = world.unlockables.is_unlocked(crate::challenge::unlockables::category::LOCATIONS, crate::challenge::unlockables::string_hash("all_locations_unlock"), true);

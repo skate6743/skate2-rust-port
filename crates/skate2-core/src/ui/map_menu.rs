@@ -33,8 +33,7 @@ pub enum MapCategory {
 }
 
 impl MapCategory {
-    /// PC port: the linked Skate 3 areas' categories, in `crate::skate3::Skate3Data::districts`
-    /// order.
+    /// PC port: the linked areas' categories, in `crate::skate3::linked_areas` order.
     pub const SKATE3_AREAS: [Self; crate::skate3::AREA_SLOTS] = [
         Self::Skate3Area0,
         Self::Skate3Area1,
@@ -295,15 +294,13 @@ impl MapMenuController {
     }
 }
 
-/// PC port: a linked Skate 3 data folder's areas' teleports (`crate::skate3`): its districts',
-/// then its downloadable content maps', each under its area's category and titled in Skate 3's
-/// English, as the career's map lists them. None draws a map icon: its place is in its area's
+/// PC port: the linked areas' teleports (`crate::skate3::linked_areas`), each under its area's
+/// category and titled in its game's English, as the career's map lists them. None draws a map icon: its place is in its area's
 /// world, not on this map.
 #[must_use]
 pub fn skate3_locations() -> Vec<MapLocation> {
-    let Some(data) = crate::skate3::linked() else { return Vec::new() };
     let mut locations = Vec::new();
-    for (district, &category) in data.districts.iter().zip(&MapCategory::SKATE3_AREAS) {
+    for (district, &category) in crate::skate3::linked_areas().iter().zip(&MapCategory::SKATE3_AREAS) {
         locations.extend(district.spots.iter().map(|spot| MapLocation {
             key: spot.key,
             localization_key: format!("#{}", spot.title),

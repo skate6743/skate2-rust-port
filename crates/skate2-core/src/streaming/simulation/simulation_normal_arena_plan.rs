@@ -48,6 +48,8 @@ pub const NAV_MESH_2_DATA_TYPE_ID: u32 = 0x00eb_0022;
 /// Skate 3's `RWOBJECTTYPE_NAVPOWERDATA`, which its Sim tiles carry in place of NavMesh2: a
 /// linked Skate 3 data folder's pedestrian navigation (see `living_world_nav_power`).
 pub const NAV_POWER_DATA_TYPE_ID: u32 = 0x00eb_0027;
+/// Skate 1's navigation mesh, in a linked Skate 1's Sim arenas (see `living_world_nav_skate1`).
+pub const SKATE1_NAV_MESH_DATA_TYPE_ID: u32 = skate2_formats::skate1_stream::NAV_MESH;
 
 /// One owned arena and its currently reconstructed normal `RegArena` slice.
 ///
@@ -951,8 +953,8 @@ const fn registry_kind(raw_object_type: u32) -> Option<SimulationRegistryAssetKi
         | WORLD_PAINTER_DATA_TYPE_ID_10
         | WORLD_PAINTER_DATA_TYPE_ID_11 => SimulationRegistryAssetKind::WorldPainter,
         // PC port: Skate 3's own RegArena hands a NavPower graph to its NavPower runtime; here it
-        // joins the MeshStore like a NavMesh2 tile.
-        NAV_MESH_2_DATA_TYPE_ID | NAV_POWER_DATA_TYPE_ID => SimulationRegistryAssetKind::NavMesh,
+        // joins the MeshStore like a NavMesh2 tile, as Skate 1's mesh does.
+        NAV_MESH_2_DATA_TYPE_ID | NAV_POWER_DATA_TYPE_ID | SKATE1_NAV_MESH_DATA_TYPE_ID => SimulationRegistryAssetKind::NavMesh,
         RAIN_DATA_TYPE_ID => SimulationRegistryAssetKind::Rain,
         AI_PATH_DATA_TYPE_ID => SimulationRegistryAssetKind::AiPath,
         WAYPOINT_DATA_TYPE_ID => SimulationRegistryAssetKind::Waypoint,

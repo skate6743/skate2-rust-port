@@ -430,6 +430,10 @@ impl<T, C> SelectedLiveSession<T, C> {
         let here = self.loaded_additional_world().map(str::to_owned);
         let mut nearest: Vec<(f32, u64, String)> = Vec::new();
         for location in self.online_challenge_list_all(challenge::ONLINE_FREE_SKATE)? {
+            // A whole map's own place holds every skater in it: the search is for the location.
+            if self.online_is_whole_map(location.key)? {
+                continue;
+            }
             let world = self.online_challenge_world(location.key)?.and_then(|(key, file)| match TravelWorld::of_location(&file, key) {
                 TravelWorld::Additional { file, .. } => Some(file),
                 TravelWorld::Main | TravelWorld::Keep => None,
@@ -443,7 +447,7 @@ impl<T, C> SelectedLiveSession<T, C> {
                 continue;
             }
             let Ok((_, transform)) = self.online_key_location(location.key) else { continue };
-            let name = match Self::skate3_online_spot(location.key) {
+            let name = match Self::linked_online_spot(location.key) {
                 Some(spot) => spot.name,
                 None => {
                     let (db, _) = self.freeskate.data.as_ref().ok_or_else(|| error("data absent"))?;
@@ -483,7 +487,7 @@ impl<T, C> SelectedLiveSession<T, C> {
             Ok(None) => return "none".to_owned(),
             Err(failure) => return format!("failed: {failure:?}"),
         };
-        let name = match Self::skate3_online_spot(key) {
+        let name = match Self::linked_online_spot(key) {
             Some(spot) => Some(spot.name),
             None => self
                 .freeskate

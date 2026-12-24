@@ -70,10 +70,14 @@ fn spawn_sim_collection(mounts: &MountSet) -> RenderResult<CollectionId> {
         .map(|entry| CollectionId(entry.id))
         .ok_or_else(|| format!("{filename} absent from BAM_Sim.xsm").into())
 }
-/// The Downloadable Content screen's packs: the linked downloadable content's, then linked Skate
-/// 3 data's.
-fn linked_packs(dlc: &crate::dlc_link::DlcLinks, skate3: &crate::skate3_link::Skate3Link) -> Vec<skate2_core::ui::dlc_menu::Pack> {
-    dlc.packs().into_iter().chain(skate3.pack()).chain(skate3.dlc_packs()).collect()
+/// The Downloadable Content screen's packs: the linked downloadable content's, linked Skate 3
+/// data's, then linked Skate 1 data's.
+fn linked_packs(
+    dlc: &crate::dlc_link::DlcLinks,
+    skate3: &crate::skate3_link::Skate3Link,
+    skate1: &crate::skate1_link::Skate1Link,
+) -> Vec<skate2_core::ui::dlc_menu::Pack> {
+    dlc.packs().into_iter().chain(skate3.pack()).chain(skate3.dlc_packs()).chain(skate1.pack()).collect()
 }
 
 const MAX_TICKS_PER_REDRAW: u32 = 4;
@@ -350,6 +354,7 @@ pub(crate) fn run(root: &std::path::Path) -> RenderResult<()> {
     let dlc = crate::dlc_link::DlcLinks::mount_linked(&mounts);
     // PC: a linked Skate 3 folder's districts join after the downloadable content.
     let skate3 = crate::skate3_link::Skate3Link::mount_linked(&mounts);
+    let skate1 = crate::skate1_link::Skate1Link::mount_linked(&mounts);
     let terrain_catalog = WorldStreamCatalog::new();
     // `SyncLoadProxyWorldStream`'s order and proxy map precede the world
     // stream, whose `AddHighCollection` calls fill the high-to-proxy map.
@@ -384,7 +389,7 @@ pub(crate) fn run(root: &std::path::Path) -> RenderResult<()> {
     // address before moving the window client into winit's event callback.
     let mut session = Box::new(PcSession::new(Arc::clone(&mounts), root));
     session.set_career_calendar(crate::local_calendar::now);
-    session.set_linked_dlc(linked_packs(&dlc, &skate3));
+    session.set_linked_dlc(linked_packs(&dlc, &skate3, &skate1));
     let first_test = SelectedControlledBootPolicy {
         spawn_policy: SelectedSpawnPolicy::AuthoredSelectedLocation,
         marquee: DEFAULT_MARQUEE_ID,
@@ -472,6 +477,7 @@ pub(crate) fn run(root: &std::path::Path) -> RenderResult<()> {
         update: crate::game_update::GameUpdate::start(),
         dlc,
         skate3,
+        skate1,
         song_picker: crate::song_picker::SongPicker::default(),
         custom_songs: 0,
         clipboard: crate::clipboard::Clipboard::default(),
@@ -574,6 +580,8 @@ struct LiveSkatingClient {
     dlc: crate::dlc_link::DlcLinks,
     /// PC: the linked Skate 3 data and its picker.
     skate3: crate::skate3_link::Skate3Link,
+    /// PC: the linked Skate 1 data and its picker.
+    skate1: crate::skate1_link::Skate1Link,
     /// PC: the music player's Add Song picker, and the custom songs the music system was last
     /// given (`custom_songs::generation`).
     song_picker: crate::song_picker::SongPicker,
@@ -4178,6 +4186,9 @@ impl LiveSkatingClient {
         if self.session.take_skate3_link_request() {
             self.skate3.open_picker();
         }
+        if self.session.take_skate1_link_request() {
+            self.skate1.open_picker();
+        }
         // PC: the music player's Add Song: the file picker, then the picked file's names.
         if self.session.take_song_picker_request() {
             self.song_picker.open();
@@ -4188,6 +4199,7 @@ impl LiveSkatingClient {
         if let Some(row) = self.session.take_dlc_unlink_request() {
             let dlc_count = self.dlc.packs().len();
             let skate3_row = usize::from(self.skate3.pack().is_some());
+            let skate1_row = dlc_count + skate3_row + self.skate3.dlc_packs().len();
             // A Skate 3 pack's row: the data is read again without it, and the Skate 3 link's
             // poll below reports the unlink.
             let pending = row >= dlc_count + skate3_row && self.skate3.unlink_dlc(row - dlc_count - skate3_row);
@@ -4196,11 +4208,13 @@ impl LiveSkatingClient {
                     self.dlc.unlink(row)
                 } else if row == dlc_count && skate3_row == 1 {
                     Some(self.skate3.unlink())
+                } else if row == skate1_row && self.skate1.pack().is_some() {
+                    Some(self.skate1.unlink())
                 } else {
                     None
                 };
                 let changed = report.is_some();
-                self.session.dlc_linked(linked_packs(&self.dlc, &self.skate3), report.unwrap_or_else(|| "#No DLC was unlinked.".to_owned()), changed);
+                self.session.dlc_linked(linked_packs(&self.dlc, &self.skate3, &self.skate1), report.unwrap_or_else(|| "#No DLC was unlinked.".to_owned()), changed);
             }
         }
         match self.dlc.poll(&mut self.skate3) {
@@ -4209,14 +4223,21 @@ impl LiveSkatingClient {
                 if changed {
                     view.add_dlc_strings();
                 }
-                self.session.dlc_linked(linked_packs(&self.dlc, &self.skate3), report, changed);
+                self.session.dlc_linked(linked_packs(&self.dlc, &self.skate3, &self.skate1), report, changed);
             }
             None => {}
         }
         match self.skate3.poll() {
             Some(crate::dlc_link::LinkProgress::Picked(any)) => self.session.dlc_picked(any),
             Some(crate::dlc_link::LinkProgress::Linked(report, changed)) => {
-                self.session.dlc_linked(linked_packs(&self.dlc, &self.skate3), report, changed);
+                self.session.dlc_linked(linked_packs(&self.dlc, &self.skate3, &self.skate1), report, changed);
+            }
+            None => {}
+        }
+        match self.skate1.poll() {
+            Some(crate::dlc_link::LinkProgress::Picked(any)) => self.session.dlc_picked(any),
+            Some(crate::dlc_link::LinkProgress::Linked(report, changed)) => {
+                self.session.dlc_linked(linked_packs(&self.dlc, &self.skate3, &self.skate1), report, changed);
             }
             None => {}
         }

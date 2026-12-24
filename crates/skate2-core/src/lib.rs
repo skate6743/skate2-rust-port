@@ -17,6 +17,8 @@ pub mod challenge;
 pub mod dlc;
 #[path = "skate3/skate3.rs"]
 pub mod skate3;
+#[path = "skate1/skate1.rs"]
+pub mod skate1;
 pub mod nis;
 #[path = "session/edit_skater_profile.rs"]
 pub mod edit_skater_profile;
@@ -185,6 +187,8 @@ mod pedestrian_ground_batches;
 mod pedestrian_execution_queries;
 #[path = "living_world/pedestrians/pedestrian_ground_dmo_batches.rs"]
 mod pedestrian_ground_dmo_batches;
+#[path = "living_world/pedestrians/pedestrian_ground_skate1.rs"]
+mod pedestrian_ground_skate1;
 #[path = "animation/graphs/pedestrian_motion_delegate.rs"]
 mod pedestrian_motion_delegate;
 #[path = "living_world/pedestrians/pedestrian_volume_batches.rs"]

@@ -58,9 +58,42 @@ impl CensusRandom for LiveCensusRandom<'_> {
             .map_err(CensusRandomError::Manager)
     }
 }
+/// Who a point's population is drawn from.
+#[derive(Debug, PartialEq)]
+pub(crate) enum CategoryGroup {
+    /// A `livingworld_categorygroups` collection.
+    Collection(u64),
+    /// PC port: the categories of Skate 1's own group there, each with its share.
+    Skate1(Vec<(u64, f32)>),
+}
+impl CategoryGroup {
+    pub(crate) fn is_null(&self) -> bool {
+        match self {
+            Self::Collection(key) => *key == 0,
+            Self::Skate1(members) => members.is_empty(),
+        }
+    }
+    /// Its categories in order, each with its `SpawnProbability`.
+    fn members(&self, vault: &Arc<AttributeRuntimeVault>) -> Result<Vec<(u64, f32)>, AttributeRuntimeError> {
+        let key = match self {
+            Self::Collection(key) => *key,
+            Self::Skate1(members) => return Ok(members.clone()),
+        };
+        let group = vault.instance(GROUPS_CLASS, key);
+        let Some(members) = group.try_reference_members(MEMBERS, true)? else {
+            return Ok(Vec::new());
+        };
+        Ok((0..members.len())
+            .map(|index| {
+                let member = members.get(index).expect("member within count");
+                (read_u64(member, 8), f32::from_bits(read_u32(member, 24)))
+            })
+            .collect())
+    }
+}
 #[derive(Debug, PartialEq)]
 pub(crate) struct PointCensus {
-    pub(crate) group: u64,
+    pub(crate) group: CategoryGroup,
     pub(crate) spawn_minimum: u32,
 }
 impl CensusState {
@@ -73,20 +106,39 @@ impl CensusState {
         cvars: &InputCvarReferences,
     ) -> Result<PointCensus, CensusTargetError<RandomError>> {
         use CensusTargetError as E;
-        let mut result = PointCensus {
-            group: 0xd7ed_bd36_2d7d_2152,
-            spawn_minimum: 0,
-        };
+        let mut group = 0xd7ed_bd36_2d7d_2152;
+        let mut spawn_minimum = 0;
         let (layer, fallback, slider) = match kind {
             PopulationKind::Pedestrian => (2, 0x5b6a_0051_dd6a_295c, self.pedestrian_slider),
             PopulationKind::Vehicle => (3, 0x8be1_d151_f9da_2d29, self.vehicle_slider),
         };
+        // PC port: Skate 1's city paints its own census and classes (`skate1::population`), which
+        // its GetPointCensusInfo reads as this one does and scales by the same settings.
+        if crate::skate3::district_active()
+            && let Some(data) = crate::skate1::linked().filter(|_| crate::skate1::active())
+        {
+            use crate::skate1::population;
+            let (census, classes) = population::layers(kind);
+            let region = |layer: usize| -> Result<u32, E<RandomError>> {
+                painter.try_skate1_region(layer, [position[0], position[2]]).map_err(E::Painter)
+            };
+            let mut spawn_minimum = population::minimum(&data.db, kind, region(census)?);
+            if !cvars.try_ignore_fe_census_sliders().map_err(E::Cvar)? {
+                spawn_minimum = (spawn_minimum as f32 * slider) as u32;
+            }
+            let members = if spawn_minimum == 0 {
+                Vec::new()
+            } else {
+                population::members(&data.db, region(classes)?, |category| !vault.instance(CATEGORIES_CLASS, category).is_null())
+            };
+            return Ok(PointCensus { group: CategoryGroup::Skate1(members), spawn_minimum });
+        }
         // PC port: inside a linked Skate 3 district, TU3's GetPointCensusInfo (0x826b8a28) reads
         // the district's painted layer: its key names a census of Skate 3's database, and an
         // unpainted point (key 0) has none, so nothing spawns there. The census's spawn minimum
         // stands; Skate 3's groups name Skate 3's people, so the default census's group stands
         // in for who spawns.
-        let skate3_minimum = if crate::skate3::district_active() {
+        let skate3_minimum = if crate::skate3::skate3_district_active() {
             let key = painter
                 .try_skate3_key(layer, [position[0], position[2]])
                 .map_err(E::Painter)?;
@@ -118,20 +170,20 @@ impl CensusState {
                 .try_cached_layout_field(0, 32)
                 .map_err(E::Attribute)?
             {
-                result.group = read_u64(layout.bytes(), 8);
-                result.spawn_minimum = read_u32(layout.bytes(), 24);
+                group = read_u64(layout.bytes(), 8);
+                spawn_minimum = read_u32(layout.bytes(), 24);
             } else {
                 // Generated constructor uses DefaultDataArea(32), all zero.
-                result.group = 0;
+                group = 0;
             }
         }
         if let Some(minimum) = skate3_minimum {
-            result.spawn_minimum = minimum;
+            spawn_minimum = minimum;
         }
         if !cvars.try_ignore_fe_census_sliders().map_err(E::Cvar)? {
-            result.spawn_minimum = (result.spawn_minimum as f32 * slider) as u32;
+            spawn_minimum = (spawn_minimum as f32 * slider) as u32;
         }
-        Ok(result)
+        Ok(PointCensus { group: CategoryGroup::Collection(group), spawn_minimum })
     }
     pub(crate) fn target<R: CensusRandom>(
         &self,
@@ -151,25 +203,23 @@ impl CensusState {
         if point.spawn_minimum == 0 || captured_count >= point.spawn_minimum {
             return Ok(None);
         }
-        let group = vault.instance(GROUPS_CLASS, point.group);
-        let members = group
-            .try_reference_members(MEMBERS, true)
-            .map_err(E::Attribute)?;
-        let members = members
-            .filter(|m| m.len() != 0)
-            .ok_or(E::EmptyGroup(point.group))?;
-        if members.len() > 32 {
-            return Err(E::ProbabilityCapacity(members.len()));
+        let members = point.group.members(vault).map_err(E::Attribute)?;
+        if members.is_empty() {
+            return match point.group {
+                CategoryGroup::Collection(key) => Err(E::EmptyGroup(key)),
+                // Skate 1's GetCensusTargetInfo spawns nobody there.
+                CategoryGroup::Skate1(_) => Ok(None),
+            };
         }
-        let probabilities: Vec<f32> = (0..members.len())
-            .map(|i| f32::from_bits(read_u32(members.get(i).expect("member within count"), 24)))
-            .collect();
+        if members.len() > 32 {
+            return Err(E::ProbabilityCapacity(u32::try_from(members.len()).unwrap_or(u32::MAX)));
+        }
+        let probabilities: Vec<f32> = members.iter().map(|&(_, probability)| probability).collect();
         let word = random.global_word().map_err(E::Random)?;
         let Some(index) = discrete_choice(&probabilities, word) else {
             return Ok(None);
         };
-        let category_key = read_u64(members.get(index as u32).expect("selected group"), 8);
-        let category = vault.instance(CATEGORIES_CLASS, category_key);
+        let category = vault.instance(CATEGORIES_CLASS, members[index].0);
         let Some(entities) = category
             .try_reference_members(MEMBERS, false)
             .map_err(E::Attribute)?
@@ -260,36 +310,31 @@ pub(crate) fn scaled_discrete_choice(probabilities:&[f32],total:f32,random_word:
 ///8272199c..82721be4 prop-specific population selection. Group weighting is
 ///multiplied by each member entity's FIRST matching prop-use probability.
 ///Unlike ordinary target(), every category member is considered in order.
-pub(crate) fn prop_target(group_key:u64,source_key:u64,vault:&Arc<AttributeRuntimeVault>)
+pub(crate) fn prop_target(group:&CategoryGroup,source_key:u64,vault:&Arc<AttributeRuntimeVault>)
     ->Result<Option<u64>,String>{
     const USE:u64=0xf893_23e4_20a6_aaa3;
     const USE_TYPE:u64=0xe4aa_c2ea_bc05_3d0a;
-    let group=vault.instance(GROUPS_CLASS,group_key);
     let mut keys=Vec::new();
     let mut probabilities=Vec::new();
     let mut total=0.;
-    if let Some(groups)=group.try_reference_members(MEMBERS,true).map_err(|e|e.to_string())?{
-        for index in 0..groups.len(){
-            let member=groups.get(index).ok_or("prop category group member absent")?;
-            let category=vault.instance(CATEGORIES_CLASS,read_u64(member,8));
-            let group_weight=f32::from_bits(read_u32(member,24));
-            let Some(entities)=category.try_reference_members(MEMBERS,false).map_err(|e|e.to_string())?
-                else{continue;};
-            for index in 0..entities.len(){
-                let entity_key=read_u64(entities.get(index).ok_or("prop category entity absent")?,8);
-                let entity=vault.instance(crate::living_world_grind_services::dmo_objects::ENTITIES_CLASS,entity_key);
-                for index in 0..entity.try_length(USE).map_err(|e|e.to_string())?{
-                    let key=entity.try_array_field_data(USE,index,USE_TYPE,32,8..16).map_err(|e|e.to_string())?
-                        .map_or(0,|d|u64::from_be_bytes(d.bytes().try_into().expect("prop key")));
-                    // Native reads probability before comparing full64 key.
-                    let probability=entity.try_array_field_data(USE,index,USE_TYPE,32,24..28).map_err(|e|e.to_string())?
-                        .map_or(0.,|d|f32::from_be_bytes(d.bytes().try_into().expect("prop probability")));
-                    if key!=source_key{continue;}
-                    if keys.len()==32{return Err("native prop census probability capacity32 exceeded".into());}
-                    let weight=probability*group_weight;
-                    keys.push(entity_key);probabilities.push(weight);total=weight+total;
-                    break;
-                }
+    for (category,group_weight) in group.members(vault).map_err(|e|e.to_string())?{
+        let category=vault.instance(CATEGORIES_CLASS,category);
+        let Some(entities)=category.try_reference_members(MEMBERS,false).map_err(|e|e.to_string())?
+            else{continue;};
+        for index in 0..entities.len(){
+            let entity_key=read_u64(entities.get(index).ok_or("prop category entity absent")?,8);
+            let entity=vault.instance(crate::living_world_grind_services::dmo_objects::ENTITIES_CLASS,entity_key);
+            for index in 0..entity.try_length(USE).map_err(|e|e.to_string())?{
+                let key=entity.try_array_field_data(USE,index,USE_TYPE,32,8..16).map_err(|e|e.to_string())?
+                    .map_or(0,|d|u64::from_be_bytes(d.bytes().try_into().expect("prop key")));
+                // Native reads probability before comparing full64 key.
+                let probability=entity.try_array_field_data(USE,index,USE_TYPE,32,24..28).map_err(|e|e.to_string())?
+                    .map_or(0.,|d|f32::from_be_bytes(d.bytes().try_into().expect("prop probability")));
+                if key!=source_key{continue;}
+                if keys.len()==32{return Err("native prop census probability capacity32 exceeded".into());}
+                let weight=probability*group_weight;
+                keys.push(entity_key);probabilities.push(weight);total=weight+total;
+                break;
             }
         }
     }

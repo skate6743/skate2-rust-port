@@ -24,6 +24,9 @@ pub struct GameConfig {
     /// play over the linked Skate 3 data (`crate::skate3::dlc`). A launch with Skate 3 data linked
     /// drops one that no longer opens.
     pub skate3_dlc: Vec<String>,
+    /// PC port: the Skate 1 game linked there ("Link Skate 1 Data", `skate1_data`): its disc image,
+    /// or the folder of its `default.xex`; empty for none.
+    pub skate1_data: String,
 }
 
 impl GameConfig {
@@ -61,12 +64,13 @@ impl GameConfig {
             }
         };
         format!(
-            "{{\n  \"game_root\": {},\n  \"changelog_seen\": {},\n  \"linked_dlc\": {},\n  \"skate3_data\": {},\n  \"skate3_dlc\": {}\n}}\n",
+            "{{\n  \"game_root\": {},\n  \"changelog_seen\": {},\n  \"linked_dlc\": {},\n  \"skate3_data\": {},\n  \"skate3_dlc\": {},\n  \"skate1_data\": {}\n}}\n",
             quote(&self.game_root),
             quote(&self.changelog_seen),
             list(&self.linked_dlc),
             quote(&self.skate3_data),
-            list(&self.skate3_dlc)
+            list(&self.skate3_dlc),
+            quote(&self.skate1_data)
         )
     }
 }
@@ -82,6 +86,7 @@ fn parse(text: &str) -> GameConfig {
         linked_dlc: list("linked_dlc"),
         skate3_data: field("skate3_data"),
         skate3_dlc: list("skate3_dlc"),
+        skate1_data: field("skate1_data"),
     }
 }
 
@@ -97,6 +102,7 @@ mod tests {
             linked_dlc: vec![r"D:\DLC\4541087F\00000002\B6E4D01C47E3928D521B81CE44E209CCEBE809E1".into(), r"D:\DLC\filmpack_xbox2.big".into()],
             skate3_data: r"D:\Games\Skate 3".into(),
             skate3_dlc: vec![r"D:\DLC\454108E6\00000002\20CA648716CBD7F24D85E9314A3532F9CC158D4F45".into()],
+            skate1_data: r"D:\Games\Skate 1.iso".into(),
         };
         assert_eq!(parse(&config.text()), config);
         let none = GameConfig { linked_dlc: Vec::new(), skate3_dlc: Vec::new(), ..config };

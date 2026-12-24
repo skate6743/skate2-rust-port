@@ -23,8 +23,8 @@ use skate2_formats::{
     },
     recipe::{CharacterAssetKind, CharacterAssetRequest, CharacterRecipe},
     render::{
-        GPU_BUFFER_RESOURCE_TYPE_ID, OptimizedRenderMeshData, R_MODEL_DATA_TYPE_ID,
-        R_OPTI_MESH_DATA_TYPE_ID, RenderModelData,
+        GPU_BUFFER_RESOURCE_TYPE_ID, OptimizedRenderMeshData, R_MESH_DATA_TYPE_ID, R_MODEL_DATA_TYPE_ID,
+        R_OPTI_MESH_DATA_TYPE_ID, RenderMeshData, RenderModelData,
     },
     rw4::Arena as Rw4Arena,
 };
@@ -565,14 +565,16 @@ fn own_presentation_meshes(
     owned: &mut PresentationArena,
 ) -> Result<ObjectIndexMap, Box<dyn std::error::Error>> {
     let mut mesh_entries = BTreeMap::new();
+    // Skate 1's world arenas hold plain meshes, which no Skate 2 model draws.
+    let plain = !arena.dictionary.iter().any(|entry| entry.type_id == R_OPTI_MESH_DATA_TYPE_ID);
     for (entry_index, entry) in arena.dictionary.iter().enumerate() {
-        if entry.type_id != R_OPTI_MESH_DATA_TYPE_ID {
+        if entry.type_id != R_OPTI_MESH_DATA_TYPE_ID && !(plain && entry.type_id == R_MESH_DATA_TYPE_ID) {
             continue;
         }
         let bytes = arena
             .object_bytes(resources, entry)
             .ok_or_else(|| format!("arena {:08x} render mesh range is invalid", arena.id))?;
-        let data = OptimizedRenderMeshData::parse(bytes)?;
+        let data = if plain { RenderMeshData::parse(bytes)?.optimized(bytes)? } else { OptimizedRenderMeshData::parse(bytes)? };
         let dictionary_index = u32::try_from(entry_index)?;
         mesh_entries.insert(dictionary_index, owned.meshes.len());
         owned.meshes.push(PresentationMesh {

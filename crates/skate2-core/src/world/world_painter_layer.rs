@@ -7,7 +7,7 @@ use crate::{
     world_painter_layer_asset::{LayerAssetError, WorldPainterLayerAsset},
     world_painter_palette::{CAMERA_REGION_DATA, PALETTE_TOC},
 };
-use skate2_formats::attrib::string_hash64;
+use skate2_formats::{attrib::string_hash64, skate1_stream::{PAINTED_LAYER, POPULATION_LAYERS}};
 use std::{
     collections::BTreeMap,
     sync::{Arc, Mutex},
@@ -92,6 +92,13 @@ fn skate3_layer(guid: u64) -> Option<usize> {
     words.iter().position(|&candidate| candidate == word)
 }
 
+/// PC port: the place in [`POPULATION_LAYERS`] of one of Skate 1's painted layers, which are served
+/// with the layer's number under [`PAINTED_LAYER`].
+fn skate1_layer(guid: u64) -> Option<usize> {
+    let served = |layer: &u32| guid >> 32 == u64::from(PAINTED_LAYER | layer);
+    POPULATION_LAYERS.iter().position(served)
+}
+
 /// `WorldPainter::eCameras_Race`.
 pub(crate) const CAMERAS_RACE: usize = 12;
 
@@ -104,7 +111,14 @@ struct TileHandle {
     layers: [Option<WorldPainterLayerAsset>; 32],
     /// PC port: a linked Skate 3 district's layers at the tile ([`SKATE3_LAYER_NAMES`]).
     skate3: [Option<WorldPainterLayerAsset>; 19],
+    /// PC port: a linked Skate 1's layers at the tile ([`POPULATION_LAYERS`]).
+    skate1: [Option<WorldPainterLayerAsset>; 4],
     // Native pLayerMan identity is implicit in this owning map, no second owner.
+}
+impl TileHandle {
+    fn is_empty(&self) -> bool {
+        self.layers.iter().chain(&self.skate3).chain(&self.skate1).all(Option::is_none)
+    }
 }
 struct KeyCache {
     hint_node: Option<usize>,
@@ -172,6 +186,7 @@ impl WorldPainterLayerMan {
                     offset,
                     layers: std::array::from_fn(|_| None),
                     skate3: std::array::from_fn(|_| None),
+                    skate1: std::array::from_fn(|_| None),
                 },
             );
         }
@@ -181,6 +196,11 @@ impl WorldPainterLayerMan {
                 .get_mut(&key)
                 .expect("existing or newly published tile")
                 .layers[layer] = Some(asset);
+        } else if let Some(layer) = skate1_layer(guid) {
+            self.tiles
+                .get_mut(&key)
+                .expect("existing or newly published tile")
+                .skate1[layer] = Some(asset);
         } else if crate::skate3::linked().is_some() {
             static TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
             let layer = skate3_layer(guid);
@@ -210,21 +230,23 @@ impl WorldPainterLayerMan {
         };
         let guid = asset.layer_guid().map_err(WorldPainterLayerError::Source)?;
         let Some(layer) = LAYER_GUIDS.iter().position(|candidate| *candidate == guid) else {
-            // PC port: a linked Skate 3 district's layer leaves its own slot; any other layer
-            // Skate 2 does not know leaves its tile as it was. The tile goes with its last layer
-            // of either game, or every district's tiles would stay.
-            if crate::skate3::linked().is_some() {
-                if let Some(layer) = skate3_layer(guid) {
-                    tile.skate3[layer] = None;
-                }
-                if tile.layers.iter().chain(&tile.skate3).all(Option::is_none) {
-                    self.tiles.remove(&key);
-                }
+            // PC port: a linked game's layer leaves its own slot; any other layer Skate 2 does not
+            // know leaves its tile as it was. The tile goes with its last layer of any game, or
+            // every linked city's tiles would stay.
+            if let Some(layer) = skate1_layer(guid) {
+                tile.skate1[layer] = None;
+            } else if crate::skate3::linked().is_some()
+                && let Some(layer) = skate3_layer(guid)
+            {
+                tile.skate3[layer] = None;
+            }
+            if (crate::skate3::is_linked() || skate1_layer(guid).is_some()) && tile.is_empty() {
+                self.tiles.remove(&key);
             }
             return Ok(());
         };
         tile.layers[layer] = None;
-        if tile.layers.iter().chain(&tile.skate3).all(Option::is_none) {
+        if tile.is_empty() {
             self.tiles.remove(&key);
         }
         Ok(())
@@ -296,6 +318,36 @@ impl WorldPainterLayerMan {
             return Ok(0);
         };
         asset.region_key(index).map_err(WorldPainterLayerError::Source)
+    }
+    /// PC port: the region of one of Skate 1's layers (its place in [`POPULATION_LAYERS`])
+    /// painted at `position`, a number of Skate 1's own palette; 0, which it gives unpainted
+    /// ground, where there is none.
+    pub(crate) fn try_skate1_region(
+        &self,
+        layer: usize,
+        position: [f32; 2],
+    ) -> Result<u32, WorldPainterLayerError> {
+        let key = tile_id(
+            [position[0], position[1], position[0], position[1]],
+            [128.0; 4],
+        )?;
+        let Some(asset) = self
+            .tiles
+            .get(&key)
+            .map(|tile| tile.skate1.get(layer).ok_or(WorldPainterLayerError::LayerIndex(layer)))
+            .transpose()?
+            .and_then(Option::as_ref)
+        else {
+            return Ok(0);
+        };
+        let Some(index) = asset
+            .dictionary_lookup(position)
+            .map_err(WorldPainterLayerError::Source)?
+            .filter(|&index| index != u16::MAX)
+        else {
+            return Ok(0);
+        };
+        asset.region_word(index).map_err(WorldPainterLayerError::Source)
     }
     /// `GetRegionName` 0x82ceb1e8 reads the same TOC entry as `GetAttribData`,
     /// retaining the original case and returning NULL for a missing region.

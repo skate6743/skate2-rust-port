@@ -43,6 +43,11 @@ impl OnlineDmos {
     pub(super) fn hold_area(&mut self, challenge: u64, name: String) {
         self.area = Some((challenge, name));
     }
+
+    /// PC port addition: a game over a whole map holds no area, so none of its hulls' objects.
+    pub(super) fn release_area(&mut self) {
+        self.area = None;
+    }
 }
 
 impl<T, C> SelectedLiveSession<T, C> {
@@ -99,8 +104,8 @@ impl<T, C> SelectedLiveSession<T, C> {
         if self.online.dmos.challenge != area.as_ref().map(|&(challenge, _)| challenge) {
             let wanted: Vec<(u32, String)> = match &area {
                 // PC port: a linked Skate 3 data's game holds none of its own hulls' static
-                // objects, whose recipes are Skate 3's.
-                Some((challenge, _)) if crate::skate3::linked().is_some_and(|data| data.online_spot(*challenge).is_some()) => Vec::new(),
+                // objects, whose recipes are Skate 3's; Skate 1's games have no hulls.
+                Some((challenge, _)) if crate::skate3::linked_game_type(*challenge).is_some() => Vec::new(),
                 Some((challenge, name)) => {
                     let (db, _) = self.freeskate.data.as_ref().ok_or_else(|| error("online data absent"))?;
                     challenge_hull_names(db, *challenge, name).into_iter().map(|name| (hull_id(&name), name)).collect()
@@ -134,7 +139,7 @@ impl<T, C> SelectedLiveSession<T, C> {
         let Some(boundaries) = self.online.boundaries.clone() else { return Ok(()) };
         // PC port: a linked Skate 3 data's game spawns no static objects; its district's groups
         // name Skate 3's recipes.
-        if self.online_game_is_skate3() {
+        if self.online_game_is_linked() {
             return Ok(());
         }
         let owner = self.inner.world.as_ref().ok_or_else(|| error("online world absent"))?;

@@ -32,6 +32,36 @@ pub(crate) const SKATE3_HANDLERS: [(u64, u8); 4] = [
     (DEATH_RACE_TRIGGER_ENTER, skate2_net::protocol::challenge::DEATH_RACE),
 ];
 
+/// Skate 2's S.K.A.T.E. (`skate2_online`): `wait_for_leader`'s `stateenter`, and the timer handler
+/// of the state a follower gets ready in. Each starts the five seconds (`PreAttemptTimerID`)
+/// after which a turn goes live if its player has not left the `TurnBasedStartVolume` by then.
+pub(crate) const SKATE_LEADER_READY: u64 = 0x50DC_F9C9_CD01_5A7D;
+pub(crate) const SKATE_FOLLOWER_READY: u64 = 0xDD08_E769_A162_9DFB;
+
+/// PC port: the handlers a linked Skate 1 disc's games of S.K.A.T.E. run through
+/// `h_skate1_<key>` of [`SKATE1_SOURCE`].
+pub(crate) const SKATE1_HANDLERS: [u64; 2] = [SKATE_LEADER_READY, SKATE_FOLLOWER_READY];
+
+/// PC port: Skate 1's turn start over Skate 2's S.K.A.T.E.
+///
+/// Skate 1's games have no start volume. Its own script takes a turn live a second after its
+/// player is placed (`NewWaitTimer`), 6 to 14 m from the spot: with Skate 2's five a player would
+/// be in the spot before the turn counts its volumes, and the trick would not.
+pub(crate) const SKATE1_SOURCE: &str = r#"
+function h_skate1_50DCF9C9CD015A7D(self, message, vars)
+    h_50DCF9C9CD015A7D(self, message, vars)
+    ChallengeTimer.ResetCountdownTimer(vars.PreAttemptTimerID, 1.0)
+end
+
+function h_skate1_DD08E769A1629DFB(self, message, vars)
+    local ready = message.TimerID == vars.WaitTimerID
+    h_DD08E769A1629DFB(self, message, vars)
+    if ready then
+        ChallengeTimer.ResetCountdownTimer(vars.PreAttemptTimerID, 1.0)
+    end
+end
+"#;
+
 /// PC port: Skate 3's rules over Skate 2's handlers.
 ///
 /// A Spot Battle ends a run as Skate 3's own Spot Battle graph does (its `challenge_running`
@@ -1151,6 +1181,39 @@ mod tests {
         assert_eq!(skate3_one_up_rounds(1, 3, 3, 2), [(1.0, 1.0); 2]);
         assert_eq!(skate3_one_up_rounds(3, 3, 2, 3), [(3.0, 1.0), (3.0, 2.0), (3.0, 1.0)], "a 1-Up with fewer waits keeps their turn");
         assert_eq!(skate3_one_up_rounds(5, 3, 3, 2), [(1.0, 1.0), (2.0, 2.0)], "a round the 1-Up has not got locks nothing");
+    }
+
+    /// Skate 1's turn start over stand-ins for Skate 2's two handlers, which start timer 7 with
+    /// five seconds, the follower's only at its own wait's end (timer 3): the seconds timer 7 has
+    /// after `handler` took the end of timer `ended`.
+    fn skate1_turn_start(handler: u64, ended: i32) -> f32 {
+        use super::super::lua::{Lua, Value};
+        let mut lua = Lua::<()>::new();
+        let stubs = format!(
+            "seconds = 0
+             ChallengeTimer = {{ ResetCountdownTimer = function(id, time) if id == 7 then seconds = time end end }}
+             local function start(vars) seconds = 5; vars.PreAttemptTimerID = 7 end
+             function h_{SKATE_LEADER_READY:016X}(self, message, vars) start(vars) end
+             function h_{SKATE_FOLLOWER_READY:016X}(self, message, vars) if message.TimerID == vars.WaitTimerID then start(vars) end end"
+        );
+        for (source, name) in [(stubs.as_str(), "stubs"), (SKATE1_SOURCE, "skate1_handlers")] {
+            let main = lua.load_source(source.as_bytes(), name).expect("source compiles");
+            lua.call(&mut (), &main, &[]).expect("source runs");
+        }
+        let call = format!("h_skate1_{handler:016X}({{}}, {{ TimerID = {ended} }}, {{ WaitTimerID = 3 }})");
+        let main = lua.load_source(call.as_bytes(), "call").expect("call compiles");
+        lua.call(&mut (), &main, &[]).expect("handler runs");
+        match lua.get_global("seconds") {
+            Value::Number(seconds) => seconds,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_skate1_turn_goes_live_a_second_after_its_player_is_placed() {
+        assert_eq!(skate1_turn_start(SKATE_LEADER_READY, 0), 1.0);
+        assert_eq!(skate1_turn_start(SKATE_FOLLOWER_READY, 3), 1.0);
+        assert_eq!(skate1_turn_start(SKATE_FOLLOWER_READY, 4), 0.0, "another timer's end starts nothing");
     }
 
     /// Skate 3's split trigger rule over a stand-in for Skate 2's trigger entry (which records

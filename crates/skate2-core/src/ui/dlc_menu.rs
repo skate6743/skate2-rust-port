@@ -8,17 +8,20 @@
 //! As the original: highlighting a row is `SetScreenState(1)` (`OnMenuHilight` `0x8265ba98`), A
 //! selects (`OnMenuSelect` `0x8265ba30`), and B sounds `FE_SOUND_CORE_B_BUTTON` and returns to
 //! the main menu (`ReceiveInput` `0x826437b8`, `OnUpdate` `0x8265b990`'s `SetState(22)`). PC port
-//! addition: X unlinks the highlighted pack, and sk8popup reports it; a row below Link DLCs links
-//! a Skate 3 game folder (`crate::skate3`), picked by its `default.xex`. The two link rows stay at
-//! the top, above the packs, however many are linked.
+//! addition: X unlinks the highlighted pack, and sk8popup reports it; the rows below Link DLCs link
+//! a Skate 3 game folder (`crate::skate3`) and a Skate 1 one (`crate::skate1`), each picked by its
+//! `default.xex` or disc image. The link rows stay at the top, above the packs, however many are
+//! linked.
 use super::pause_menu::PauseMenuInput;
 
 /// `RefreshDLCContent`'s `mScroller.SetNumberOfItems(6, count)`: the rows in view.
 pub const VISIBLE: usize = 6;
-/// The rows before the packs, shown as they are: Link DLCs, then Link Skate 3 Data.
+/// The rows before the packs, shown as they are: Link DLCs, Link Skate 3 Data, then Link Skate 1
+/// Data.
 pub const LINK_LABEL: &str = "Link DLCs";
 pub const LINK_SKATE3_LABEL: &str = "Link Skate 3 Data";
-const ACTION_LABELS: [&str; 2] = [LINK_LABEL, LINK_SKATE3_LABEL];
+pub const LINK_SKATE1_LABEL: &str = "Link Skate 1 Data";
+const ACTION_LABELS: [&str; 3] = [LINK_LABEL, LINK_SKATE3_LABEL, LINK_SKATE1_LABEL];
 
 /// A linked pack, its title and description shown as they are.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -43,7 +46,8 @@ pub enum Page {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Snapshot {
     pub packs: Vec<Pack>,
-    /// The highlighted row: 0 for Link DLCs, 1 for Link Skate 3 Data, then the packs'.
+    /// The highlighted row: 0 for Link DLCs, 1 for Link Skate 3 Data, 2 for Link Skate 1 Data,
+    /// then the packs'.
     pub selected: usize,
     /// The first row in view.
     pub top: usize,
@@ -51,7 +55,7 @@ pub struct Snapshot {
 }
 
 impl Snapshot {
-    /// The rows: Link DLCs and Link Skate 3 Data, then each pack's title.
+    /// The rows: the link rows, then each pack's title.
     #[must_use]
     pub fn rows(&self) -> usize {
         ACTION_LABELS.len() + self.packs.len()
@@ -89,6 +93,8 @@ pub enum Action {
     /// Link Skate 3 Data: the host opens its file picker for Skate 3's `default.xex` and answers
     /// [`Controller::picked`].
     LinkSkate3,
+    /// Link Skate 1 Data: the same for Skate 1's.
+    LinkSkate1,
     /// X on a pack: the host unlinks the pack at this index and answers [`Controller::linked`].
     Unlink(usize),
 }
@@ -188,7 +194,7 @@ impl Controller {
         if input.select && self.state.selected < ACTION_LABELS.len() {
             self.sounds.push("FE_SOUND_CORE_A_BUTTON");
             self.state.page = Page::Picking;
-            return if self.state.selected == 0 { Action::Link } else { Action::LinkSkate3 };
+            return [Action::Link, Action::LinkSkate3, Action::LinkSkate1][self.state.selected];
         }
         Action::None
     }
@@ -252,9 +258,9 @@ mod tests {
     fn the_rows_wrap_through_link_dlcs_and_the_window_follows() {
         let mut menu = Controller::new(packs(7));
         menu.intro_complete = true;
-        assert_eq!(menu.state.labels()[..3], [LINK_LABEL, LINK_SKATE3_LABEL, "Pack 0"]);
+        assert_eq!(menu.state.labels()[..4], [LINK_LABEL, LINK_SKATE3_LABEL, LINK_SKATE1_LABEL, "Pack 0"]);
         assert_eq!(press(&mut menu, PauseMenuInput { up: true, ..Default::default() }), Action::None);
-        assert_eq!((menu.state.selected, menu.state.top), (8, 3), "up from Link DLCs reaches the last pack");
+        assert_eq!((menu.state.selected, menu.state.top), (9, 4), "up from Link DLCs reaches the last pack");
         assert_eq!(menu.state.highlighted(), (Some("About 6"), Some(true)));
         press(&mut menu, PauseMenuInput { down: true, ..Default::default() });
         assert_eq!((menu.state.selected, menu.state.top), (0, 0));
@@ -291,7 +297,7 @@ mod tests {
         let mut menu = Controller::new(packs(3));
         menu.intro_complete = true;
         assert_eq!(press(&mut menu, PauseMenuInput { misc: true, ..Default::default() }), Action::None, "Link DLCs unlinks nothing");
-        for _ in 0..3 {
+        for _ in 0..4 {
             press(&mut menu, PauseMenuInput { down: true, ..Default::default() });
         }
         let _ = menu.take_sounds();
@@ -308,16 +314,18 @@ mod tests {
     }
 
     #[test]
-    fn the_row_below_link_dlcs_links_skate3_data() {
+    fn the_rows_below_link_dlcs_link_skate3_and_skate1_data() {
         let mut menu = Controller::new(packs(1));
         menu.intro_complete = true;
-        assert_eq!(menu.state.labels(), [LINK_LABEL, LINK_SKATE3_LABEL, "Pack 0"]);
+        assert_eq!(menu.state.labels(), [LINK_LABEL, LINK_SKATE3_LABEL, LINK_SKATE1_LABEL, "Pack 0"]);
         press(&mut menu, PauseMenuInput { down: true, ..Default::default() });
         assert_eq!(menu.state.selected, 1);
         assert_eq!(press(&mut menu, PauseMenuInput { select: true, ..Default::default() }), Action::LinkSkate3);
         assert_eq!(menu.state.page, Page::Picking);
         menu.picked(false);
         assert_eq!(menu.state.page, Page::List);
+        press(&mut menu, PauseMenuInput { down: true, ..Default::default() });
+        assert_eq!(press(&mut menu, PauseMenuInput { select: true, ..Default::default() }), Action::LinkSkate1);
     }
 
     #[test]

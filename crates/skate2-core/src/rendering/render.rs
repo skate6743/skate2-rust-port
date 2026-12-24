@@ -210,7 +210,8 @@ fn prepare_mesh_submission(
     // cModelInstance::Resolve follows the model entry's mesh pointer and reads
     // the material at mesh offset 0x24. For tROptiMeshData that is the
     // mesh-owned material field; the model table's second pointer is unused.
-    let material_index = mesh.material.ok_or(RenderQueueError::MissingMaterial)?;
+    // PC port: a linked Skate 1 disc's meshes own none, and there the model table's pointer is it.
+    let material_index = mesh.material.or(model_mesh.material).ok_or(RenderQueueError::MissingMaterial)?;
     scene.material = material_index;
     let material =
         arena
@@ -234,7 +235,9 @@ fn prepare_mesh_submission(
         // PC port: a linked Skate 3 district's world effects ship no FX manifest: they are compiled
         // classes (`<name>_effect`, `InitializePrograms`) whose `default` technique draws one pass,
         // which the presentation's Skate 3 programs draw.
-        if crate::skate3::linked().is_some() && SKATE3_COMPILED_WORLD_EFFECTS.contains(&binding.manifest_name.as_str()) {
+        // A linked Skate 1 disc's are drawn the same way, under names of their own.
+        let skate1 = binding.manifest_name.starts_with(crate::skate1::materials::MANIFEST);
+        if skate1 || crate::skate3::linked().is_some() && SKATE3_COMPILED_WORLD_EFFECTS.contains(&binding.manifest_name.as_str()) {
             let class = effect.attribute_class_id.ok_or_else(|| RenderQueueError::UnboundEffect { material: effect.serialized_name.clone() })?;
             let variant = effect.material_variant_id.ok_or_else(|| RenderQueueError::UnboundEffect { material: effect.serialized_name.clone() })?;
             let sort_order = u8::try_from(binding.draw_order).map_err(|_| RenderQueueError::InvalidDrawOrder(binding.draw_order))?;

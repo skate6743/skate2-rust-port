@@ -190,15 +190,15 @@ fn frontend_open_photo_selection(_: &mut Lua<World>, world: &mut World, call: &N
     none()
 }
 
-/// PC port: the calling activity is a linked Skate 3 data folder's game, which runs Skate 2's
-/// challenge over its own spot (`crate::skate3`).
+/// PC port: the calling activity is a game of the linked Skate 3 or Skate 1 data, which runs Skate
+/// 2's challenge over its own spot (`crate::skate3`, `crate::skate1`).
 pub(crate) fn is_skate3_spot(world: &World) -> bool {
     world.closure.is_some_and(|activity| {
-        crate::skate3::linked().is_some_and(|data| data.online_spot(world.activities.activities[activity].key).is_some())
+        crate::skate3::linked_game_type(world.activities.activities[activity].key).is_some()
     })
 }
 
-/// PC port: a scene the calling Skate 3 game cannot play. Skate 2's scenes are cut at San
+/// PC port: a scene the calling Skate 3 or Skate 1 game cannot play. Skate 2's scenes are cut at San
 /// Vanelona's spots and would film them there, so it goes as a definition that names no scene;
 /// Skate 3's own (`crate::skate3::is_scene`) play at its spots.
 pub(crate) fn is_skate2_scene_at_skate3_spot(world: &World, scene: &str) -> bool {
