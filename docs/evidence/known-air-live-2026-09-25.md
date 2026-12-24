@@ -92,14 +92,11 @@ Manager.Init82e23500 initializes standard groups in0,1,2 order. The selected
 retention policy never unloads these records, so no removed/free slots exist yet.
 Capacity remains the original256 entries per tree.
 
-Camera group collision testing is a SEPARATE still-pending boundary:
+Camera group collision testing (ported since, `CameraTriggerGroup::try_subject_in_volume`):
 GetCollisions82e23da8 ->82e237d8 -> CollisionValid82e220b8 ->
 IsColldingWithTriggerVolume82e21f70/82e213b8. Native uses the live kDoOBBTest cvar
 and trigger CModel primitive intersection, then sorted indices and case-insensitive
-name-prefix comparison in IsSubjectInVolume82e38460. The selected camera owner
-still fails explicitly on a nonempty candidate query (`PendingCollision`); it
-must not report every AABB candidate as an actual hit. Registration is implemented,
-but this does NOT claim complete trigger-manager/camera-volume functionality.
+name-prefix comparison in IsSubjectInVolume82e38460.
 
 ## Remaining limits and first check
 

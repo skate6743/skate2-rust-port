@@ -50,6 +50,7 @@ Three easy-to-miss world dependencies are reached before the forward shot:
   checks returned volume names using source case-insensitive prefix matching.
   No shipped trigger joins the camera group (type 2): the 10 triggers of the
   BAM sim collections and the 2449 of the 557 mission hulls are all type 0.
+  Skate 1's city has 11 of type 2, ten over its X Games park.
 
 The minimal chase and trigger services must retain real session construction,
 state and loaded geometry. This does not authorize broader living-world or

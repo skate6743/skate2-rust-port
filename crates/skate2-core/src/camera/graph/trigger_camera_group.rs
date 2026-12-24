@@ -2,6 +2,7 @@
 //! Uses the existing RW octree and retained normal-plan admission, not a miss stub.
 use crate::{
     grind_data_octree::{GrindDataOctree, GrindOctreeError, OctreeBounds},
+    narrow_phase::{GpPrimitive, rw_overlap},
     selected_simulation_asset_services::SelectedSimulationAssetServices,
     simulation_normal_arena_plan::{
         SimulationNormalArenaPlan, SimulationNormalOperation, SimulationRecordHandle,
@@ -20,7 +21,7 @@ pub(crate) enum CameraTriggerError {
     InvalidBounds,
     Allocation,
     TruncatedRecord,
-    PendingCollision { index: usize },
+    Record(String),
     Tree(GrindOctreeError),
 }
 
@@ -71,6 +72,18 @@ impl CameraQueryGroup {
         self.bounds = Some(bounds);
         self.tree = Some(GrindDataOctree::try_new(256, bounds).map_err(CameraTriggerError::Tree)?);
         Ok(())
+    }
+    /// `TriggerVolumeUtils::GenerateBoxVolumeData`: the group's box volume over `bounds`.
+    fn tester(&self, bounds: OctreeBounds) -> Option<GpPrimitive> {
+        let size: [f32; 3] = std::array::from_fn(|i| (bounds.maximum[i] - bounds.minimum[i]) * 0.5);
+        let mut volume = self.collision_volume.clone()?;
+        volume.shape_words = size.map(f32::to_bits);
+        let mut transform = [0.0; 16];
+        for i in 0..3 {
+            transform[i * 5] = 1.0;
+            transform[12 + i] = bounds.minimum[i] + size[i];
+        }
+        GpPrimitive::from_volume(&volume, Some(transform))
     }
 }
 
@@ -359,10 +372,13 @@ impl CameraTriggerGroup {
         self.other_groups[0].as_ref()?.records.get(index as usize)?.as_ref()
     }
 
-    /// Camera `IsSubjectInVolume82e38460` supplies Subject root translation.
-    pub(crate) fn try_subject_box_is_empty(
+    /// `GameCameraController::IsSubjectInVolume` (`0x82e38460`): whether a 40 cm box around the
+    /// subject's root touches a volume of the camera group whose name begins with `name`, in any
+    /// case.
+    pub(crate) fn try_subject_in_volume(
         &self,
-        position: SkeletonRootVector,
+        root: SkeletonRootVector,
+        name: &str,
     ) -> Result<bool, CameraTriggerError> {
         if self.admission_failed {
             return Err(CameraTriggerError::PreviousAdmissionFailure);
@@ -370,35 +386,40 @@ impl CameraTriggerGroup {
         if self.admitted_plans.is_none() {
             return Err(CameraTriggerError::MissingAdmission);
         }
-        let tree = self
+        let group = self
             .group
             .as_ref()
-            .and_then(|g| g.tree.as_ref())
             .ok_or(CameraTriggerError::MissingInitialization)?;
-        let extent = f32::from_bits(0x3e4c_cccd);
-        // The reused RW query reads XYZ only. An unknown W is scratch here,
-        // never published back to the retained Subject or reported as known.
-        let w = position.w.unwrap_or(0.0);
-        let position = position.xyz;
+        let tree = group
+            .tree
+            .as_ref()
+            .ok_or(CameraTriggerError::MissingInitialization)?;
+        let half = f32::from_bits(0x3e4c_cccd);
         let bounds = OctreeBounds {
-            minimum: [
-                position[0] - extent,
-                position[1] - extent,
-                position[2] - extent,
-                w,
-            ],
-            maximum: [
-                position[0] + extent,
-                position[1] + extent,
-                position[2] + extent,
-                w,
-            ],
+            minimum: [root.xyz[0] - half, root.xyz[1] - half, root.xyz[2] - half, 0.0],
+            maximum: [root.xyz[0] + half, root.xyz[1] + half, root.xyz[2] + half, 0.0],
         };
         let mut query = tree.try_query(bounds).map_err(CameraTriggerError::Tree)?;
-        if let Some(index) = query.try_next().map_err(CameraTriggerError::Tree)? {
-            return Err(CameraTriggerError::PendingCollision { index });
+        let mut tester = None;
+        while let Some(index) = query.try_next().map_err(CameraTriggerError::Tree)? {
+            let Some(Some(record)) = group.records.get(index) else { continue };
+            let named = record.trigger_name().map_err(CameraTriggerError::Record)?;
+            if !named.get(..name.len()).is_some_and(|start| start.eq_ignore_ascii_case(name.as_bytes())) {
+                continue;
+            }
+            // IsColldingWithTriggerVolume 0x82e213b8: no model collides.
+            let Some((volume, transform)) = record.trigger_bounding_volume().map_err(CameraTriggerError::Record)? else {
+                return Ok(true);
+            };
+            if tester.is_none() {
+                tester = group.tester(bounds);
+            }
+            let trigger = GpPrimitive::from_volume(&volume, Some(transform));
+            if tester.as_ref().zip(trigger).and_then(|(tester, trigger)| rw_overlap(tester, &trigger, 0.0)) == Some(true) {
+                return Ok(true);
+            }
         }
-        Ok(true)
+        Ok(false)
     }
 }
 

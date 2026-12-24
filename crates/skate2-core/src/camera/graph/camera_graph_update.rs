@@ -38,7 +38,6 @@ pub(crate) enum CameraGraphLeafError<E> {
     Shot(crate::camera_shot_manager::selection::ShotSelectionError<E>),
     Layer(WorldPainterLayerError),
     Trigger(CameraTriggerError),
-    PendingVolumeName(Arc<str>),
     PendingBehaviour { phase: &'static str, name: Vec<u8> },
     MissingInstance,
     Attribute(crate::attribute_runtime::AttributeRuntimeError),
@@ -224,7 +223,6 @@ impl<E: std::fmt::Display> std::fmt::Display for CameraGraphLeafError<E> {
             Self::Shot(error) => write!(f, "camera graph shot: {error}"),
             Self::Layer(error) => write!(f, "camera region: {error}"),
             Self::Trigger(error) => write!(f, "camera volume: {error:?}"),
-            Self::PendingVolumeName(name) => write!(f, "pending populated camera volume {name}"),
             Self::PendingBehaviour { phase, name } => write!(
                 f,
                 "pending camera {phase} {}",

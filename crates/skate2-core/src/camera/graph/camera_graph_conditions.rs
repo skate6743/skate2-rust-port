@@ -118,11 +118,7 @@ impl<N: ReckoningNumeric> CameraGraphBackend<'_, N> {
                     .map_err(|_| E::OwnerLock)?
                     .skeleton_root
                     .columns()[3];
-                if group.try_subject_box_is_empty(root).map_err(E::Trigger)? {
-                    Ok(false)
-                } else {
-                    Err(E::PendingVolumeName(std::sync::Arc::clone(name)))
-                }
+                group.try_subject_in_volume(root, name).map_err(E::Trigger)
             }
             C::Offboard
             | C::AirOffboard
