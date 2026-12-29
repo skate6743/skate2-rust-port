@@ -9,6 +9,7 @@ use crate::ce_items::{
     CHUNK, Hash, ItemClientMessage, ItemRef, ItemServerMessage, MAX_PENDING_REQUESTS, MAX_UPLOAD_BYTES, MAX_UPLOADS, check_item,
 };
 use crate::protocol::{ServerMessage, leave};
+use crate::records::Event;
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, VecDeque};
 use std::net::IpAddr;
@@ -507,6 +508,7 @@ impl ServerCore {
         match verdict {
             Ok(()) => {
                 (self.log)(&format!("{name} uploaded item {} ({} bytes), checked", hash_prefix(&hash), upload.data.len()));
+                self.record(Event::Item);
                 let data = Arc::new(upload.data);
                 self.items.insert(hash, Arc::clone(&data));
                 for waiter in upload.waiters {
