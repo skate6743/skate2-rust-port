@@ -1,14 +1,21 @@
-//! The moderation panel (PC port addition): an HTTP page at `/moderationpanel` on the port
-//! `server-config.json` names ([`crate::moderation`]). It lists the signed-in players and the
-//! bans in force: a ticked player, or the player of a ticked ban, can be chat-shadowbanned,
-//! matchmaking-shadowbanned, custom-items-shadowbanned, IP-banned or HWID-banned, and a ticked ban
-//! lifted. A browser without the panel's cookie gets a form that asks for the key in `moderation-key.txt`, hidden as it is
-//! typed; the key opens the panel and leaves the cookie, so the browser is asked once. The key
-//! stands in no address and on no page, for whoever watches the screen. An address that sent
-//! [`MAX_FAILURES`] wrong keys is turned away for the rest of [`FAILURE_WINDOW`], whatever key it
-//! sends. The page runs no script, loads nothing else and is never cached, and it shows no
-//! player's address and no hardware ID: its boxes send references that the panel keeps for the
-//! addresses and hardware bans it listed.
+//! The moderation panel (PC port addition): HTTP pages under `/moderationpanel` on the port
+//! `server-config.json` names ([`crate::moderation`]). They show who is signed in and in which
+//! session, the live chat, and what the server kept of the sign-ins, sessions and chat before
+//! ([`crate::records`]); a ticked player, or the player of a ticked ban, can be banned any way
+//! there is ([`BanKind`]), signed in or not, with a reason, and a ticked ban lifted. The pages
+//! themselves are [`pages`].
+//!
+//! A browser without the panel's cookie gets a form that asks for the key in
+//! `moderation-key.txt`, hidden as it is typed; the key opens the panel and leaves the cookie, so
+//! the browser is asked once. The key stands in no address and on no page, for whoever watches the
+//! screen. An address that sent [`MAX_FAILURES`] wrong keys is turned away for the rest of
+//! [`FAILURE_WINDOW`], whatever key it sends.
+//!
+//! Every name, chat line, version and reason on a page is escaped, and a page runs no script but
+//! the panel's own (a nonce, new for each page), loads nothing else and is never cached. It shows
+//! no player's address and no hardware ID: its boxes send the server's number for the sign-in,
+//! or a reference to the ban that only this panel can tell. Its forms carry a word drawn at each
+//! start, so no page but the panel's own can have it act.
 //!
 //! The same port serves the public statistics at [`STATS_PATH`] ([`crate::stats`]) to anyone,
 //! with or without a key file: no address, no private game, no matchmaking-shadowbanned player's
@@ -17,16 +24,20 @@
 //! The panel serves on threads of its own and asks the server's loop for what it shows and does
 //! ([`Request`]), so the loop never waits on a browser.
 
-use crate::moderation::{self, PanelKey};
+mod pages;
+
+use crate::hardware::{DIGEST_BYTES, HardwareId};
+use crate::moderation::{self, Ban, BanKind, PanelKey, REASON_CHARACTERS};
+use crate::records::{Records, Shared};
 use crate::stats::{self, Stats};
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::fmt::Write as _;
 use std::io::{self, Read, Write as _};
 use std::net::{IpAddr, Shutdown, SocketAddr, TcpListener, TcpStream};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Sender};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 /// The panel's path.
@@ -35,6 +46,12 @@ pub const PATH: &str = "/moderationpanel";
 /// longest browsers do.
 const COOKIE: &str = "skate2_moderation";
 const COOKIE_TIME: Duration = Duration::from_secs(400 * 24 * 60 * 60);
+/// The cookie that names the browser's time zone, in minutes ahead of UTC: the panel's script
+/// sets it. shortcut: one offset for every time a page shows, so times from the other side of a
+/// clock change are an hour off; send the zone's name once a time zone table is at hand.
+const ZONE_COOKIE: &str = "skate2_zone";
+/// The furthest a time zone is from UTC, in minutes.
+const MAX_ZONE: i64 = 14 * 60;
 /// The public statistics' path.
 pub const STATS_PATH: &str = "/serverstats";
 /// How long one reading of the statistics answers every request: a stream of requests asks the
@@ -47,7 +64,7 @@ const REQUEST_TIME: Duration = Duration::from_secs(10);
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
 /// The longest request line and headers, and the longest form.
 const MAX_HEAD: usize = 8 * 1024;
-const MAX_BODY: usize = 16 * 1024;
+const MAX_BODY: usize = 64 * 1024;
 /// Wrong keys an address may send in a window before its requests are refused for the rest of
 /// it.
 pub const MAX_FAILURES: u32 = 10;
@@ -60,17 +77,14 @@ const ANSWER_TIME: Duration = Duration::from_secs(2);
 const NOTICE_TIME: Duration = Duration::from_secs(60);
 /// The most players or bans one action takes.
 const MAX_TARGETS: usize = 512;
-/// How long the page's references to the addresses it listed are kept since they were last
-/// listed.
-const SHOWN_TIME: Duration = Duration::from_secs(60 * 60);
 
 /// What the panel asks of the server's loop.
 #[derive(Debug)]
 pub enum Request {
     /// What the page shows.
     View(Sender<View>),
-    /// An action: the answer is its outcome, for the page.
-    Act(Action, Sender<String>),
+    /// An action: the answer is what came of it.
+    Act(Action, Sender<Outcome>),
     /// The public statistics.
     Stats(Sender<Stats>),
 }
@@ -78,40 +92,60 @@ pub enum Request {
 /// An action of the panel.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Action {
-    /// Chat-shadowbans these addresses, each under the name it was shown with.
-    ChatShadowban(Vec<(IpAddr, String)>),
-    /// Matchmaking-shadowbans these addresses, each under the name it was shown with.
-    MatchmakingShadowban(Vec<(IpAddr, String)>),
-    /// Custom-items-shadowbans these addresses, each under the name it was shown with.
-    ItemShadowban(Vec<(IpAddr, String)>),
-    /// Bans these addresses, each under the name it was shown with.
-    IpBan(Vec<(IpAddr, String)>),
-    /// Bans the machines of the players these addresses and names were shown for: the hardware IDs
-    /// their games signed in with.
-    HwidBan(Vec<(IpAddr, String)>),
-    /// Lifts these chat shadowbans, matchmaking shadowbans, custom items shadowbans and IP bans,
-    /// and the hardware bans with these ids.
-    Lift { chat: Vec<IpAddr>, matchmaking: Vec<IpAddr>, items: Vec<IpAddr>, ip: Vec<IpAddr>, hardware: Vec<String> },
+    Ban { kind: BanKind, players: Vec<Target>, reason: String },
+    Lift(Vec<BanId>),
+    /// Puts lifted bans back.
+    Restore(Vec<BanRow>),
 }
 
-impl Action {
-    fn is_empty(&self) -> bool {
-        match self {
-            Self::ChatShadowban(players)
-            | Self::MatchmakingShadowban(players)
-            | Self::ItemShadowban(players)
-            | Self::IpBan(players)
-            | Self::HwidBan(players) => players.is_empty(),
-            Self::Lift { chat, matchmaking, items, ip, hardware } => {
-                chat.is_empty() && matchmaking.is_empty() && items.is_empty() && ip.is_empty() && hardware.is_empty()
-            }
+/// What came of an action, for the page, and the action that takes it back.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Outcome {
+    pub text: String,
+    pub undo: Option<Action>,
+}
+
+/// A player to ban: the name for the ban, the address last signed in from and the hardware IDs
+/// known of the machine.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Target {
+    pub name: String,
+    pub address: Option<IpAddr>,
+    pub hardware: Vec<HardwareId>,
+}
+
+/// A ban: one on an address, or a hardware ban by its id.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BanId {
+    Address(BanKind, IpAddr),
+    Hardware(String),
+}
+
+/// A ban in force.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BanRow {
+    pub id: BanId,
+    pub ban: Ban,
+    /// The address it is on or, for a hardware ban, the one its machine's game last came from.
+    pub address: Option<IpAddr>,
+    /// A hardware ban's hardware IDs.
+    pub digests: BTreeSet<[u8; DIGEST_BYTES]>,
+}
+
+impl BanRow {
+    const fn kind(&self) -> BanKind {
+        match self.id {
+            BanId::Address(kind, _) => kind,
+            BanId::Hardware(_) => BanKind::Hardware,
         }
     }
 }
 
-/// A signed-in player, as the page lists it.
+/// A signed-in player.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Player {
+    /// The id the server gave the sign-in.
+    pub user: u64,
     pub name: String,
     pub address: IpAddr,
     /// The game version its hello named.
@@ -119,54 +153,34 @@ pub struct Player {
     /// A Skate 3 Community Edition game (its connect asked for the custom items extension), else
     /// a Skate 2 game: a Skate 3 client names Skate 2's version to join.
     pub skate3: bool,
-    /// Its game, and whether it hosts it.
-    pub game: Option<(u32, bool)>,
     /// How long it has been connected.
     pub online: Duration,
-    /// How many hardware IDs its game signed in with.
-    pub hardware_ids: usize,
-    pub chat_shadowbanned: bool,
-    pub matchmaking_shadowbanned: bool,
-    pub items_shadowbanned: bool,
+    /// The hardware IDs its game signed in with.
+    pub hardware: Vec<HardwareId>,
 }
 
-/// A hardware ban, as the page lists it.
+/// A game players are in.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct HardwareBanRow {
-    pub id: String,
-    pub name: String,
-    /// The address its machine's game last came from: the address bans its row's tick gives.
-    pub address: Option<IpAddr>,
+pub struct Game {
+    pub number: u32,
+    /// Its challenge's type and key.
+    pub place: (u8, u64),
+    pub private: bool,
+    pub tournament: bool,
+    /// Past lobby skate: its challenge loads, runs or shows its results.
+    pub in_progress: bool,
+    pub max_players: u8,
+    pub host: Option<u64>,
+    /// Its members' ids, in join order.
+    pub members: Vec<u64>,
 }
 
-/// What the page shows.
+/// Who is on, where, and the bans in force.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct View {
     pub players: Vec<Player>,
-    pub games: usize,
-    pub chat_shadowbans: Vec<(IpAddr, String)>,
-    pub matchmaking_shadowbans: Vec<(IpAddr, String)>,
-    pub item_shadowbans: Vec<(IpAddr, String)>,
-    pub ip_bans: Vec<(IpAddr, String)>,
-    pub hardware_bans: Vec<HardwareBanRow>,
-}
-
-/// What a box on the page stands for: an address, or a hardware ban (its id, and the address its
-/// machine's game last came from).
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum Target {
-    Address(IpAddr),
-    HardwareBan(String, Option<IpAddr>),
-}
-
-impl Target {
-    /// The address the box's bans take.
-    fn address(&self) -> Option<IpAddr> {
-        match self {
-            Self::Address(address) => Some(*address),
-            Self::HardwareBan(_, address) => *address,
-        }
-    }
+    pub games: Vec<Game>,
+    pub bans: Vec<BanRow>,
 }
 
 /// A line for the server's console.
@@ -180,14 +194,17 @@ struct Panel {
     stats: Mutex<Option<(Instant, Vec<u8>)>>,
     /// Each address's wrong keys in its window, and when the first came.
     failures: Mutex<HashMap<IpAddr, (u32, Instant)>>,
-    /// The last action's outcome, shown on the next page.
-    notice: Mutex<Option<(Instant, String)>>,
-    /// What the page's references are drawn from, new at each start, so that a reference tells
-    /// nothing of its address.
+    /// The last action's outcome, shown on the next page, and its number if it can be undone.
+    notice: Mutex<Option<(Instant, String, Option<u64>)>>,
+    /// What takes the last action back, under its number.
+    undo: Mutex<Option<(u64, Action)>>,
+    /// How many pages and actions there have been.
+    counted: AtomicU64,
+    /// What the pages' references, nonces and form word are drawn from, new at each start, so
+    /// that a reference tells nothing of its address.
     salt: [u8; 32],
-    /// The addresses and hardware bans the page listed, under the references its boxes send in
-    /// their place, and when each was last listed.
-    shown: Mutex<HashMap<String, (Target, Instant)>>,
+    /// What the server keeps of its players ([`crate::records`]).
+    records: Shared,
     log: Log,
 }
 
@@ -197,7 +214,7 @@ struct Panel {
 ///
 /// # Errors
 /// The system's random source failed, or the port could not be opened.
-pub fn start(address: SocketAddr, key: Option<PanelKey>, requests: Sender<Request>, log: Log) -> io::Result<SocketAddr> {
+pub fn start(address: SocketAddr, key: Option<PanelKey>, requests: Sender<Request>, records: Shared, log: Log) -> io::Result<SocketAddr> {
     let mut salt = [0; 32];
     getrandom::fill(&mut salt).map_err(|error| io::Error::other(format!("the system's random source failed: {error}")))?;
     let listener = TcpListener::bind(address)?;
@@ -208,8 +225,10 @@ pub fn start(address: SocketAddr, key: Option<PanelKey>, requests: Sender<Reques
         stats: Mutex::default(),
         failures: Mutex::default(),
         notice: Mutex::default(),
+        undo: Mutex::default(),
+        counted: AtomicU64::new(0),
         salt,
-        shown: Mutex::default(),
+        records,
         log,
     });
     std::thread::Builder::new().name("moderation panel".into()).spawn(move || serve(&listener, &panel))?;
@@ -343,17 +362,19 @@ impl Panel {
             return if request.method == "GET" { self.stats(now) } else { Response::status(405) };
         }
         // Without a key file there is no panel.
-        let Some(key) = self.key.as_ref().filter(|_| request.path == PATH) else { return Response::status(404) };
+        let Some(key) = &self.key else { return Response::status(404) };
+        let Some(view) = request.path.strip_prefix(PATH).and_then(pages::View::at) else { return Response::status(404) };
+        let query = fields(&request.query);
         match request.method.as_str() {
             // An address that still carries a key, as the panel's once did, leaves the address bar.
-            "GET" if !request.query.is_empty() => Response::see_other(PATH),
+            "GET" if query.iter().any(|(name, _)| name == "key") || view == pages::View::Online && !query.is_empty() => Response::see_other(PATH),
             "GET" => match self.admit(peer, key, request, now) {
-                Ok(()) => self.page(now),
+                Ok(()) => self.page(view, query, zone(&request.cookies), now),
                 Err(refused) => refused,
             },
-            "POST" => {
-                let form = String::from_utf8_lossy(&request.body);
-                if let Some((_, typed)) = fields(&form).into_iter().find(|(name, _)| name == "key") {
+            "POST" if view == pages::View::Online => {
+                let form = fields(&String::from_utf8_lossy(&request.body));
+                if let Some((_, typed)) = form.iter().find(|(name, _)| name == "key") {
                     return self.sign_in(peer, key, typed.trim(), now);
                 }
                 match self.admit(peer, key, request, now) {
@@ -373,11 +394,7 @@ impl Panel {
         {
             return Response::json(body.clone());
         }
-        let (reply, answer) = mpsc::channel();
-        if self.requests.send(Request::Stats(reply)).is_err() {
-            return Response::status(503);
-        }
-        let Ok(stats) = answer.recv_timeout(ANSWER_TIME) else { return Response::status(503) };
+        let Some(stats) = self.ask(Request::Stats) else { return Response::status(503) };
         let body = stats::json(&stats).into_bytes();
         *kept = Some((now, body.clone()));
         Response::json(body)
@@ -387,8 +404,7 @@ impl Panel {
     /// other. A wrong cookie counts as a wrong key and is taken back, so that a browser left with
     /// one from an earlier key counts once.
     fn admit(&self, peer: IpAddr, key: &PanelKey, request: &HttpRequest, now: Instant) -> Result<(), Response> {
-        let held = request.cookies.split(';').filter_map(|cookie| cookie.trim().split_once('=')).find(|(name, _)| *name == COOKIE).map(|(_, value)| value);
-        match self.check(peer, held.map(|held| key.matches_cookie(held)), now) {
+        match self.check(peer, cookie(&request.cookies, COOKIE).map(|held| key.matches_cookie(held)), now) {
             Checked::Right => Ok(()),
             Checked::None => Err(Response::sign_in(200, None)),
             Checked::Wrong => Err(Response::sign_in(403, Some("Sign in again.")).with_cookie("", Duration::ZERO)),
@@ -440,27 +456,39 @@ impl Panel {
         Checked::Wrong
     }
 
-    fn page(&self, now: Instant) -> Response {
+    /// Asks the server's loop, which answers what `request` makes of the reply's sender.
+    fn ask<T>(&self, request: impl FnOnce(Sender<T>) -> Request) -> Option<T> {
         let (reply, answer) = mpsc::channel();
-        if self.requests.send(Request::View(reply)).is_err() {
-            return Response::status(503);
+        self.requests.send(request(reply)).ok()?;
+        answer.recv_timeout(ANSWER_TIME).ok()
+    }
+
+    fn records(&self) -> MutexGuard<'_, Records> {
+        self.records.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn page(&self, at: pages::View, query: Vec<(String, String)>, zone: i64, now: Instant) -> Response {
+        // The new chat lines come from the records alone: the loop is not asked every few seconds.
+        let new_lines = at == pages::View::NewLines;
+        let Some(view) = (if new_lines { Some(View::default()) } else { self.ask(Request::View) }) else { return Response::status(503) };
+        let notice = if new_lines { None } else { self.notice.lock().unwrap_or_else(PoisonError::into_inner).take() };
+        let notice = notice.filter(|(at, ..)| now.saturating_duration_since(*at) < NOTICE_TIME).map(|(_, text, undo)| (text, undo));
+        let nonce = self.salted(&format!("nonce {}", self.counted.fetch_add(1, Ordering::Relaxed)));
+        let (records, reference) = (self.records(), |id: &BanId| self.reference(id));
+        let page = pages::Page::new(at, &view, &records, query, zone * 60, notice, self.salted(FORM_WORD), &reference);
+        if new_lines {
+            return Response { body: page.new_lines().into_bytes(), ..Response::status(200) };
         }
-        let Ok(view) = answer.recv_timeout(ANSWER_TIME) else { return Response::status(503) };
-        let notice = self.notice.lock().unwrap_or_else(PoisonError::into_inner).take();
-        let notice = notice.filter(|(at, _)| now.saturating_duration_since(*at) < NOTICE_TIME).map(|(_, text)| text);
-        self.list(&view, now);
-        Response::html(render(&view, notice.as_deref(), &|address: IpAddr| self.reference(address), &|id: &str| self.ban_reference(id)))
+        Response { nonce: Some(nonce.clone()), ..Response::html(page.html(&nonce)) }
     }
 
-    /// The page's reference to `address`: the same at every listing, and no way back to the
-    /// address without the panel's salt.
-    fn reference(&self, address: IpAddr) -> String {
-        self.salted(&address.to_string())
-    }
-
-    /// The page's reference to the hardware ban with this id, drawn alike.
-    fn ban_reference(&self, id: &str) -> String {
-        self.salted(&format!("hardware ban {id}"))
+    /// The pages' reference to a ban: the same on each, and no way back to its address without
+    /// the panel's salt.
+    fn reference(&self, id: &BanId) -> String {
+        self.salted(&match id {
+            BanId::Address(kind, address) => format!("{} on {address}", kind.name()),
+            BanId::Hardware(id) => format!("hardware ban {id}"),
+        })
     }
 
     fn salted(&self, text: &str) -> String {
@@ -473,41 +501,107 @@ impl Panel {
         })
     }
 
-    /// Keeps the references to the addresses and hardware bans `view` lists, for the forms its
-    /// page posts.
-    fn list(&self, view: &View, now: Instant) {
-        let mut shown = self.shown.lock().unwrap_or_else(PoisonError::into_inner);
-        shown.retain(|_, (_, listed)| now.saturating_duration_since(*listed) < SHOWN_TIME);
-        let shadowbans = view.chat_shadowbans.iter().chain(&view.matchmaking_shadowbans).chain(&view.item_shadowbans);
-        let bans = shadowbans.chain(&view.ip_bans).map(|(address, _)| *address);
-        for address in view.players.iter().map(|player| player.address).chain(bans) {
-            shown.insert(self.reference(address), (Target::Address(address), now));
+    /// Does what the form asks and sends the browser back to the page it came from, where the
+    /// outcome shows once: reloading that page does nothing again.
+    fn act(&self, form: &[(String, String)], now: Instant) -> Response {
+        let value = |name: &str| form.iter().find(|(field, _)| field == name).map_or("", |(_, value)| value.as_str());
+        let ours = value("word") == self.salted(FORM_WORD);
+        if ours && value("action") == "out" {
+            return Response::see_other(PATH).with_cookie("", Duration::ZERO);
         }
-        for ban in &view.hardware_bans {
-            shown.insert(self.ban_reference(&ban.id), (Target::HardwareBan(ban.id.clone(), ban.address), now));
-        }
+        let asked = if ours { self.asked(form) } else { Err(OUT_OF_DATE) };
+        let outcome = match asked {
+            Err(told) => Outcome { text: told.to_owned(), undo: None },
+            Ok(action) => self.ask(|reply| Request::Act(action, reply)).unwrap_or_else(|| Outcome {
+                text: "The server did not answer in time: refresh to see what it did.".into(),
+                undo: None,
+            }),
+        };
+        // An undo is not undone in turn.
+        let undo = outcome.undo.filter(|_| value("action") != "undo").map(|action| (self.counted.fetch_add(1, Ordering::Relaxed), action));
+        *self.notice.lock().unwrap_or_else(PoisonError::into_inner) = Some((now, outcome.text, undo.as_ref().map(|(number, _)| *number)));
+        *self.undo.lock().unwrap_or_else(PoisonError::into_inner) = undo;
+        Response::see_other(back(value("back")))
     }
 
-    /// Does what the form asks and sends the browser back to the page, where its outcome shows
-    /// once: reloading that page does nothing again.
-    fn act(&self, form: &str, now: Instant) -> Response {
-        let asked = {
-            let shown = self.shown.lock().unwrap_or_else(PoisonError::into_inner);
-            action(form, |reference| shown.get(reference).map(|(target, _)| target.clone()))
-        };
-        let outcome = match asked {
-            Err(outcome) => outcome.to_owned(),
-            Ok(action) => {
-                let (reply, answer) = mpsc::channel();
-                if self.requests.send(Request::Act(action, reply)).is_err() {
-                    return Response::status(503);
+    /// The action a form asks: its `action` with the players (`player`, a sign-in's id, or `pc`, a
+    /// machine's number) and bans (`ban`, a reference) it ticked, or the one ban `lift` names. A
+    /// ban takes the ticked players and the players of the ticked bans, each once. The outcome for
+    /// the page instead when it ticked none the panel still knows.
+    fn asked(&self, form: &[(String, String)]) -> Result<Action, &'static str> {
+        let values = |name: &'static str| form.iter().filter(move |(field, _)| field == name).map(|(_, value)| value.as_str()).take(MAX_TARGETS);
+        let asked = values("action").next().unwrap_or_default();
+        if asked == "undo" {
+            let mut undo = self.undo.lock().unwrap_or_else(PoisonError::into_inner);
+            let ours = values("undo").next().is_some_and(|number| undo.as_ref().is_some_and(|(kept, _)| kept.to_string() == number));
+            return undo.take_if(|_| ours).map(|(_, action)| action).ok_or("Something else was done since: that can no longer be undone.");
+        }
+        let view = self.ask(Request::View).ok_or("The server did not answer in time: nothing was done.")?;
+        let ban = |reference: &str| view.bans.iter().find(|ban| self.reference(&ban.id) == reference);
+        if let Some(reference) = values("lift").next() {
+            return ban(reference).map(|ban| Action::Lift(vec![ban.id.clone()])).ok_or(OUT_OF_DATE);
+        }
+        let mut players: Vec<Target> = Vec::new();
+        let mut lifted: Vec<BanId> = Vec::new();
+        {
+            let records = self.records();
+            let user = |user: u64| {
+                let on = view.players.iter().find(|player| player.user == user);
+                on.map(|player| Target { name: player.name.clone(), address: Some(player.address), hardware: player.hardware.clone() }).or_else(|| {
+                    let login = records.login(user)?;
+                    let hardware = records.pcs.get(&login.pc).map(|pc| pc.hardware.clone()).unwrap_or_default();
+                    Some(Target { name: login.name.clone(), address: Some(login.address), hardware })
+                })
+            };
+            let ticked = values("player").filter_map(|id| user(id.parse().ok()?));
+            let pcs = values("pc").filter_map(|number| {
+                let number = number.parse().ok()?;
+                records.logins_of(number).next().and_then(|login| user(login.user)).or_else(|| {
+                    let pc = records.pcs.get(&number)?;
+                    Some(Target { name: pc.names.first()?.clone(), address: None, hardware: pc.hardware.clone() })
+                })
+            });
+            let banned = values("ban").filter_map(ban).map(|ban| {
+                let hardware = pages::pc_of(&records, ban).and_then(|pc| records.pcs.get(&pc)).map(|pc| pc.hardware.clone()).unwrap_or_default();
+                Target { name: ban.ban.name.clone(), address: ban.address, hardware }
+            });
+            for target in ticked.chain(pcs).chain(banned) {
+                if !players.iter().any(|known| known.name == target.name && known.address == target.address) {
+                    players.push(target);
                 }
-                answer.recv_timeout(ANSWER_TIME).unwrap_or_else(|_| "The server did not answer in time: refresh to see what it did.".into())
             }
-        };
-        *self.notice.lock().unwrap_or_else(PoisonError::into_inner) = Some((now, outcome));
-        Response::see_other(PATH)
+            lifted.extend(values("ban").filter_map(ban).map(|ban| ban.id.clone()));
+        }
+        let ticked = ["player", "pc", "ban"].into_iter().any(|name| values(name).next().is_some());
+        let none = if ticked { OUT_OF_DATE } else { "Nothing was ticked." };
+        if asked == "lift" {
+            return if lifted.is_empty() { Err(none) } else { Ok(Action::Lift(lifted)) };
+        }
+        let kind = BanKind::ALL.into_iter().find(|&kind| pages::code(kind) == asked).ok_or("Nothing was asked.")?;
+        let reason: String = values("reason").next().unwrap_or_default().trim().chars().filter(|character| !character.is_control()).take(REASON_CHARACTERS).collect();
+        if players.is_empty() { Err(none) } else { Ok(Action::Ban { kind, players, reason }) }
     }
+}
+
+/// What a form's word is drawn from ([`Panel::salted`]).
+const FORM_WORD: &str = "form";
+/// The outcome of a form from before the server's start, or that ticked what is gone.
+const OUT_OF_DATE: &str = "The page was out of date: tick again.";
+
+/// The page a form goes back to: one of the panel's, as [`pages::Page`] writes its address.
+fn back(asked: &str) -> &str {
+    let plain = |byte: u8| byte.is_ascii_alphanumeric() || b"/?&=%._~-".contains(&byte);
+    let ours = asked.strip_prefix(PATH).is_some_and(|rest| rest.is_empty() || rest.starts_with('/'));
+    if ours && asked.bytes().all(plain) { asked } else { PATH }
+}
+
+fn cookie<'a>(cookies: &'a str, name: &str) -> Option<&'a str> {
+    cookies.split(';').filter_map(|cookie| cookie.trim().split_once('=')).find(|(held, _)| *held == name).map(|(_, value)| value)
+}
+
+/// The browser's time zone, in minutes ahead of UTC.
+fn zone(cookies: &str) -> i64 {
+    cookie(cookies, ZONE_COOKIE).and_then(|minutes| minutes.parse::<i64>().ok()).unwrap_or(0).clamp(-MAX_ZONE, MAX_ZONE)
 }
 
 /// What [`Panel::check`] made of a request.
@@ -519,62 +613,6 @@ enum Checked {
     None,
     /// Its address sent too many wrong keys.
     Refused,
-}
-
-/// The action a posted form asks: its `action`, and the players (`reference|name`) or bans
-/// (`kind|reference|name`, the kind `chat`, `matchmaking`, `items`, `ip` or `hwid`) it ticked,
-/// `target` giving what each reference stands for. A ban takes the ticked players and the players of the
-/// ticked bans (a hardware ban's: the address its machine's game last came from), each address
-/// under the name it was shown with, once; a lift takes the ticked bans. The outcome for the page
-/// instead when it ticked none the panel still knows.
-fn action(form: &str, target: impl Fn(&str) -> Option<Target>) -> Result<Action, &'static str> {
-    let fields = fields(form);
-    let values = |name: &'static str| fields.iter().filter(move |(field, _)| field == name).map(|(_, value)| value.as_str()).take(MAX_TARGETS);
-    let bans = || {
-        values("ban").filter_map(|ban| {
-            let mut parts = ban.splitn(3, '|');
-            Some((parts.next()?, parts.next()?, parts.next().unwrap_or_default()))
-        })
-    };
-    let players = || -> Vec<(IpAddr, String)> {
-        let ticked = values("player").filter_map(|player| player.split_once('|')).chain(bans().map(|(_, reference, name)| (reference, name)));
-        let mut targets: Vec<(IpAddr, String)> = Vec::new();
-        for (reference, name) in ticked {
-            let Some(ip) = target(reference).and_then(|target| target.address()) else { continue };
-            let name: String = name.chars().filter(|character| !character.is_control()).take(crate::protocol::NICKNAME_CHARACTERS).collect();
-            if !targets.iter().any(|target| target.0 == ip && target.1 == name) {
-                targets.push((ip, name));
-            }
-        }
-        targets
-    };
-    let action = match values("action").next() {
-        Some("chat-shadowban") => Action::ChatShadowban(players()),
-        Some("matchmaking-shadowban") => Action::MatchmakingShadowban(players()),
-        Some("item-shadowban") => Action::ItemShadowban(players()),
-        Some("ip-ban") => Action::IpBan(players()),
-        Some("hwid-ban") => Action::HwidBan(players()),
-        Some("lift") => {
-            let (mut chat, mut matchmaking, mut items, mut ip, mut hardware) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
-            for (kind, reference, _) in bans() {
-                match (kind, target(reference)) {
-                    ("chat", Some(found)) => chat.extend(found.address()),
-                    ("matchmaking", Some(found)) => matchmaking.extend(found.address()),
-                    ("items", Some(found)) => items.extend(found.address()),
-                    ("ip", Some(found)) => ip.extend(found.address()),
-                    ("hwid", Some(Target::HardwareBan(id, _))) => hardware.push(id),
-                    _ => {}
-                }
-            }
-            Action::Lift { chat, matchmaking, items, ip, hardware }
-        }
-        _ => return Err("Nothing was ticked."),
-    };
-    if !action.is_empty() {
-        return Ok(action);
-    }
-    let ticked = values("player").chain(values("ban")).next().is_some();
-    Err(if ticked { "The page was out of date: refresh it and tick again." } else { "Nothing was ticked." })
 }
 
 /// A query's or form's `name=value` pairs, `+` and `%XX` decoded.
@@ -612,7 +650,7 @@ fn decode(text: &str) -> String {
 }
 
 /// An answer: its status, the page it sends the browser on to, the cookie it leaves, its body,
-/// and whether any page may read it (the public statistics).
+/// the nonce of the script it runs, and whether any page may read it (the public statistics).
 #[derive(Debug)]
 struct Response {
     status: u16,
@@ -620,29 +658,30 @@ struct Response {
     location: Option<String>,
     cookie: Option<String>,
     body: Vec<u8>,
+    nonce: Option<String>,
     public: bool,
 }
 
 impl Response {
     fn status(status: u16) -> Self {
-        Self { status, content_type: "text/plain; charset=utf-8", location: None, cookie: None, body: reason(status).as_bytes().to_vec(), public: false }
+        Self { status, content_type: "text/plain; charset=utf-8", location: None, cookie: None, body: reason(status).as_bytes().to_vec(), nonce: None, public: false }
     }
 
     fn html(page: String) -> Self {
-        Self { status: 200, content_type: "text/html; charset=utf-8", location: None, cookie: None, body: page.into_bytes(), public: false }
+        Self { status: 200, content_type: "text/html; charset=utf-8", location: None, cookie: None, body: page.into_bytes(), nonce: None, public: false }
     }
 
     fn json(body: Vec<u8>) -> Self {
-        Self { status: 200, content_type: "application/json; charset=utf-8", location: None, cookie: None, body, public: true }
+        Self { status: 200, content_type: "application/json; charset=utf-8", location: None, cookie: None, body, nonce: None, public: true }
     }
 
     fn see_other(location: &str) -> Self {
-        Self { status: 303, content_type: "text/plain; charset=utf-8", location: Some(location.to_owned()), cookie: None, body: Vec::new(), public: false }
+        Self { status: 303, content_type: "text/plain; charset=utf-8", location: Some(location.to_owned()), cookie: None, body: Vec::new(), nonce: None, public: false }
     }
 
     /// The form that asks for the key, `notice` above it.
     fn sign_in(status: u16, notice: Option<&str>) -> Self {
-        Self { status, ..Self::html(render_sign_in(notice)) }
+        Self { status, ..Self::html(pages::sign_in(notice)) }
     }
 
     /// The form for an address that sent too many wrong keys.
@@ -658,7 +697,8 @@ impl Response {
     }
 
     /// The answer as sent: never cached, framed or followed by a referrer, and running nothing
-    /// but its own styles; the public statistics readable from any page's script.
+    /// but its own styles and the script its nonce names, which reaches this server alone; the
+    /// public statistics readable from any page's script.
     fn bytes(&self) -> Vec<u8> {
         let mut head = format!("HTTP/1.1 {} {}\r\nContent-Type: {}\r\n", self.status, reason(self.status), self.content_type);
         if let Some(location) = &self.location {
@@ -670,9 +710,11 @@ impl Response {
         if self.public {
             head.push_str("Access-Control-Allow-Origin: *\r\n");
         }
-        head.push_str(
+        let script = self.nonce.as_ref().map(|nonce| format!("script-src 'nonce-{nonce}'; connect-src 'self'; ")).unwrap_or_default();
+        let _ = write!(
+            head,
             "Cache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\n\
-             Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'\r\n",
+             Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; {script}form-action 'self'; frame-ancestors 'none'; base-uri 'none'\r\n",
         );
         let _ = write!(head, "Content-Length: {}\r\nConnection: close\r\n\r\n", self.body.len());
         let mut bytes = head.into_bytes();
@@ -697,181 +739,15 @@ fn reason(status: u16) -> &'static str {
     }
 }
 
-/// `text` for an HTML page, in its text or a quoted attribute.
-fn escape(text: &str) -> String {
-    let mut escaped = String::with_capacity(text.len());
-    for character in text.chars() {
-        match character {
-            '&' => escaped.push_str("&amp;"),
-            '<' => escaped.push_str("&lt;"),
-            '>' => escaped.push_str("&gt;"),
-            '"' => escaped.push_str("&quot;"),
-            '\'' => escaped.push_str("&#39;"),
-            character => escaped.push(character),
-        }
-    }
-    escaped
-}
-
-fn count(count: usize, one: &str, many: &str) -> String {
-    format!("{count} {}", if count == 1 { one } else { many })
-}
-
-fn duration(time: Duration) -> String {
-    let seconds = time.as_secs();
-    match seconds {
-        0..60 => format!("{seconds} s"),
-        60..3600 => format!("{} min", seconds / 60),
-        _ => format!("{} h {:02} min", seconds / 3600, seconds / 60 % 60),
-    }
-}
-
-const STYLE: &str = "\
-:root{color-scheme:light dark;--bg:#f4f5f7;--card:#fff;--text:#1b1f24;--muted:#5f6b77;--line:#dfe3e8;--accent:#1f6feb;--danger:#cf222e;--tag:#eef1f4}
-@media (prefers-color-scheme:dark){:root{--bg:#111418;--card:#1a1f25;--text:#e4e8ec;--muted:#93a0ad;--line:#2b323a;--accent:#58a6ff;--danger:#ff6b6b;--tag:#242b33}}
-*{box-sizing:border-box}
-body{margin:0;background:var(--bg);color:var(--text);font:14px/1.5 system-ui,-apple-system,\"Segoe UI\",Roboto,sans-serif}
-main{max-width:1120px;margin:0 auto;padding:24px 16px 48px}
-h1{font-size:22px;margin:0}
-h2{font-size:15px;margin:28px 0 10px}
-a{color:var(--accent)}
-.meta{margin:4px 0 0;color:var(--muted)}
-.notice{margin:16px 0 0;padding:10px 14px;background:var(--card);border:1px solid var(--line);border-left:4px solid var(--accent);border-radius:6px}
-.layout{display:flex;gap:16px;align-items:flex-start}
-.table{flex:1;min-width:0;overflow-x:auto;background:var(--card);border:1px solid var(--line);border-radius:8px}
-table{width:100%;border-collapse:collapse}
-th,td{padding:9px 12px;text-align:left;border-bottom:1px solid var(--line);white-space:nowrap}
-th{font-size:12px;font-weight:600;color:var(--muted)}
-tbody tr:last-child td{border-bottom:0}
-td.pick{width:1%}
-td.empty{padding:22px;text-align:center;color:var(--muted)}
-.tag{padding:2px 8px;border-radius:999px;background:var(--tag);color:var(--muted);font-size:12px}
-label{cursor:pointer}
-.actions{flex:none;width:200px;position:sticky;top:16px;display:flex;flex-direction:column;gap:8px}
-.sign-in{display:flex;gap:8px;margin:16px 0 0;max-width:420px}
-.sign-in input{flex:1;min-width:0;font:inherit;padding:9px 12px;border-radius:6px;border:1px solid var(--line);background:var(--card);color:var(--text)}
-.actions hr{width:100%;margin:0;border:0;border-top:1px solid var(--line)}
-button{font:inherit;font-weight:600;padding:9px 12px;border-radius:6px;border:1px solid var(--line);background:var(--card);color:var(--text);cursor:pointer;text-align:left}
-button:hover{border-color:var(--accent)}
-button.danger{color:var(--danger);border-color:var(--danger)}
-@media (max-width:720px){.layout{flex-direction:column}.actions{position:static;width:100%;flex-direction:row;flex-wrap:wrap}}
-";
-
-/// The actions that ban the ticked players, or the players of the ticked bans.
-const BAN_BUTTONS: &str = "<button type=\"submit\" name=\"action\" value=\"chat-shadowban\">Chat Shadowban</button>\
-     <button type=\"submit\" name=\"action\" value=\"matchmaking-shadowban\">Matchmaking Shadowban</button>\
-     <button type=\"submit\" name=\"action\" value=\"item-shadowban\">Custom Items Shadowban</button>\
-     <button type=\"submit\" name=\"action\" value=\"ip-ban\" class=\"danger\">IP Ban</button>\
-     <button type=\"submit\" name=\"action\" value=\"hwid-ban\" class=\"danger\">HWID Ban</button>";
-
-/// A page's start, up to its heading.
-fn head() -> String {
-    format!(
-        "<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n\
-         <meta name=\"referrer\" content=\"no-referrer\">\n<title>Moderation Panel</title>\n<style>{STYLE}</style>\n</head>\n<body>\n<main>\n\
-         <header><h1>Moderation Panel</h1>"
-    )
-}
-
-/// The form that asks for the key, which shows as dots as it is typed.
-fn render_sign_in(notice: Option<&str>) -> String {
-    let mut page = head();
-    page.push_str("</header>\n");
-    if let Some(notice) = notice {
-        let _ = writeln!(page, "<p class=\"notice\">{}</p>", escape(notice));
-    }
-    let _ = write!(
-        page,
-        "<form method=\"post\" action=\"{PATH}\" class=\"sign-in\">\n\
-         <input type=\"password\" name=\"key\" placeholder=\"Key\" aria-label=\"Key\" autocomplete=\"current-password\" required autofocus>\n\
-         <button type=\"submit\">Sign In</button>\n</form>\n</main>\n</body>\n</html>\n"
-    );
-    page
-}
-
-/// The page: `reference` and `ban_reference` give what a box sends for an address and for a
-/// hardware ban, neither of which the page shows.
-fn render(view: &View, notice: Option<&str>, reference: &dyn Fn(IpAddr) -> String, ban_reference: &dyn Fn(&str) -> String) -> String {
-    let mut page = head();
-    page.reserve(16 * 1024);
-    let _ = write!(
-        page,
-        "<p class=\"meta\">{} &middot; {} &middot; <a href=\"{PATH}\">Refresh</a></p></header>\n",
-        count(view.players.len(), "player online", "players online"),
-        count(view.games, "game", "games"),
-    );
-    if let Some(notice) = notice {
-        let _ = writeln!(page, "<p class=\"notice\">{}</p>", escape(notice));
-    }
-    let _ = write!(
-        page,
-        "<section>\n<h2>Players</h2>\n<form method=\"post\" action=\"{PATH}\" class=\"layout\">\n<div class=\"table\"><table>\n\
-         <thead><tr><th></th><th>Name</th><th>Client</th><th>Game</th><th>Online for</th><th>Version</th><th>HWIDs</th><th>Chat</th><th>Matchmaking</th><th>Custom Items</th></tr></thead>\n<tbody>\n"
-    );
-    if view.players.is_empty() {
-        page.push_str("<tr><td class=\"empty\" colspan=\"10\">No one is signed in.</td></tr>\n");
-    }
-    let tag = |shadowbanned: bool| if shadowbanned { "<span class=\"tag\">shadowbanned</span>" } else { "" };
-    for (index, player) in view.players.iter().enumerate() {
-        let game = match player.game {
-            Some((game, true)) => format!("{game} (host)"),
-            Some((game, false)) => game.to_string(),
-            None => "-".to_owned(),
-        };
-        let _ = writeln!(
-            page,
-            "<tr><td class=\"pick\"><input type=\"checkbox\" id=\"p{index}\" name=\"player\" value=\"{}\"></td><td><label for=\"p{index}\">{}</label></td>\
-             <td>{}</td><td>{game}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
-            escape(&format!("{}|{}", reference(player.address), player.name)),
-            escape(&player.name),
-            if player.skate3 { "Skate 3" } else { "Skate 2" },
-            duration(player.online),
-            escape(&player.version),
-            player.hardware_ids,
-            tag(player.chat_shadowbanned),
-            tag(player.matchmaking_shadowbanned),
-            tag(player.items_shadowbanned),
-        );
-    }
-    let _ = write!(page, "</tbody>\n</table></div>\n<div class=\"actions\">{BAN_BUTTONS}</div>\n</form>\n</section>\n");
-    let bans: Vec<(&str, &str, String, &str)> = view
-        .chat_shadowbans
-        .iter()
-        .map(|(address, name)| ("chat", "Chat shadowban", reference(*address), name.as_str()))
-        .chain(view.matchmaking_shadowbans.iter().map(|(address, name)| ("matchmaking", "Matchmaking shadowban", reference(*address), name.as_str())))
-        .chain(view.item_shadowbans.iter().map(|(address, name)| ("items", "Custom items shadowban", reference(*address), name.as_str())))
-        .chain(view.ip_bans.iter().map(|(address, name)| ("ip", "IP ban", reference(*address), name.as_str())))
-        .chain(view.hardware_bans.iter().map(|ban| ("hwid", "HWID ban", ban_reference(&ban.id), ban.name.as_str())))
-        .collect();
-    let _ = write!(
-        page,
-        "<section>\n<h2>Bans</h2>\n<form method=\"post\" action=\"{PATH}\" class=\"layout\">\n<div class=\"table\"><table>\n\
-         <thead><tr><th></th><th>Ban</th><th>Name</th></tr></thead>\n<tbody>\n"
-    );
-    if bans.is_empty() {
-        page.push_str("<tr><td class=\"empty\" colspan=\"3\">No one is banned.</td></tr>\n");
-    }
-    for (index, (kind, label, reference, name)) in bans.iter().enumerate() {
-        let _ = writeln!(
-            page,
-            "<tr><td class=\"pick\"><input type=\"checkbox\" id=\"b{index}\" name=\"ban\" value=\"{}\"></td>\
-             <td><label for=\"b{index}\">{label}</label></td><td>{}</td></tr>",
-            escape(&format!("{kind}|{reference}|{name}")),
-            escape(name),
-        );
-    }
-    let _ = write!(
-        page,
-        "</tbody>\n</table></div>\n<div class=\"actions\"><button type=\"submit\" name=\"action\" value=\"lift\">Lift Ban</button><hr>{BAN_BUTTONS}</div>\n\
-         </form>\n</section>\n</main>\n</body>\n</html>\n"
-    );
-    page
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::hardware::kind;
+    use crate::protocol::{challenge, leave};
+    use crate::records::{Event, Fate, unix_now};
 
+    /// What a stranger may put in any text a page shows.
+    const NASTY: &str = "<script>alert(1)</script>\"'><img src=x>&amp;";
     const KEY: &str = "test-key-0123456789";
     /// The hardware ban the served page lists.
     const EVADER: &str = "5c1f0a9e2b7d4e31";
@@ -898,6 +774,40 @@ mod tests {
         request("POST", target, form)
     }
 
+    fn hardware(serial: &str) -> Vec<HardwareId> {
+        vec![HardwareId::of(kind::BOARD_SERIAL, &format!("{serial}-PF2ABC12")), HardwareId::of(kind::MACHINE_ID, &format!("{serial}-0123456789abcdef"))]
+    }
+
+    /// The player signed in and the one hardware-banned, each of whom said something in session 3.
+    fn records() -> Records {
+        let (mut records, now) = (Records::default(), unix_now());
+        let sign_in = |user, name: &str, address, hardware| Event::SignIn {
+            user,
+            name: name.into(),
+            version: NASTY.into(),
+            skate3: true,
+            address: ip(address),
+            pc: 0,
+            hardware,
+            refused: false,
+        };
+        let chat = |user, text: &str, fate| Event::Chat { game: 3, user, text: text.into(), fate };
+        for event in [
+            sign_in(1, "O'Neil", "10.0.0.2", hardware("ONEIL")),
+            sign_in(2, NASTY, "198.51.100.4", hardware("EVADER")),
+            Event::Place { game: 3, challenge_type: challenge::ONLINE_FREE_SKATE, challenge_key: 326_571_255_016_410_850, private: true },
+            Event::Join { game: 3, user: 1 },
+            Event::Join { game: 3, user: 2 },
+            chat(1, "hello there", Fate::Sent),
+            chat(2, NASTY, Fate::Held),
+            Event::Leave { game: 3, user: 2, reason: leave::QUIT },
+            Event::SignOut { user: 2, reason: leave::QUIT },
+        ] {
+            assert_eq!(records.record(now, event), None);
+        }
+        records
+    }
+
     /// Runs `test` against a panel whose server's loop shows one player and one ban and answers
     /// every action alike: the actions it was asked.
     fn served(test: impl FnOnce(&Panel)) -> Vec<Action> {
@@ -912,29 +822,45 @@ mod tests {
             stats: Mutex::default(),
             failures: Mutex::default(),
             notice: Mutex::default(),
+            undo: Mutex::default(),
+            counted: AtomicU64::new(0),
             salt: [7; 32],
-            shown: Mutex::default(),
+            records: Arc::new(Mutex::new(records())),
             log: Arc::new(|_: &str| {}),
         };
+        let ban = |id: BanId, address: &str, name: &str, reason: &str| BanRow {
+            ban: Ban { name: name.into(), at: Some(unix_now()), reason: reason.into() },
+            digests: if matches!(id, BanId::Hardware(_)) { hardware("EVADER").iter().map(|id| id.digest).collect() } else { BTreeSet::new() },
+            id,
+            address: Some(ip(address)),
+        };
+        let listed = |kind, address: &str, name, reason| ban(BanId::Address(kind, ip(address)), address, name, reason);
         let view = View {
             players: vec![Player {
+                user: 1,
                 name: "O'Neil".into(),
                 address: ip("10.0.0.2"),
-                version: "<script>alert(1)</script>".into(),
+                version: NASTY.into(),
                 skate3: true,
-                game: Some((3, true)),
                 online: Duration::from_secs(75),
-                hardware_ids: 2,
-                chat_shadowbanned: true,
-                matchmaking_shadowbanned: false,
-                items_shadowbanned: false,
+                hardware: hardware("ONEIL"),
             }],
-            games: 1,
-            chat_shadowbans: vec![(ip("198.51.100.2"), "Spammer".into())],
-            matchmaking_shadowbans: vec![(ip("198.51.100.3"), "Lurker".into())],
-            item_shadowbans: vec![(ip("198.51.100.5"), "Painter".into())],
-            ip_bans: Vec::new(),
-            hardware_bans: vec![HardwareBanRow { id: EVADER.into(), name: "Evader".into(), address: Some(ip("198.51.100.4")) }],
+            games: vec![Game {
+                number: 3,
+                place: (challenge::ONLINE_FREE_SKATE, 326_571_255_016_410_850),
+                private: true,
+                tournament: false,
+                in_progress: false,
+                max_players: 8,
+                host: Some(1),
+                members: vec![1],
+            }],
+            bans: vec![
+                listed(BanKind::Chat, "198.51.100.2", "Spammer", NASTY),
+                listed(BanKind::Matchmaking, "198.51.100.3", "Lurker", ""),
+                listed(BanKind::Chat, "10.0.0.2", "O'Neil", ""),
+                ban(BanId::Hardware(EVADER.into()), "198.51.100.4", NASTY, ""),
+            ],
         };
         let server = std::thread::spawn(move || {
             let mut actions = Vec::new();
@@ -945,7 +871,8 @@ mod tests {
                     }
                     Request::Act(action, reply) => {
                         actions.push(action);
-                        let _ = reply.send("Done & dusted.".into());
+                        let undo = Some(Action::Lift(vec![BanId::Hardware(EVADER.into())]));
+                        let _ = reply.send(Outcome { text: "Done & dusted.".into(), undo });
                     }
                     Request::Stats(reply) => {
                         let game = crate::stats::PublicGame {
@@ -1004,7 +931,14 @@ mod tests {
                 let response = panel.respond(peer, &get(&target), now);
                 assert_eq!((response.status, response.location.as_deref(), response.cookie), (303, Some(PATH), None), "{target}");
             }
-            for target in [format!("/?key={KEY}"), format!("{PATH}/")] {
+            for target in [format!("{PATH}/chat?key={KEY}&session=1"), format!("{PATH}?a=b")] {
+                assert_eq!(panel.respond(peer, &get(&target), now).location.as_deref(), Some(PATH), "{target}");
+            }
+            for target in ["/chat", "/chat/new?after=0", "/logins", "/bans", "/stats", "/search?q=a", "/player?id=1"] {
+                let page = String::from_utf8(panel.respond(peer, &get(&format!("{PATH}{target}")), now).body).unwrap();
+                assert!(page.contains("type=\"password\"") && !page.contains("hello there") && !page.contains("O&#39;Neil"), "{target}");
+            }
+            for target in [format!("/?key={KEY}"), format!("{PATH}/"), format!("{PATH}/new"), format!("{PATH}chat")] {
                 assert_eq!(panel.respond(peer, &get(&target), now).status, 404, "{target}");
             }
             let posted = panel.respond(peer, &post(&format!("{PATH}?key={KEY}"), "action=ip-ban&player=10.0.0.2%7CGuest"), now);
@@ -1067,88 +1001,175 @@ mod tests {
         });
     }
 
+    const VIEWS: [&str; 12] = [
+        "",
+        "/chat",
+        "/chat?session=3",
+        "/logins",
+        "/logins?show=on&find=neil",
+        "/bans",
+        "/stats",
+        "/stats?months=0",
+        "/search?q=script",
+        "/search?in=chat&session=3",
+        "/player?id=1",
+        "/player?id=2",
+    ];
+
+    fn shown(panel: &Panel, target: &str) -> String {
+        let response = panel.respond(ip("192.0.2.1"), &signed_in(get(&format!("{PATH}{target}"))), Instant::now());
+        assert_eq!(response.status, 200, "{target}");
+        String::from_utf8(response.body).unwrap()
+    }
+
     #[test]
-    fn the_page_lists_players_and_bans_without_their_addresses_and_escapes_what_players_sent() {
+    fn no_page_runs_what_players_wrote_or_shows_an_address() {
+        let hidden = ["10.0.0.2", "198.51.100", EVADER, KEY, &crate::hardware::hex(&hardware("ONEIL")[0].digest), &crate::hardware::hex(&hardware("EVADER")[0].digest)].map(str::to_owned);
         served(|panel| {
-            let response = panel.respond(ip("192.0.2.1"), &signed_in(get(PATH)), Instant::now());
-            assert_eq!(response.status, 200);
-            let page = String::from_utf8(response.body.clone()).unwrap();
-            assert!(page.contains(&format!("value=\"{}|O&#39;Neil\"", panel.reference(ip("10.0.0.2")))), "{page}");
-            assert!(page.contains("&lt;script&gt;alert(1)&lt;/script&gt;") && !page.contains("<script"));
-            assert!(page.contains("<td>Skate 3</td><td>3 (host)</td>") && page.contains("1 min") && page.contains(">shadowbanned<"));
-            assert!(page.contains(&format!("value=\"chat|{}|Spammer\"", panel.reference(ip("198.51.100.2")))));
-            assert!(page.contains(&format!("value=\"matchmaking|{}|Lurker\"", panel.reference(ip("198.51.100.3")))) && page.contains(">Matchmaking shadowban<"));
-            assert_eq!(page.matches("value=\"matchmaking-shadowban\"").count(), 2, "for the players and for the bans' players");
-            assert!(page.contains(&format!("value=\"items|{}|Painter\"", panel.reference(ip("198.51.100.5")))) && page.contains(">Custom items shadowban<"));
-            assert_eq!(page.matches("value=\"item-shadowban\"").count(), 2);
-            assert!(page.contains(&format!("value=\"hwid|{}|Evader\"", panel.ban_reference(EVADER))) && page.contains(">HWID ban<"));
-            assert_eq!(page.matches("value=\"hwid-ban\"").count(), 2);
-            assert!(page.contains("<th>HWIDs</th>") && page.contains("<td>2</td>"), "how many hardware IDs the player's game sent");
-            assert!(
-                !page.contains("10.0.0.2") && !page.contains("198.51.100.2") && !page.contains("198.51.100.3") && !page.contains("198.51.100.4") && !page.contains("198.51.100.5"),
-                "no address shows, not even in the source"
-            );
-            assert!(!page.contains(EVADER), "nor a hardware ban's id");
-            assert!(page.contains(&format!("action=\"{PATH}\"")) && !page.contains(KEY));
-            let sent = String::from_utf8(response.bytes()).unwrap();
-            for header in ["Cache-Control: no-store", "Referrer-Policy: no-referrer", "Content-Security-Policy: default-src 'none'", "X-Frame-Options: DENY"] {
-                assert!(sent.contains(header), "{header}");
+            for target in VIEWS {
+                let page = shown(panel, target);
+                assert_eq!((page.matches("<script").count(), page.matches("<img").count()), (1, 0), "{target}: the panel's own script alone");
+                assert!(!page.contains("alert(1)</script>") && !page.contains("&amp;amp;amp;"), "{target}");
+                for hidden in &hidden {
+                    assert!(!page.contains(hidden.as_str()), "{target} shows {hidden}");
+                }
+            }
+            let lines = shown(panel, "/chat/new?after=0&session=&find=");
+            assert!(lines.starts_with("2\n<tr>") && lines.contains("hello there") && lines.contains("&lt;script&gt;") && !lines.contains("<script"), "{lines}");
+            // What was searched for comes back into the page, and into its links and forms.
+            let sought = format!("/search?q={}&in={}&from=%22%3E%3Cimg%3E&session=%22%3E%3Cimg%3E", "%22%3E%3Cimg%3E%0D%0AX%3A+1", "%22%3E%3Cimg%3E");
+            for target in [sought.as_str(), "/logins?find=%22%3E%3Cimg%3E&day=%3Cimg%3E&show=%22%3E%3Cimg", "/chat?find=%22%3E%3Cimg%3E", "/bans?kind=%22%3E%3Cimg%3E&find=%3Cimg%3E", "/player?id=%3Cimg%3E", "/stats?months=%3Cimg%3E"] {
+                assert!(!shown(panel, target).contains("<img"), "{target}");
             }
         });
     }
 
     #[test]
-    fn a_posted_form_does_what_it_ticked_and_goes_back_to_the_page() {
-        let actions = served(|panel| {
-            let (owner, now) = (ip("192.0.2.1"), Instant::now());
-            let (page, act) = (signed_in(get(PATH)), |form: &str| signed_in(post(PATH, form)));
-            let (player, ban, lurker) = (panel.reference(ip("10.0.0.2")), panel.reference(ip("198.51.100.2")), panel.reference(ip("198.51.100.3")));
-            let shown_after = |form: &str| {
-                assert_eq!(panel.respond(owner, &act(form), now).status, 303);
-                String::from_utf8(panel.respond(owner, &page, now).body).unwrap()
+    fn a_page_is_sent_with_the_one_script_it_may_run_and_nothing_is_kept_of_it() {
+        served(|panel| {
+            let sent = |target: &str| String::from_utf8(panel.respond(ip("192.0.2.1"), &signed_in(get(target)), Instant::now()).bytes()).unwrap();
+            let nonce = |sent: &str| sent.split_once("script-src 'nonce-").unwrap().1.split('\'').next().unwrap().to_owned();
+            let (one, other) = (sent(PATH), sent(PATH));
+            assert_ne!(nonce(&one), nonce(&other), "each page has a nonce of its own");
+            assert!(one.contains(&format!("<script nonce=\"{}\">", nonce(&one))));
+            for header in ["Cache-Control: no-store", "Referrer-Policy: no-referrer", "default-src 'none'; style-src 'unsafe-inline'; script-src 'nonce-", "X-Frame-Options: DENY"] {
+                assert!(one.contains(header), "{header}");
+            }
+            let form = String::from_utf8(panel.respond(ip("192.0.2.1"), &get(PATH), Instant::now()).bytes()).unwrap();
+            assert!(!form.contains("script"), "the form that asks for the key runs none");
+        });
+    }
+
+    #[test]
+    fn the_pages_show_who_is_on_where_and_what_was_kept() {
+        served(|panel| {
+            let has = |target: &str, texts: &[&str]| {
+                let page = shown(panel, target);
+                for text in texts {
+                    assert!(page.contains(text), "{target} lacks {text}: {page}");
+                }
             };
-            let early = shown_after(&format!("player={player}%7CO%27Neil&action=chat-shadowban"));
-            assert!(early.contains("The page was out of date"), "a reference the page has not listed yet is refused");
-            assert!(!String::from_utf8(panel.respond(owner, &page, now).body).unwrap().contains("out of date"), "the outcome shows once");
-            let unlisted = panel.reference(ip("10.0.0.3"));
-            let posted = panel.respond(owner, &act(&format!("player={player}%7CO%27Neil&player={unlisted}%7CBob&player=junk&action=chat-shadowban")), now);
-            assert_eq!((posted.status, posted.location.as_deref()), (303, Some(PATH)));
-            assert!(String::from_utf8(panel.respond(owner, &page, now).body).unwrap().contains("<p class=\"notice\">Done &amp; dusted.</p>"));
-            shown_after(&format!("action=ip-ban&player={player}%7CO%27Neil"));
-            shown_after(&format!("action=matchmaking-shadowban&player={player}%7CO%27Neil"));
-            // A ban's player takes another ban, once however many of its bans were ticked.
-            shown_after(&format!("action=matchmaking-shadowban&ban=chat%7C{ban}%7CSpammer&ban=ip%7C{ban}%7CSpammer"));
-            shown_after(&format!("action=ip-ban&player={player}%7CO%27Neil&ban=matchmaking%7C{lurker}%7CLurker"));
-            shown_after(&format!("action=lift&ban=chat%7C{ban}&ban=ip%7C{player}&ban=bogus"));
-            shown_after(&format!("action=lift&ban=matchmaking%7C{lurker}%7CLurker"));
-            let painter = panel.reference(ip("198.51.100.5"));
-            shown_after(&format!("action=item-shadowban&player={player}%7CO%27Neil"));
-            shown_after(&format!("action=lift&ban=items%7C{painter}%7CPainter"));
-            let evader = panel.ban_reference(EVADER);
-            shown_after(&format!("action=hwid-ban&player={player}%7CO%27Neil"));
-            // A hardware ban's row gives the address its machine's game last came from.
-            shown_after(&format!("action=ip-ban&ban=hwid%7C{evader}%7CEvader"));
-            shown_after(&format!("action=lift&ban=hwid%7C{evader}%7CEvader&ban=hwid%7C{player}%7CO%27Neil"));
-            assert!(shown_after("action=ip-ban").contains("Nothing was ticked."));
+            has("", &["Session 3: Freeskate, The Rez: Midtown", "<span>Private</span><span>1 of 8</span>", "O&#39;Neil</a> <span class=\"tag\">host</span>", "1 min", "Chat shadowban</span></td>", "name=\"player\" value=\"1\""]);
+            has("/chat", &["hello there", "(Not sent: listed word)", "data-next=\"2\"", "<optgroup label=\"Now\"><option value=\"3\">3: Freeskate, The Rez: Midtown"]);
+            has("/logins", &["Online now", ">Quit<", "2 sign-ins"]);
+            has("/logins?find=neil", &["1 sign-in<"]);
+            has("/bans", &["All kinds (4)", "Chat shadowban (2)", "Spammer", ">Lurker<", "value=\"lift\""]);
+            has("/search?q=hello", &["<h2>Chat <span class=\"dim\">1</span></h2>"]);
+            has("/search?q=nothing+like+it", &["Nothing found."]);
+            has("/player?id=1", &["<h1>O&#39;Neil</h1>", "in <a href=\"/moderationpanel/chat?session=3\">session 3</a>", "name=\"lift\"", "2 kept", "hello there"]);
+            has("/player?id=9", &["No such player is kept."]);
+            has("/stats", &["<b>1</b><span>Online now</span>", "<b>2</b><span>Ever</span>", "The Rez: Midtown", "hello", "Different players a day"]);
+            assert_eq!(shown(panel, "/chat/new?after=2&session=&find="), "2\n", "nothing new");
+            assert_eq!(shown(panel, "/chat/new?after=99999999999999999999&session=4&find="), "2\n");
+        });
+    }
+
+    #[test]
+    fn times_are_the_browser_s() {
+        assert_eq!((zone("a=1; skate2_zone=60"), zone("skate2_zone=-99999"), zone("skate2_zone=x"), zone("")), (60, -MAX_ZONE, 0, 0));
+        served(|panel| {
+            let browser = |cookies: &str| {
+                let request = signed_in(get(&format!("{PATH}/bans")));
+                let request = HttpRequest { cookies: format!("{}; {cookies}", request.cookies), ..request };
+                String::from_utf8(panel.respond(ip("192.0.2.1"), &request, Instant::now()).body).unwrap()
+            };
+            let clock = |page: &str| page.split_once("Today, ").unwrap().1[..5].to_owned();
+            let (utc, ahead) = (clock(&browser("")), clock(&browser("skate2_zone=30")));
+            let minutes = |clock: &str| clock[..2].parse::<u32>().unwrap() * 60 + clock[3..].parse::<u32>().unwrap();
+            assert!([30, 31].contains(&((minutes(&ahead) + 1440 - minutes(&utc)) % 1440)), "{utc} {ahead}");
+        });
+    }
+
+    #[test]
+    fn a_posted_form_does_what_it_ticked_and_goes_back_to_its_page() {
+        let oneil = || Target { name: "O'Neil".into(), address: Some(ip("10.0.0.2")), hardware: hardware("ONEIL") };
+        let evader = || Target { name: NASTY.into(), address: Some(ip("198.51.100.4")), hardware: hardware("EVADER") };
+        let lurker = || Target { name: "Lurker".into(), address: Some(ip("198.51.100.3")), hardware: Vec::new() };
+        let lurking = || BanId::Address(BanKind::Matchmaking, ip("198.51.100.3"));
+        let actions = served(|panel| {
+            let (owner, now, word) = (ip("192.0.2.1"), Instant::now(), panel.salted(FORM_WORD));
+            let act = |form: &str| panel.respond(owner, &signed_in(post(PATH, &format!("word={word}&{form}"))), now);
+            let shown_after = |form: &str| {
+                assert_eq!(act(form).status, 303);
+                shown(panel, "")
+            };
+            // A signed-in player, one who is gone, a machine and the players of bans, each once.
+            assert!(shown_after("player=1&player=1&player=2&pc=1&player=77&player=junk&action=ip&reason=+Because%0A+").contains("<span>Done &amp; dusted.</span>"));
+            assert!(!shown(panel, "").contains("dusted"), "the outcome shows once");
+            let (hwid, matchmaking) = (panel.reference(&BanId::Hardware(EVADER.into())), panel.reference(&lurking()));
+            shown_after(&format!("ban={hwid}&ban={matchmaking}&action=chat&reason={}", "x".repeat(500)));
+            shown_after(&format!("ban={hwid}&ban={matchmaking}&action=lift"));
+            shown_after(&format!("pc=1&lift={matchmaking}"));
+            // Undone by the button of the outcome alone, once.
+            let page = shown_after("player=1&action=hwid");
+            let number = page.split_once("name=\"undo\" value=\"").unwrap().1.split('"').next().unwrap().to_owned();
+            assert!(!shown_after(&format!("action=undo&undo={number}")).contains("name=\"undo\""), "an undo is not undone");
+            assert!(shown_after(&format!("action=undo&undo={number}")).contains("can no longer be undone"));
+            for (form, told) in [("action=ip", "Nothing was ticked."), ("action=lift", "Nothing was ticked."), ("player=77&action=ip", "out of date"), ("ban=10.0.0.2&action=lift", "out of date"), ("player=1&action=x", "Nothing was asked.")] {
+                assert!(shown_after(form).contains(told), "{form}");
+            }
+            // Back to the page the form was on, never to another site.
+            for (from, to) in [("/logins?find=a%20b", "/logins?find=a%20b"), ("", ""), ("evil", ""), ("/x\r\nSet-Cookie: a=b", "")] {
+                let encoded = format!("{PATH}{from}").bytes().map(|byte| format!("%{byte:02X}")).collect::<Vec<_>>().concat();
+                let posted = act(&format!("action=ip&back={encoded}"));
+                assert_eq!(posted.location, Some(format!("{PATH}{to}")), "{from}");
+            }
+            assert_eq!(act("action=ip&back=https%3A%2F%2Fexample.com%2Fmoderationpanel").location.as_deref(), Some(PATH));
+            assert_eq!(panel.respond(owner, &signed_in(post(&format!("{PATH}/bans"), "")), now).status, 405);
             assert_eq!(panel.respond(owner, &signed_in(request("DELETE", PATH, "")), now).status, 405);
         });
+        let ban = |kind, players, reason: &str| Action::Ban { kind, players, reason: reason.into() };
         assert_eq!(
             actions,
             [
-                Action::ChatShadowban(vec![(ip("10.0.0.2"), "O'Neil".into())]),
-                Action::IpBan(vec![(ip("10.0.0.2"), "O'Neil".into())]),
-                Action::MatchmakingShadowban(vec![(ip("10.0.0.2"), "O'Neil".into())]),
-                Action::MatchmakingShadowban(vec![(ip("198.51.100.2"), "Spammer".into())]),
-                Action::IpBan(vec![(ip("10.0.0.2"), "O'Neil".into()), (ip("198.51.100.3"), "Lurker".into())]),
-                Action::Lift { chat: vec![ip("198.51.100.2")], matchmaking: Vec::new(), items: Vec::new(), ip: vec![ip("10.0.0.2")], hardware: Vec::new() },
-                Action::Lift { chat: Vec::new(), matchmaking: vec![ip("198.51.100.3")], items: Vec::new(), ip: Vec::new(), hardware: Vec::new() },
-                Action::ItemShadowban(vec![(ip("10.0.0.2"), "O'Neil".into())]),
-                Action::Lift { chat: Vec::new(), matchmaking: Vec::new(), items: vec![ip("198.51.100.5")], ip: Vec::new(), hardware: Vec::new() },
-                Action::HwidBan(vec![(ip("10.0.0.2"), "O'Neil".into())]),
-                Action::IpBan(vec![(ip("198.51.100.4"), "Evader".into())]),
-                Action::Lift { chat: Vec::new(), matchmaking: Vec::new(), items: Vec::new(), ip: Vec::new(), hardware: vec![EVADER.into()] },
+                ban(BanKind::Ip, vec![oneil(), evader()], "Because"),
+                ban(BanKind::Chat, vec![evader(), lurker()], &"x".repeat(REASON_CHARACTERS)),
+                Action::Lift(vec![BanId::Hardware(EVADER.into()), lurking()]),
+                Action::Lift(vec![lurking()]),
+                ban(BanKind::Hardware, vec![oneil()], ""),
+                Action::Lift(vec![BanId::Hardware(EVADER.into())]),
             ]
         );
+    }
+
+    /// The cookie comes with a form another site had the browser send; the panel's word does not.
+    #[test]
+    fn a_form_without_the_panel_s_word_does_nothing() {
+        let actions = served(|panel| {
+            let (owner, now) = (ip("192.0.2.1"), Instant::now());
+            for form in ["player=1&action=ip", "word=&player=1&action=ip", "word=000000000000000000000000&player=1&action=ip", "action=out"] {
+                let posted = panel.respond(owner, &signed_in(post(PATH, form)), now);
+                assert_eq!((posted.status, posted.cookie), (303, None), "{form}");
+                assert!(shown(panel, "").contains("out of date"), "{form}");
+            }
+            let word = panel.salted(FORM_WORD);
+            assert!(shown(panel, "").contains(&word));
+            let out = panel.respond(owner, &signed_in(post(PATH, &format!("word={word}&action=out"))), now);
+            assert!(out.status == 303 && out.cookie.unwrap().contains("Max-Age=0"), "signed out");
+            let stranger = panel.respond(owner, &post(PATH, &format!("word={word}&player=1&action=ip")), now);
+            assert!(String::from_utf8(stranger.body).unwrap().contains("type=\"password\""), "nor the word without the cookie");
+        });
+        assert!(actions.is_empty(), "nothing was done");
     }
 
     #[test]

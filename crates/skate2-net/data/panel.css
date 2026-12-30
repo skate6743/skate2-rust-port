@@ -1,0 +1,213 @@
+:root{color-scheme:dark;--bg:#111418;--card:#1a1f25;--raised:#232a32;--line:#2b323a;--edge:#3c4651;--text:#e4e8ec;--dim:#93a0ad;--accent:#58a6ff;--red:#ff7b7b;--redbg:#3a2024;--rededge:#7a3a40;--green:#5fcf86}
+*{box-sizing:border-box}
+html{-webkit-text-size-adjust:100%}
+body{margin:0;background:var(--bg);color:var(--text);font:14px/1.45 "Segoe UI",Roboto,Helvetica,Arial,sans-serif;font-variant-numeric:tabular-nums}
+a{color:var(--accent);text-decoration:none}
+a:hover{text-decoration:underline}
+:focus-visible{outline:2px solid var(--accent);outline-offset:1px}
+h1{font-size:19px;font-weight:600;margin:0}
+h2{font-size:14px;font-weight:600;margin:24px 0 8px}
+p{margin:0}
+.dim{color:var(--dim)}
+.wrap{max-width:1180px;margin:0 auto;padding:0 16px}
+main.wrap{padding-top:4px;padding-bottom:24px}
+
+input,select,button{font:inherit;color:inherit;background:var(--card);border:1px solid var(--edge);border-radius:5px;padding:5px 10px;min-width:0}
+input::placeholder{color:var(--dim)}
+input:focus,select:focus{border-color:var(--accent);outline:1px solid var(--accent)}
+button{cursor:pointer;background:var(--raised);font-weight:600;font-size:13px}
+button:hover{border-color:var(--dim)}
+button.red{color:var(--red);border-color:var(--rededge)}
+button.red:hover{background:var(--redbg);border-color:var(--red)}
+button.text{border:0;padding:0;background:none;color:var(--accent);font-weight:400;font-size:inherit}
+button.text:hover{text-decoration:underline}
+input[type=checkbox]{margin:0;display:block;width:15px;height:15px;accent-color:var(--accent)}
+.tag{display:inline-block;padding:0 6px;border-radius:4px;background:var(--raised);color:var(--dim);font-size:12px;line-height:18px;white-space:nowrap}
+.tag.red{background:var(--redbg);color:var(--red)}
+.on{color:var(--green)}
+.no{color:var(--red)}
+
+/* Top bar */
+.top{background:var(--card);border-bottom:1px solid var(--line)}
+.top .wrap{display:flex;align-items:center;gap:22px;min-height:48px}
+.top nav{display:flex;gap:22px;align-self:stretch}
+.top nav a{display:flex;align-items:center;gap:6px;color:var(--dim);border-bottom:2px solid transparent;border-top:2px solid transparent}
+.top nav a:hover{color:var(--text);text-decoration:none}
+.top nav a[aria-current]{color:var(--text);border-bottom-color:var(--accent);font-weight:600}
+.top [role=search]{margin-left:auto;display:flex;gap:6px}
+.top input{width:280px;background:var(--bg)}
+button.out{color:var(--dim)}
+
+/* Filters above a list */
+.filters{display:flex;flex-wrap:wrap;align-items:center;gap:8px 16px;padding:14px 0 10px}
+.filters label{display:flex;align-items:center;gap:7px;color:var(--dim)}
+.filters input,.filters select{color:var(--text)}
+.filters .end{margin-left:auto}
+
+/* Tables: every group of rows is a panel, the columns line up through all of them */
+table{width:100%;border-collapse:separate;border-spacing:0}
+th,td{text-align:left;vertical-align:top;padding:5px 16px 5px 0}
+th{font-weight:400;font-size:12px;color:var(--dim);background:var(--bg);white-space:nowrap}
+.page th{position:sticky;top:0;z-index:2}
+td{overflow-wrap:anywhere;background:var(--card);border-bottom:1px solid var(--line)}
+td:first-child{border-left:1px solid var(--line)}
+td:last-child{border-right:1px solid var(--line)}
+tbody tr:first-child td{border-top:1px solid var(--line)}
+tbody tr:first-child td:first-child{border-top-left-radius:7px}
+tbody tr:first-child td:last-child{border-top-right-radius:7px}
+tbody tr:last-child td:first-child{border-bottom-left-radius:7px}
+tbody tr:last-child td:last-child{border-bottom-right-radius:7px}
+.notick td:first-child,.notick th:first-child{padding-left:12px}
+.tick{width:36px;padding:0}
+.tick label{display:block;padding:8px 10px 7px 11px;cursor:pointer}
+.nw,.name{white-space:nowrap}
+.name a{color:inherit;font-weight:600}
+.fill{width:100%}
+.also{display:none}
+tbody tr:not(.group):hover td,tr:has(.tick input:checked) td{background:#20262d}
+.group td{background:var(--raised);padding:6px 12px;position:sticky;top:27px;z-index:1}
+.group div{display:flex;flex-wrap:wrap;gap:0 16px;color:var(--dim)}
+.group b{color:var(--text);font-weight:600}
+.group .go{margin-left:auto}
+.gap td{border:0!important;background:none!important;height:14px;padding:0}
+.none{padding:34px 16px;margin-top:14px;text-align:center;color:var(--dim);background:var(--card);border:1px solid var(--line);border-radius:7px}
+.more{padding:10px 0}
+.lines .more{padding:8px 12px}
+
+/* What to do with the ticked rows; the outcome shows in its place */
+.act{position:sticky;bottom:12px;z-index:3;margin-top:12px;background:var(--raised);border:1px solid var(--edge);border-radius:7px;box-shadow:0 4px 16px #0008;padding:10px 12px;display:none;flex-wrap:wrap;align-items:center;gap:8px}
+form:has(.tick input:checked) .act.ticked{display:flex}
+form:not(:has(.tick input:checked)) .act.done{display:flex}
+.act button:not(.text){background:var(--card)}
+.act button.red:hover{background:var(--redbg)}
+.act .who{flex:1 0 100%}
+.act input,.do input{flex:1 1 200px;max-width:340px}
+
+/* Chat: the lines scroll, the rest stays */
+body.chat{height:100vh;height:100dvh;display:flex;flex-direction:column}
+body.chat #app{flex:1;min-height:0;display:flex;flex-direction:column}
+body.chat main{flex:1;min-height:0;width:100%;display:flex;flex-direction:column;padding-bottom:12px}
+body.chat main form.list{flex:1;min-height:0;display:flex;flex-direction:column}
+.lines{flex:1;min-height:0;overflow-y:auto;overscroll-behavior:contain;background:var(--card);border:1px solid var(--line);border-radius:7px}
+.lines .none{border:0;margin:0}
+.lines td,.lines tr:first-child td{border:0;padding-top:3px;padding-bottom:3px}
+.lines td.tick{padding:0}
+.lines .tick label{padding:6px 10px 5px 11px}
+.lines th{position:sticky;top:0;z-index:1;background:var(--card);border-bottom:1px solid var(--line)}
+.about{padding:0 0 10px;color:var(--dim);max-height:6em;overflow-y:auto}
+.about b{color:var(--text)}
+.newest{padding:8px 0 0}
+
+/* A player's page */
+.person{padding-top:18px}
+.person .head{display:flex;flex-wrap:wrap;align-items:baseline;gap:2px 14px}
+dl{display:grid;grid-template-columns:max-content 1fr;gap:4px 20px;margin:12px 0 0;padding:11px 12px;background:var(--card);border:1px solid var(--line);border-radius:7px}
+dt{color:var(--dim)}
+dd{margin:0;overflow-wrap:anywhere}
+.do{display:flex;flex-wrap:wrap;gap:8px;margin-top:10px}
+
+/* Stats: one colour for every bar, the numbers in words beside them */
+.box{background:var(--card);border:1px solid var(--line);border-radius:7px;overflow:clip}
+.box>h2{display:flex;flex-wrap:wrap;gap:0 14px;margin:0;padding:6px 12px;background:var(--raised);border-bottom:1px solid var(--line)}
+.box>h2 span{font-weight:400;color:var(--dim)}
+.box>h2 .end{margin-left:auto}
+.counts{display:grid;grid-template-columns:repeat(6,1fr);margin-top:14px}
+.counts div{padding:10px 12px;border-left:1px solid var(--line)}
+.counts div:first-child{border-left:0}
+.counts b{display:block;font-size:22px;font-weight:600;line-height:1.25}
+.counts span{color:var(--dim)}
+.boxes{display:grid;grid-template-columns:1fr 1fr;gap:14px;align-items:start}
+.boxes .all{grid-column:1/3}
+.boxes>div:not(.box){display:grid;gap:14px}
+.cols{display:flex;align-items:flex-end;height:130px;margin:12px 12px 0;border-bottom:1px solid var(--edge)}
+.cols i{flex:1;height:100%;padding:0 1px;display:flex;align-items:flex-end}
+.cols i::before{content:"";width:100%;max-width:26px;margin:0 auto;height:var(--h);min-height:1px;background:var(--accent);border-radius:4px 4px 0 0}
+.cols i:hover{background:#ffffff0d}
+.cols i:hover::before{background:#8cc2ff}
+.ticks{display:flex;margin:4px 12px 9px;color:var(--dim);font-size:12px}
+.ticks span{flex:1;min-width:0;display:flex;justify-content:center;white-space:nowrap}
+.ticks span:first-child{justify-content:flex-start}
+.ticks span:last-child{justify-content:flex-end}
+.bars{list-style:none;margin:0;padding:8px 12px 10px}
+.bars li{display:grid;grid-template-columns:150px 1fr 110px;align-items:center;gap:0 12px;padding:3px 0}
+.bars i{height:10px;width:var(--w);min-width:2px;background:var(--accent);border-radius:0 4px 4px 0}
+.bars .num{text-align:right;white-space:nowrap}
+.fun{border:0;margin:0;background:none}
+
+.signin{margin:90px auto 0;max-width:340px;padding:18px;background:var(--card);border:1px solid var(--line);border-radius:7px}
+.signin form{display:flex;gap:8px;margin-top:12px}
+.signin p{margin-top:8px}
+.signin input{flex:1;background:var(--bg)}
+
+
+@media (max-width:700px){
+  body{font-size:15px}
+  .wrap{padding:0 10px}
+  input,select{font-size:16px;padding:7px 9px}
+  button{font-size:14px;padding:9px 12px}
+  input[type=checkbox]{width:20px;height:20px}
+  .top .wrap{flex-wrap:wrap;gap:0 18px;padding-bottom:9px}
+  .top b{display:none}
+  .top nav{gap:18px;height:44px}
+  .top form{margin-left:auto}
+  .top [role=search]{order:1;width:100%;margin:0}
+  .top input{flex:1;width:auto}
+  .filters{gap:8px;padding:10px 0}
+  .filters label{flex:1 1 45%;font-size:13px}
+  .filters label.wide{flex-basis:100%}
+  .filters select,.filters input{flex:1;width:100%}
+  .filters .end{margin:0}
+  /* A row becomes two or three lines: tick, name and time on the first, the rest under it */
+  table{display:block}
+  thead{display:none}
+  tbody{display:block;background:var(--card);border:1px solid var(--line);border-radius:7px;overflow:clip}
+  tbody tr{display:grid;grid-auto-flow:row dense;grid-template-columns:42px auto minmax(0,1fr) auto;gap:0 7px;border-bottom:1px solid var(--line);padding:7px 0}
+  tbody tr:last-child{border-bottom:0}
+  tbody tr td,tbody tr:first-child td{display:block;border:0!important;padding:0;width:auto;min-width:0;background:none}
+  tbody td:empty{display:none}
+  tbody tr:not(.group):hover td{background:none}
+  tr:has(.tick input:checked),tbody tr:has(.tick input:checked):hover td{background:#20262d}
+  td.tick{grid-row:1/4}
+  .tick label,.lines .tick label{padding:2px 11px 14px}
+  .name{grid-column:2/4;font-size:16px;white-space:normal}
+  .r{grid-column:4;text-align:right;padding-right:10px!important}
+  .l2,.l3{font-size:13px;color:var(--dim)}
+  .l2:not(.r){grid-column:2}
+  .l2.g{grid-column:3}
+  .l3{grid-column:2/5;white-space:normal;padding-right:10px!important}
+  .l3 .tag{margin-top:3px}
+  .also{display:inline}
+  .notick tr{grid-template-columns:minmax(0,1fr) auto}
+  .notick td:not(.r){grid-column:1;padding-left:10px!important}
+  .notick .l3{grid-column:1/3}
+  tbody tr.group{display:block;padding:0;position:sticky;top:0;z-index:1}
+  tbody tr.group td{background:var(--raised);padding:7px 10px}
+  .group div{gap:0 12px}
+  .group .what{flex-basis:100%}
+  .gap{border:0;background:none;height:12px}
+  .gap tr{display:none}
+  .talk tr{padding:4px 0}
+  .talk td.tick{grid-row:1/3}
+  .talk .name{grid-column:2;font-size:14px}
+  .talk .nw{font-size:13px;color:var(--dim)}
+  .talk .t{grid-column:4;text-align:right;padding-right:10px!important}
+  .talk .s{grid-column:3}
+  .talk .said{grid-column:2/5;padding-right:10px!important}
+  .lines tbody{border:0;border-radius:0}
+  .lines tr{border:0}
+  .act{bottom:8px}
+  .act .who{overflow-wrap:anywhere}
+  .act input,.do input{flex-basis:100%;max-width:none}
+  .act.ticked button:not(.text),.do button{flex:1 1 46%;padding:9px 0;font-size:12.5px}
+  dl{gap:4px 14px;padding:10px}
+  .top nav{gap:12px}
+  .counts{grid-template-columns:repeat(3,1fr)}
+  .counts div:nth-child(4){border-left:0}
+  .counts div:nth-child(n+4){border-top:1px solid var(--line)}
+  .boxes{display:flex;flex-direction:column;align-items:stretch;gap:12px}
+  .boxes>div:not(.box){gap:12px}
+  .cols,.ticks{margin-left:8px;margin-right:8px}
+  .bars li{grid-template-columns:minmax(0,1fr) auto;padding:4px 0}
+  .bars i{grid-column:1/3;grid-row:2;height:8px;margin:2px 0 3px}
+  .fun{grid-template-columns:auto minmax(0,1fr)}
+}

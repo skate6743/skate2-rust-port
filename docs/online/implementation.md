@@ -67,7 +67,7 @@ the netcode and the Lobby Browser are the port's own.
 | Session: freeskate activities, challenge proposals, spectating | `crates/skate2-core/src/session/online/{activity,challenge_proposal,spectate}.rs`, `crates/skate2-core/src/online/activities.rs` |
 | Session: free skates over a whole map | `crates/skate2-core/src/session/online/whole_maps.rs` |
 | Server statistics | `crates/skate2-net/src/stats.rs`, `crates/skate2-net/data/challenge_names.json` |
-| Moderation: ban lists, panel, hardware IDs | `crates/skate2-net/src/{moderation,panel,hardware}.rs` |
+| Moderation: ban lists, panel, server logs, hardware IDs | `crates/skate2-net/src/{moderation,panel,panel/pages,records,hardware}.rs`, `crates/skate2-net/data/panel.{css,js}` |
 | Front-end controllers | `crates/skate2-core/src/ui/{skate_reel,online_match,lobby_browser,online_hub}.rs` |
 | Movies | `apps/skate2-pc/src/marker_ui/{online_eventlog,online_match,lobby_browser,online_hub,online_results,spectator,activity_overlay,activity_signup}_movie.rs`, `results_list.rs` (`OnlineList`) |
 
@@ -158,7 +158,9 @@ game's state:
   as a banned machine's is, and the console says why. The server cannot tell a digest a changed
   game made up from a machine's own.
 - **Bans** (PC port addition, `crates/skate2-net/src/moderation.rs`): four lists of IP addresses,
-  each a JSON object of `"address": "name"` pairs (the nickname the address was banned under).
+  each a JSON object of `"address": {"name": ..., "at": ..., "reason": ...}` pairs: the nickname
+  the address was banned under, when (Unix seconds) and why, the last two left out when unknown.
+  `"address": "name"`, as older servers wrote it and a hand may, reads as well.
   `chat-shadowbans.json`: a member's chat line from one of its addresses comes back to that member
   as any line does and reaches no one else. `matchmaking-shadowbans.json`: matchmaking and the
   Lobby Browser offer a player from one of its addresses no game (a quick match finds none, a Join
@@ -180,8 +182,9 @@ game's state:
   lifts its bans. A ban holds an address, not a nickname, so it covers every player behind that
   address (a household's router, a mobile network's shared address).
   `hwid-bans.json` (hardware bans): a JSON object of bans, each under an id of its own (16
-  hexadecimal digits from the system's random source), `{"name": ..., "address": ..., "hardware":
-  [<64 hexadecimal digits>, ...]}`, the address being the one its machine's game last came from.
+  hexadecimal digits from the system's random source), `{"name": ..., "at": ..., "reason": ...,
+  "address": ..., "hardware": [<64 hexadecimal digits>, ...]}`, the address being the one its
+  machine's game last came from (left out when the server no longer knew it).
   A sign-in carrying any one of a ban's hardware IDs, under any nickname and from any address,
   is forgotten without a word, and the IDs it carried that the ban lacked join it (at most 64 a
   ban), so a ban outlives a new system install or one changed part. The handshake has been
@@ -193,40 +196,61 @@ game's state:
   changes, as the lists above are. Hardware IDs are read by the game itself, so a
   changed game that makes new ones up is held only by an IP ban, and a disk moved to another
   machine takes its ban there.
-- **Moderation panel** (PC port addition, `crates/skate2-net/src/panel.rs`): with
-  `"moderation_panel_port": <port>` in `server-config.json` and a key in `moderation-key.txt`
-  (16 to 256 letters, digits, `-`, `_`, `.` or `~`, on one line), the server serves
-  `http://<server>:<port>/moderationpanel` at its own address. The page lists the
-  signed-in players (name, client (Skate 3 for a Skate 3 Community Edition game, whose connect
-  asks for the custom items extension, else Skate 2), game, time online, version, how many
-  hardware IDs its game sent, chat, matchmaking and custom items shadowbans), each with a box to
-  tick, with Chat Shadowban, Matchmaking Shadowban, Custom Items Shadowban, IP Ban and HWID Ban
-  beside them, and under them the bans in force, a row each, with Lift Ban and the same five bans, which then ban the ticked bans' players (a hardware ban's
-  player at the address its machine's game last came from; a player ticked twice under one name
-  is banned once); an action adds to or removes from the lists above and shows its outcome once.
-  HWID Ban bans the machine of each player shown under that name at that address: the hardware
-  IDs of its connection, and of its sign-ins the server remembers (the last 1024, for a day, since
-  it started), so a player who has gone can still be banned; a player on two machines has both
-  banned. The page shows no IP address and no hardware ID, not even in its source: a box sends
-  a reference drawn from the address (or the hardware ban's id) with a secret the panel makes at
-  each start, which the panel maps back for an hour after the page last listed it (a form from
-  an older page is asked to be refreshed). The ban lists' files and the server's console still
-  name the addresses.
+- **Moderation panel** (PC port addition, `crates/skate2-net/src/panel.rs`, its pages in
+  `panel/pages.rs`): with `"moderation_panel_port": <port>` in `server-config.json` and a key in
+  `moderation-key.txt` (16 to 256 letters, digits, `-`, `_`, `.` or `~`, on one line), the server
+  serves `http://<server>:<port>/moderationpanel` at its own address. Its pages:
+  - **Online**: the signed-in players, grouped by the session (the server's game) they are in, with
+    its mode, place, members, age and whether it is private, then those in none. Each shows the time
+    online, the client (Skate 3 for a Skate 3 Community Edition game, whose connect asks for the
+    custom items extension, else Skate 2), its version and the bans in force.
+  - **Chat** (`/chat`): today's lines as they come, or a kept day's, of every session or one, private
+    ones too, with a word to find. A shadowbanned player's line is marked, as is one nobody else was
+    there to read.
+  - **Logins** (`/logins`): every sign-in kept, by day, with how it ended (left, lost its connection,
+    kicked, banned, refused) and the other names used on that PC.
+  - **Bans** (`/bans`): the bans in force with their date and reason, to lift.
+  - **Stats** (`/stats`): the different PCs online now, in the last 1, 3, 6 and 12 months and ever,
+    then for a chosen time the most played places and modes, the longest playtimes, the busiest
+    hours and other totals.
+  - **Search** (`/search`) looks through players, chat, logins and bans; **a player's page**
+    (`/player`) has the PC's other names, bans, sessions and who was in them, chat and sign-ins.
+
+  A box beside each player, sign-in or line ticks its player, whether still online or gone. Ticked
+  players get a chat, matchmaking or custom items shadowban, an IP ban or a HWID ban, with a reason
+  to keep with it. A ban of a player who has gone uses the address and hardware IDs the server
+  logged, so it reaches back as far as the logs do; a HWID ban also covers the PCs that share a
+  hardware ID with it. What an action did shows once, with an Undo for the last one.
+  No page shows an IP address or a hardware ID, not even in its source: players go by the numbers
+  the logs give their PCs and sign-ins, bans by a reference drawn from the address (or the hardware
+  ban's id) with a secret the panel makes at each start. The logs, the ban lists' files and the
+  server's console do name the addresses.
   A browser not signed in gets a form that asks for the key, which shows as dots as it is typed;
   the right key leaves a cookie and opens the page, and the browser is not asked again until the
-  key changes (or for 400 days, the longest a browser keeps a cookie). The key stands in no
-  address and on no page, so someone watching the screen never sees it: the cookie holds a hash
-  drawn from the key, not the key, and a key put in the address opens nothing and is taken out of
-  the address bar. An address that sends 10 wrong keys or cookies within 15 minutes is turned
-  away for the rest of those 15 minutes, whatever key it sends. Keys are compared by their
+  key changes, Sign out is pressed, or 400 days pass, the longest a browser keeps a cookie. The key
+  stands in no address and on no page, so someone watching the screen never sees it: the cookie
+  holds a hash drawn from the key, not the key, and a key put in the address opens nothing and is
+  taken out of the address bar. An address that sends 10 wrong keys or cookies within 15 minutes is
+  turned away for the rest of those 15 minutes, whatever key it sends. Keys are compared by their
   SHA-256 hashes, in time that does not depend on where two keys differ, and are never logged.
   The cookie is read by no script and sent by no other site's form (`HttpOnly`, `SameSite=Lax`,
-  the panel's path only). The page runs no script, loads nothing else, and
-  is never cached or framed or followed by a referrer. Requests are served on threads of their
-  own (8 at once, each with 10 seconds to arrive, 8 KiB of headers and a 16 KiB form at most),
-  which ask the server's loop for what they show and do. The panel speaks plain HTTP, so the key
-  and the cookie cross the network unencrypted. Without the setting or a valid key the panel is off, and the
-  server's console says why.
+  the panel's path only), and every action also needs a word only the panel's own pages carry.
+  The pages run one script of the panel's own (`data/panel.js`: live chat, the ticked players'
+  names, times in the browser's own time zone), let in by a word new to each page, so nothing in a
+  name or a chat line can run; they work without it, but for live chat. They load nothing else, and
+  are never cached or framed or followed by a referrer. Requests are served on threads of their own
+  (8 at once, each with 10 seconds to arrive, 8 KiB of headers and a 64 KiB form at most), which
+  ask the server's loop for who is on and for what to do, and read the logs without it. The panel
+  speaks plain HTTP, so the key and the cookie cross the network unencrypted. Without the setting
+  or a valid key the panel is off, and the server's console says why.
+- **Server logs** (PC port addition, `crates/skate2-net/src/records.rs`): while the panel is on, the
+  server keeps what it shows in the folder `server-logs`. Its loop only passes on what happened; a
+  thread of its own writes it. `<day>.jsonl` holds a UTC day's sign-ins (with address and hardware
+  IDs' PC number) and sessions, kept 90 days; `<day>-chat.jsonl` its chat lines, kept 30 days; each
+  a JSON object a line, at most 8 MiB a day, the oldest days deleted once their kind passes 32 MiB.
+  `players.jsonl` holds the PCs seen (at most 50,000), by hardware ID, with the names used on each,
+  and `days.jsonl` each finished day's totals, for the Stats page; those two are kept for good. To
+  forget everything, stop the server and delete the folder.
 - **Statistics** (PC port addition, `crates/skate2-net/src/stats.rs`): with the panel's port set,
   `GET /serverstats` on it answers anyone, with no key, a JSON object: `players_online`, how many
   connections are signed in (a count, no names), and `public_games`, every public game oldest
@@ -236,8 +260,8 @@ game's state:
   runs or shows its results) and `players`, its members' nicknames in join order. It names no
   address, no private game and no game with a matchmaking-shadowbanned member, and is made at
   most once a second.
-- **The server's files**: `server-config.json`, `moderation-key.txt` and the four ban lists sit
-  together in the folder of `server-config.json` (beside the server's executable or, when only it
+- **The server's files**: `server-config.json`, `moderation-key.txt`, the ban lists and the folder
+  `server-logs` sit together in the folder of `server-config.json` (beside the server's executable or, when only it
   holds one, the working directory). Like `badwords.txt`, git ignores them, no release zip
   carries them and an update never replaces them.
 - **Members**: the server keeps each game's host peer (the one with the host menus; PC port

@@ -7,6 +7,7 @@ use super::{Game, GamePhase, Member, ServerCore};
 use crate::ce_items;
 use crate::hardware::HardwareId;
 use crate::protocol::{GameAttributes, MAX_MEMBERS, MAX_PLAYERS, PlayerStats, ServerMessage, challenge, option, reset};
+use crate::records::Event;
 use crate::stats;
 use crate::tournament::{
     Bracket, Command, EVERY_GROUP, GROUPS, MAX_ENTRANTS, NONE, Person, Phase, Role, Setting, Stage, State, plays, refusal, seats_for, seeded,
@@ -458,6 +459,7 @@ impl ServerCore {
         let members: Vec<u64> = game.members.iter().map(|member| member.user_id).collect();
         let attributes = game.attributes.clone();
         (self.log)(&format!("game {game_id} is a tournament's lobby"));
+        self.record(Event::Tournament { game: game_id });
         for option in told {
             self.broadcast(game_id, &ServerMessage::ChallengeOption { option, value: 0 }, None);
         }

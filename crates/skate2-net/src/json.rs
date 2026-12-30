@@ -30,6 +30,27 @@ pub(crate) fn object(text: &str) -> Option<Vec<(String, Value)>> {
     reader.peek().is_none().then_some(fields)
 }
 
+/// The value of an object's field.
+pub(crate) fn field<'a>(fields: &'a [(String, Value)], name: &str) -> Option<&'a Value> {
+    fields.iter().find(|(field, _)| field == name).map(|(_, value)| value)
+}
+
+/// A string field's text, empty without one.
+pub(crate) fn text<'a>(fields: &'a [(String, Value)], name: &str) -> &'a str {
+    match field(fields, name) {
+        Some(Value::Text(text)) => text,
+        _ => "",
+    }
+}
+
+/// A field's whole number.
+pub(crate) fn number(fields: &[(String, Value)], name: &str) -> Option<u64> {
+    match field(fields, name) {
+        Some(Value::Number(text)) => text.parse().ok(),
+        _ => None,
+    }
+}
+
 /// `text` as a JSON string.
 pub(crate) fn quote(text: &str) -> String {
     let mut quoted = String::with_capacity(text.len() + 2);

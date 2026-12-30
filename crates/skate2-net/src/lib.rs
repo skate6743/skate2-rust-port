@@ -14,6 +14,7 @@ pub mod moderation;
 pub mod panel;
 pub mod protocol;
 pub mod range;
+pub mod records;
 pub mod server;
 pub mod stats;
 pub mod tournament;

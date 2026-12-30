@@ -2,13 +2,13 @@
 //! speak the transport themselves: a Skate 3 Community Edition client (which asks for the
 //! extension at connect) and a plain one (a Skate 2 game).
 
-use super::{machine, play};
+use super::{banning, machine, play};
 use crate::ce_items::tests::{Item, Texture};
 use crate::ce_items::{self, CHUNK, FEATURE_ITEMS, Grant, Hash, ItemClientMessage, ItemRef, ItemServerMessage, MAX_PENDING_REQUESTS};
 use crate::codec::Writer;
 use crate::crypto::{Build, Handshake, KEY_BYTES, PROOF_BYTES, Session};
-use crate::moderation::BanList;
-use crate::panel::{Action, Request};
+use crate::moderation::{BanKind, BanList};
+use crate::panel::{Action, BanId, Request};
 use crate::protocol::{ClientMessage, PlayNowMode, ServerMessage, leave};
 use crate::server::{self, ServerCore};
 use crate::transport::{self, Endpoint, kind};
@@ -359,11 +359,12 @@ fn a_custom_items_shadowban_takes_the_players_items_from_the_others_until_it_is_
     let user_id = world.peers[troll].user_id.unwrap();
     let (first, second) = (item_bytes(1), item_bytes(2));
     let manifest = |bytes: &[u8]| vec![reference(0xCE5C_0001, bytes)];
+    let ban = || banning(BanKind::Items, address, "Troll");
     let ask = |world: &mut World, action: Action| {
         let (reply, answer) = std::sync::mpsc::channel();
         world.server.moderate(Request::Act(action, reply), world.now);
         world.run(100);
-        answer.recv().expect("an outcome")
+        answer.recv().expect("an outcome").text
     };
     let recipes = |world: &mut World, peer: usize| -> Vec<Vec<u8>> {
         let others = std::mem::take(&mut world.peers[peer].others);
@@ -376,7 +377,7 @@ fn a_custom_items_shadowban_takes_the_players_items_from_the_others_until_it_is_
     assert_eq!(recipes(&mut world, other), [vec![7; 20]]);
     recipes(&mut world, plain);
 
-    assert_eq!(ask(&mut world, Action::ItemShadowban(vec![(address, "Troll".into())])), "Troll is custom-items-shadowbanned.");
+    assert_eq!(ask(&mut world, ban()), "Troll is custom-items-shadowbanned.");
     assert_eq!(world.items(other), vec![ItemServerMessage::Manifest { user_id, items: Vec::new() }]);
     assert_eq!(recipes(&mut world, other), [vec![7; 20]], "the skater again, for games to build without the items");
     assert_eq!((world.peers[plain].item_tagged, recipes(&mut world, plain).len()), (0, 0), "a Skate 2 game never showed any");
@@ -395,10 +396,10 @@ fn a_custom_items_shadowban_takes_the_players_items_from_the_others_until_it_is_
     world.run(200);
     assert_eq!(world.items(late), vec![ItemServerMessage::Manifest { user_id, items: Vec::new() }]);
     assert!(world.items(troll).is_empty() && recipes(&mut world, troll).is_empty(), "nothing tells the player");
-    assert_eq!(ask(&mut world, Action::ItemShadowban(vec![(address, "Troll".into())])), "Troll was custom-items-shadowbanned already.");
+    assert_eq!(ask(&mut world, ban()), "Troll was custom-items-shadowbanned already.");
     assert!(world.items(other).is_empty(), "nothing changed, nothing sent");
 
-    let lift = Action::Lift { chat: Vec::new(), matchmaking: Vec::new(), items: vec![address], ip: Vec::new(), hardware: Vec::new() };
+    let lift = Action::Lift(vec![BanId::Address(BanKind::Items, address)]);
     assert_eq!(ask(&mut world, lift), "The custom items shadowban on Troll is lifted.");
     for peer in [other, late] {
         assert_eq!(world.items(peer), vec![ItemServerMessage::Manifest { user_id, items: manifest(&second) }]);

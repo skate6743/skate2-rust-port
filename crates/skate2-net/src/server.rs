@@ -12,13 +12,14 @@ use crate::ce_items::{self, ItemRef};
 use crate::crypto::{Build, Handshake, KEY_BYTES, PROOF_BYTES, Session};
 use crate::frames::{AckState, FrameReceiver, encode_for};
 use crate::hardware::{self, HardwareId};
-use crate::moderation::{self, BanList, HardwareBanned, HardwareBans, PanelKey};
+use crate::moderation::{self, Ban, BanKind, BanList, HardwareBanned, HardwareBans, PanelKey};
 use crate::panel;
 use crate::protocol::{
     ClientMessage, FactsNotes, GameAttributes, GameResult, IDLE_INACTIVITY, INACTIVITY, LobbyInfo, MAX_LOBBIES, MAX_PLAYERS, Phase, PlayNow, PlayNowMode, PlayerInfo,
     PlayerStats,
     ServerMessage, challenge, challenge_proposal, leave, lobby_code, option, play_now, proposal, refuse, request, reset, timer, valid_chat, valid_nickname,
 };
+use crate::records::{self, Event, Fate, Records};
 use crate::stats;
 use crate::transport::{self, Endpoint, PROTOCOL_VERSION, kind, read_header};
 use crate::words::WordList;
@@ -26,7 +27,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::io::Write as _;
 use std::net::{IpAddr, SocketAddr, UdpSocket};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::mpsc::{Receiver, Sender};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub use items::DEFAULT_ITEM_CACHE_MB;
@@ -114,10 +116,6 @@ const JOIN_CODE_RATE: Rate = Rate { per_second: 0.2, burst: 5.0 };
 /// The addresses whose lobby code tries the server keeps count of; past this many it starts the
 /// count again.
 const JOIN_CODE_ADDRESSES: usize = 4096;
-/// The sign-ins the server remembers for the moderation panel's HWID Ban (PC port addition): at
-/// most this many, none older than [`RECENT_TIME`].
-const RECENT_SIGN_INS: usize = 1024;
-const RECENT_TIME: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// Ids, seeds and sessions: the system's random source, so no player can work out another's id
 /// or a coming seed from its own; a xorshift generator stands in without one.
@@ -206,16 +204,6 @@ struct User {
     content: Option<BTreeSet<u64>>,
     /// The hardware IDs its game signed in with (PC port addition, `crate::hardware`).
     hardware: Vec<HardwareId>,
-}
-
-/// A sign-in the server remembers (PC port addition), so that a player who has gone can still be
-/// HWID-banned from the moderation panel.
-#[derive(Debug)]
-struct SignIn {
-    name: String,
-    address: IpAddr,
-    hardware: Vec<HardwareId>,
-    at: Instant,
 }
 
 #[derive(Debug)]
@@ -392,6 +380,8 @@ struct Game {
     restarted: bool,
     /// The tournament the game's host runs (PC port addition).
     tournament: Option<tournament::Tournament>,
+    /// Its challenge and privacy as [`crate::records`] last heard them.
+    recorded: Option<(u8, u64, bool)>,
 }
 
 impl Game {
@@ -583,8 +573,8 @@ pub struct ServerCore {
     /// The hardware-banned machines (`hwid-bans.json`): no game signs in from one, and one signed
     /// in when its machine is banned is closed; neither is answered, as a banned address is not.
     hardware_bans: HardwareBans,
-    /// The latest sign-ins, oldest first ([`RECENT_SIGN_INS`], [`RECENT_TIME`]).
-    recent: VecDeque<SignIn>,
+    /// Where what happens goes for the moderation panel's logs ([`crate::records`]).
+    records: Option<Sender<Event>>,
     /// When the ban lists' files were last looked at for changes.
     bans_checked: Option<Instant>,
     /// The lobby code tries each address may still make ([`JOIN_CODE_RATE`]).
@@ -613,7 +603,7 @@ impl ServerCore {
             item_shadowbans: BanList::default(),
             ip_bans: BanList::default(),
             hardware_bans: HardwareBans::default(),
-            recent: VecDeque::new(),
+            records: None,
             bans_checked: None,
             code_tries: HashMap::new(),
             items: items::ItemStore::new(DEFAULT_ITEM_CACHE_MB),
@@ -644,6 +634,28 @@ impl ServerCore {
     pub fn set_hardware_bans(&mut self, hardware_bans: HardwareBans) {
         self.hardware_bans = hardware_bans;
         self.bans_checked = None;
+    }
+
+    /// Sends what happens from now on to `records`, whose last session was numbered `last`: the
+    /// games go on from it (PC port addition).
+    pub fn set_records(&mut self, records: Sender<Event>, last: u32) {
+        self.records = Some(records);
+        self.next_game = last.wrapping_add(1);
+    }
+
+    fn record(&self, event: Event) {
+        if let Some(records) = &self.records {
+            let _ = records.send(event);
+        }
+    }
+
+    /// Records the game's challenge and privacy if they changed since they last were.
+    fn record_place(&mut self, game_id: u32) {
+        let Some(game) = self.games.get_mut(&game_id) else { return };
+        let GameAttributes { challenge_type, challenge_key, private, .. } = game.attributes;
+        if game.recorded.replace((challenge_type, challenge_key, private)) != Some((challenge_type, challenge_key, private)) {
+            self.record(Event::Place { game: game_id, challenge_type, challenge_key, private });
+        }
     }
 
     /// Connections signed in.
@@ -980,7 +992,7 @@ impl ServerCore {
             }
             return;
         }
-        if self.refuse_banned_machine(id, nickname, hardware, now) {
+        if self.refuse_banned_machine(id, nickname, version, hardware, now) {
             return;
         }
         let user_id = loop {
@@ -991,9 +1003,7 @@ impl ServerCore {
         };
         let name = nickname.to_owned();
         (self.log)(&format!("connection {id} signed in as {name} ({user_id:016x}, {} hardware IDs)", hardware.len()));
-        if let Some(address) = self.address(id) {
-            self.remember(SignIn { name: name.clone(), address, hardware: hardware.to_vec(), at: now });
-        }
+        self.record_sign_in(id, user_id, nickname, version, hardware, false);
         if let Some(connection) = self.connections.get_mut(&id) {
             connection.user = Some(User { id: user_id, name, version: version.to_owned(), game: None, content: None, hardware: hardware.to_vec() });
         }
@@ -1004,7 +1014,7 @@ impl ServerCore {
     /// connection is forgotten, so its game hears nothing after the handshake and fails to sign in
     /// as against a server that is down. The hardware IDs it brought join the ban. Whether it was
     /// refused.
-    fn refuse_banned_machine(&mut self, id: u32, nickname: &str, hardware: &[HardwareId], now: Instant) -> bool {
+    fn refuse_banned_machine(&mut self, id: u32, nickname: &str, version: &str, hardware: &[HardwareId], now: Instant) -> bool {
         let Some((ban, matched)) = self.hardware_bans.matching(hardware).map(|(ban, matched)| (ban.to_owned(), matched)) else { return false };
         let Some(address) = self.address(id) else { return false };
         let learned = match self.hardware_bans.absorb(&ban, address, hardware) {
@@ -1014,21 +1024,21 @@ impl ServerCore {
                 format!("; {added} more of its hardware IDs join the ban until the server stops ({} could not be written: {error})", moderation::HARDWARE_BANS_FILE)
             }
         };
-        let banned_as = self.hardware_bans.iter().find(|(held, _)| *held == ban).map(|(_, held)| held.name.clone()).unwrap_or_default();
+        let banned_as = self.hardware_bans.iter().find(|(held, _)| *held == ban).map(|(_, held)| held.ban.name.clone()).unwrap_or_default();
         (self.log)(&format!(
             "connection {id} from {address} signed in as {nickname} on a machine hardware-banned as {banned_as} (ban {ban}, by its {}){learned}: refused",
             hardware::kind::name(matched.kind)
         ));
+        let user_id = self.random.next();
+        self.record_sign_in(id, user_id, nickname, version, hardware, true);
         self.forget(id, now);
         true
     }
 
-    /// Keeps a sign-in for the moderation panel's HWID Ban, letting the oldest go.
-    fn remember(&mut self, sign_in: SignIn) {
-        while self.recent.len() >= RECENT_SIGN_INS || self.recent.front().is_some_and(|oldest| sign_in.at.saturating_duration_since(oldest.at) >= RECENT_TIME) {
-            self.recent.pop_front();
-        }
-        self.recent.push_back(sign_in);
+    fn record_sign_in(&self, id: u32, user: u64, name: &str, version: &str, hardware: &[HardwareId], refused: bool) {
+        let Some(connection) = self.connections.get(&id) else { return };
+        let (address, skate3) = (moderation::address(connection.addr.ip()), connection.skate3);
+        self.record(Event::SignIn { user, name: name.to_owned(), version: version.to_owned(), skate3, address, pc: 0, hardware: hardware.to_vec(), refused });
     }
 
     /// `StateOnlinePlayNow`: `FindExistingServers` 0x8276f8a0 with `BuildFilters` 0x8276d2f8's
@@ -1144,8 +1154,10 @@ impl ServerCore {
                         end_again: false,
                         restarted: false,
                         tournament: None,
+                        recorded: None,
                     },
                 );
+                self.record_place(game);
                 (self.log)(&format!("game {game} created: type {} challenge {location:016x}", play.challenge_type));
                 game
             }
@@ -1397,6 +1409,7 @@ impl ServerCore {
         }
         self.broadcast(game_id, &ServerMessage::PlayerJoin(PlayerInfo { user_id, slot, name: name.clone() }), Some(user_id));
         (self.log)(&format!("{name} joined game {game_id} in slot {slot}"));
+        self.record(Event::Join { game: game_id, user: user_id });
         self.tournament_joined(game_id, user_id, now);
         if self.games.get(&game_id).and_then(Game::host) == Some(user_id) {
             self.send_lobby_code(game_id);
@@ -1421,11 +1434,15 @@ impl ServerCore {
         for member in &mut game.members {
             member.holds.remove(&user_id);
         }
-        if game.members.is_empty() {
+        let empty = game.members.is_empty();
+        self.record(Event::Leave { game: game_id, user: user_id, reason });
+        if empty {
             self.games.remove(&game_id);
+            self.record(Event::Close { game: game_id });
             (self.log)(&format!("{name} left game {game_id}, which closed"));
             return;
         }
+        let Some(game) = self.games.get_mut(&game_id) else { return };
         // The host's leave hands the game to the next host, whom every member hears of after the
         // leave.
         let new_host = (game.host == Some(user_id)).then(|| game.next_host()).flatten();
@@ -1447,6 +1464,9 @@ impl ServerCore {
     fn drop_connection(&mut self, id: u32, reason: u8, now: Instant) {
         self.leave_game(id, reason, now);
         if let Some(mut connection) = self.connections.remove(&id) {
+            if let Some(user) = &connection.user {
+                self.record(Event::SignOut { user: user.id, reason });
+            }
             self.by_addr.remove(&connection.addr);
             if let Some(datagram) = connection.endpoint.disconnect_datagram(reason) {
                 self.outgoing.push((connection.addr, datagram));
@@ -1721,16 +1741,19 @@ impl ServerCore {
         let (name, connection) = (member.name.clone(), member.connection);
         if self.words.holds_word(&text) {
             (self.log)(&format!("chat in game {game_id} from {name} held back: it holds a listed word"));
+            self.record(Event::Chat { game: game_id, user: user_id, text, fate: Fate::Held });
             return;
         }
         // A chat-shadowbanned member sees its line go through, as any line does; no one else sees
         // it (PC port addition).
         if self.address(connection).is_some_and(|address| self.chat_shadowbans.contains(address)) {
             (self.log)(&format!("chat in game {game_id} from {name}, chat-shadowbanned, to them alone: {text}"));
+            self.record(Event::Chat { game: game_id, user: user_id, text: text.clone(), fate: Fate::Alone });
             self.send(connection, &ServerMessage::Chat { user_id, text });
             return;
         }
         (self.log)(&format!("chat in game {game_id} from {name}: {text}"));
+        self.record(Event::Chat { game: game_id, user: user_id, text: text.clone(), fate: Fate::Sent });
         self.broadcast(game_id, &ServerMessage::Chat { user_id, text }, None);
     }
 
@@ -2363,6 +2386,7 @@ impl ServerCore {
                 if let Some(rows) = rows {
                     self.tournament_result(game_id, &rows, now);
                     (self.log)(&format!("game {game_id}: results"));
+                    self.record(Event::Finished);
                     self.broadcast(game_id, &ServerMessage::FinalResults(rows), None);
                     self.broadcast(game_id, &ServerMessage::GameTimer { kind: timer::DISPLAY_RESULTS, value: DISPLAY_RESULTS }, None);
                 }
@@ -2510,6 +2534,7 @@ impl ServerCore {
         for game in games {
             self.advance(game, now);
             self.advance_tournament(game, now);
+            self.record_place(game);
         }
         // A game that stops sending replay frames, without saying it has none to send, is
         // frozen or paused: `KR_KickedForInactivity`, after as long as its place in the game
@@ -2585,6 +2610,9 @@ impl ServerCore {
     fn forget(&mut self, id: u32, now: Instant) -> Option<SocketAddr> {
         self.leave_game(id, leave::LOST_CONNECTION, now);
         let connection = self.connections.remove(&id)?;
+        if let Some(user) = &connection.user {
+            self.record(Event::SignOut { user: user.id, reason: records::end::BANNED });
+        }
         self.by_addr.remove(&connection.addr);
         Some(connection.addr)
     }
@@ -2610,44 +2638,25 @@ impl ServerCore {
         banned.len()
     }
 
-    /// Bans the machine of the player the panel showed under `name` at `address` (PC port
-    /// addition): the hardware IDs its game signed in with, from its connection, and from its
-    /// sign-ins the server remembers ([`RECENT_TIME`]) for a player who has gone. A player on
-    /// two machines has both banned. The outcome for the page.
-    fn hardware_ban(&mut self, address: IpAddr, name: &str) -> String {
-        let live = self
-            .connections
-            .values()
-            .filter(|connection| moderation::address(connection.addr.ip()) == address)
-            .filter_map(|connection| connection.user.as_ref())
-            .filter(|user| user.name == name)
-            .map(|user| &user.hardware);
-        let remembered = self.recent.iter().filter(|sign_in| sign_in.address == address && sign_in.name == name).map(|sign_in| &sign_in.hardware);
-        let mut machines: Vec<Vec<HardwareId>> = Vec::new();
-        for hardware in live.chain(remembered) {
-            if !machines.contains(hardware) {
-                machines.push(hardware.clone());
+    /// Bans the machine with these hardware IDs, as the panel's logs know the player's (PC port
+    /// addition): the outcome for the page, and the ban's id when it is new.
+    fn hardware_ban(&mut self, address: Option<IpAddr>, ban: Ban, hardware: &[HardwareId]) -> (String, Option<String>) {
+        let name = ban.name.clone();
+        if hardware.is_empty() {
+            return (format!("No hardware ID of {name} is known: use IP Ban."), None);
+        }
+        match self.hardware_bans.insert(ban, address, hardware) {
+            HardwareBanned::New(id, Ok(())) => {
+                (self.log)(&format!("moderation panel: {name} is HWID-banned (ban {id}, {} hardware IDs)", hardware.len()));
+                (format!("{name} is HWID-banned."), Some(id))
             }
+            HardwareBanned::New(id, Err(error)) => {
+                let file = moderation::HARDWARE_BANS_FILE;
+                (self.log)(&format!("moderation panel: {name} is HWID-banned (ban {id}) until the server stops: {file} could not be written ({error})"));
+                (format!("{name} is HWID-banned until the server stops: {file} could not be written ({error})."), Some(id))
+            }
+            HardwareBanned::Already(_) => (format!("{name} was HWID-banned already."), None),
         }
-        if machines.is_empty() {
-            return format!("No sign-in of {name} from that address is known (the server keeps a day's, since it started): use IP Ban.");
-        }
-        let mut outcome = Vec::new();
-        for machine in machines {
-            outcome.push(match self.hardware_bans.insert(name, address, &machine) {
-                HardwareBanned::New(ban, Ok(())) => {
-                    (self.log)(&format!("moderation panel: {name} is HWID-banned ({address}, ban {ban}, {} hardware IDs)", machine.len()));
-                    format!("{name} is HWID-banned.")
-                }
-                HardwareBanned::New(ban, Err(error)) => {
-                    let file = moderation::HARDWARE_BANS_FILE;
-                    (self.log)(&format!("moderation panel: {name} is HWID-banned ({address}, ban {ban}) until the server stops: {file} could not be written ({error})"));
-                    format!("{name} is HWID-banned until the server stops: {file} could not be written ({error}).")
-                }
-                HardwareBanned::Already(_) => format!("{name} was HWID-banned already."),
-            });
-        }
-        outcome.join(" ")
     }
 
     /// Takes every matchmaking-shadowbanned player out of a game it shares (PC port addition), so
@@ -2710,7 +2719,7 @@ impl ServerCore {
         stats::Stats { players_online: self.players(), games }
     }
 
-    /// The signed-in players, by name, and the bans in force.
+    /// The signed-in players, by name, the games they are in and the bans in force.
     fn moderation_view(&self, now: Instant) -> panel::View {
         let mut players: Vec<panel::Player> = self
             .connections
@@ -2718,176 +2727,157 @@ impl ServerCore {
             .filter_map(|connection| {
                 let user = connection.user.as_ref()?;
                 Some(panel::Player {
+                    user: user.id,
                     name: user.name.clone(),
                     address: moderation::address(connection.addr.ip()),
                     version: user.version.clone(),
                     skate3: connection.skate3,
-                    game: user.game.map(|game| (game, self.is_host(game, user.id))),
                     online: now.saturating_duration_since(connection.opened),
-                    hardware_ids: user.hardware.len(),
-                    chat_shadowbanned: self.chat_shadowbans.contains(connection.addr.ip()),
-                    matchmaking_shadowbanned: self.matchmaking_shadowbans.contains(connection.addr.ip()),
-                    items_shadowbanned: self.item_shadowbans.contains(connection.addr.ip()),
+                    hardware: user.hardware.clone(),
                 })
             })
             .collect();
         players.sort_by(|a, b| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()).then(a.address.cmp(&b.address)));
-        let bans = |list: &BanList| -> Vec<(IpAddr, String)> { list.iter().map(|(address, name)| (address, name.to_owned())).collect() };
-        panel::View {
-            players,
-            games: self.games.len(),
-            chat_shadowbans: bans(&self.chat_shadowbans),
-            matchmaking_shadowbans: bans(&self.matchmaking_shadowbans),
-            item_shadowbans: bans(&self.item_shadowbans),
-            ip_bans: bans(&self.ip_bans),
-            hardware_bans: self
-                .hardware_bans
-                .iter()
-                .map(|(id, ban)| panel::HardwareBanRow { id: id.to_owned(), name: ban.name.clone(), address: ban.address })
-                .collect(),
+        let games = self.games.values().map(|game| panel::Game {
+            number: game.id,
+            place: (game.attributes.challenge_type, game.attributes.challenge_key),
+            private: game.attributes.private,
+            tournament: game.tournament.is_some(),
+            in_progress: !matches!(game.phase, GamePhase::LobbySkate),
+            max_players: game.attributes.max_players,
+            host: game.host(),
+            members: game.members.iter().map(|member| member.user_id).collect(),
+        });
+        let mut bans: Vec<panel::BanRow> = Vec::new();
+        for (kind, list) in self.ban_lists() {
+            bans.extend(list.iter().map(|(address, ban)| panel::BanRow { id: panel::BanId::Address(kind, address), ban: ban.clone(), address: Some(address), digests: BTreeSet::new() }));
+        }
+        bans.extend(self.hardware_bans.iter().map(|(id, held)| panel::BanRow {
+            id: panel::BanId::Hardware(id.to_owned()),
+            ban: held.ban.clone(),
+            address: held.address,
+            digests: held.digests.clone(),
+        }));
+        panel::View { games: games.collect(), players, bans }
+    }
+
+    /// The lists that ban addresses.
+    fn ban_lists(&self) -> [(BanKind, &BanList); 4] {
+        [
+            (BanKind::Chat, &self.chat_shadowbans),
+            (BanKind::Matchmaking, &self.matchmaking_shadowbans),
+            (BanKind::Items, &self.item_shadowbans),
+            (BanKind::Ip, &self.ip_bans),
+        ]
+    }
+
+    /// The list that keeps `kind`; the hardware bans are no list of addresses.
+    const fn ban_list(&mut self, kind: BanKind) -> Option<&mut BanList> {
+        match kind {
+            BanKind::Chat => Some(&mut self.chat_shadowbans),
+            BanKind::Matchmaking => Some(&mut self.matchmaking_shadowbans),
+            BanKind::Items => Some(&mut self.item_shadowbans),
+            BanKind::Ip => Some(&mut self.ip_bans),
+            BanKind::Hardware => None,
         }
     }
 
     /// Does what the panel asks: what came of it, for the page. A list's file edited by hand since
     /// it was last read is read first, so the action does not write over the edit.
-    fn moderation_action(&mut self, action: panel::Action, now: Instant) -> String {
+    fn moderation_action(&mut self, action: panel::Action, now: Instant) -> panel::Outcome {
         self.refresh_bans(now);
+        let item_shadowbans = self.item_shadowbanned();
         let mut outcome = Vec::new();
-        match action {
-            panel::Action::ChatShadowban(players) => {
-                for (address, name) in players {
-                    let written = self.chat_shadowbans.insert(address, &name);
-                    outcome.push(self.moderated(
-                        written,
-                        address,
-                        format!("{name} is chat-shadowbanned"),
-                        format!("{name} was chat-shadowbanned already."),
-                        moderation::CHAT_SHADOWBANS_FILE,
-                    ));
+        let undo = match action {
+            panel::Action::Ban { kind, players, reason } => {
+                let mut banned = Vec::new();
+                for panel::Target { name, address, hardware } in players {
+                    let ban = Ban { name: name.clone(), at: Some(records::unix_now()), reason: reason.clone() };
+                    let Some(list) = self.ban_list(kind) else {
+                        let (told, id) = self.hardware_ban(address, ban, &hardware);
+                        outcome.push(told);
+                        banned.extend(id.map(panel::BanId::Hardware));
+                        continue;
+                    };
+                    let Some(address) = address else {
+                        outcome.push(format!("No address of {name} is kept: use HWID Ban."));
+                        continue;
+                    };
+                    let written = list.insert(address, ban);
+                    if written.is_some() {
+                        banned.push(panel::BanId::Address(kind, address));
+                    }
+                    let state = kind.banned();
+                    outcome.push(self.moderated(written, address, format!("{name} is {state}"), format!("{name} was {state} already."), kind.file()));
                 }
+                (!banned.is_empty()).then_some(panel::Action::Lift(banned))
             }
-            panel::Action::MatchmakingShadowban(players) => {
-                for (address, name) in players {
-                    let written = self.matchmaking_shadowbans.insert(address, &name);
-                    outcome.push(self.moderated(
-                        written,
-                        address,
-                        format!("{name} is matchmaking-shadowbanned"),
-                        format!("{name} was matchmaking-shadowbanned already."),
-                        moderation::MATCHMAKING_SHADOWBANS_FILE,
-                    ));
-                }
-                match self.isolate_shadowbanned(now) {
-                    0 => {}
-                    1 => outcome.push("1 player was taken out of a game with others.".into()),
-                    taken => outcome.push(format!("{taken} players were taken out of games with others.")),
-                }
-            }
-            panel::Action::ItemShadowban(players) => {
-                let before = self.item_shadowbanned();
-                for (address, name) in players {
-                    let written = self.item_shadowbans.insert(address, &name);
-                    outcome.push(self.moderated(
-                        written,
-                        address,
-                        format!("{name} is custom-items-shadowbanned"),
-                        format!("{name} was custom-items-shadowbanned already."),
-                        moderation::ITEM_SHADOWBANS_FILE,
-                    ));
-                }
-                self.item_shadowbans_changed(&before);
-            }
-            panel::Action::IpBan(players) => {
-                for (address, name) in players {
-                    let written = self.ip_bans.insert(address, &name);
-                    outcome.push(self.moderated(
-                        written,
-                        address,
-                        format!("{name} is IP-banned"),
-                        format!("{name} was IP-banned already."),
-                        moderation::IP_BANS_FILE,
-                    ));
-                }
-                match self.close_banned(now) {
-                    0 => {}
-                    1 => outcome.push("1 connection closed.".into()),
-                    closed => outcome.push(format!("{closed} connections closed.")),
-                }
-            }
-            panel::Action::HwidBan(players) => {
-                for (address, name) in players {
-                    outcome.push(self.hardware_ban(address, &name));
-                }
-                match self.close_hardware_banned(now) {
-                    0 => {}
-                    1 => outcome.push("1 connection closed.".into()),
-                    closed => outcome.push(format!("{closed} connections closed.")),
-                }
-            }
-            panel::Action::Lift { chat, matchmaking, items, ip, hardware } => {
-                for address in chat {
-                    outcome.push(match self.chat_shadowbans.remove(address) {
-                        Some((name, written)) => self.moderated(
-                            Some(written),
-                            address,
-                            format!("The chat shadowban on {name} is lifted"),
-                            String::new(),
-                            moderation::CHAT_SHADOWBANS_FILE,
-                        ),
-                        None => "A ticked chat shadowban was not in force.".to_owned(),
-                    });
-                }
-                for address in matchmaking {
-                    outcome.push(match self.matchmaking_shadowbans.remove(address) {
-                        Some((name, written)) => self.moderated(
-                            Some(written),
-                            address,
-                            format!("The matchmaking shadowban on {name} is lifted"),
-                            String::new(),
-                            moderation::MATCHMAKING_SHADOWBANS_FILE,
-                        ),
-                        None => "A ticked matchmaking shadowban was not in force.".to_owned(),
-                    });
-                }
-                let before = self.item_shadowbanned();
-                for address in items {
-                    outcome.push(match self.item_shadowbans.remove(address) {
-                        Some((name, written)) => self.moderated(
-                            Some(written),
-                            address,
-                            format!("The custom items shadowban on {name} is lifted"),
-                            String::new(),
-                            moderation::ITEM_SHADOWBANS_FILE,
-                        ),
-                        None => "A ticked custom items shadowban was not in force.".to_owned(),
-                    });
-                }
-                self.item_shadowbans_changed(&before);
-                for address in ip {
-                    outcome.push(match self.ip_bans.remove(address) {
-                        Some((name, written)) => {
-                            self.moderated(Some(written), address, format!("The IP ban on {name} is lifted"), String::new(), moderation::IP_BANS_FILE)
+            panel::Action::Lift(bans) => {
+                let mut lifted = Vec::new();
+                for id in bans {
+                    match &id {
+                        panel::BanId::Address(kind, address) => {
+                            let (kind, address) = (*kind, *address);
+                            let Some((ban, written)) = self.ban_list(kind).and_then(|list| list.remove(address)) else {
+                                outcome.push(format!("A ticked {} was not in force.", kind.name()));
+                                continue;
+                            };
+                            outcome.push(self.moderated(Some(written), address, format!("The {} on {} is lifted", kind.name(), ban.name), String::new(), kind.file()));
+                            lifted.push(panel::BanRow { id, ban, address: Some(address), digests: BTreeSet::new() });
                         }
-                        None => "A ticked IP ban was not in force.".to_owned(),
-                    });
-                }
-                for ban in hardware {
-                    outcome.push(match self.hardware_bans.remove(&ban) {
-                        Some((name, Ok(()))) => {
-                            (self.log)(&format!("moderation panel: the HWID ban on {name} is lifted (ban {ban})"));
-                            format!("The HWID ban on {name} is lifted.")
+                        panel::BanId::Hardware(ban_id) => {
+                            let Some((held, written)) = self.hardware_bans.remove(ban_id) else {
+                                outcome.push("A ticked HWID ban was not in force.".to_owned());
+                                continue;
+                            };
+                            let name = &held.ban.name;
+                            outcome.push(match written {
+                                Ok(()) => {
+                                    (self.log)(&format!("moderation panel: the HWID ban on {name} is lifted (ban {ban_id})"));
+                                    format!("The HWID ban on {name} is lifted.")
+                                }
+                                Err(error) => {
+                                    let file = moderation::HARDWARE_BANS_FILE;
+                                    (self.log)(&format!("moderation panel: the HWID ban on {name} is lifted (ban {ban_id}) until the server stops: {file} could not be written ({error})"));
+                                    format!("The HWID ban on {name} is lifted until the server stops: {file} could not be written ({error}).")
+                                }
+                            });
+                            lifted.push(panel::BanRow { id, ban: held.ban, address: held.address, digests: held.digests });
                         }
-                        Some((name, Err(error))) => {
-                            let file = moderation::HARDWARE_BANS_FILE;
-                            (self.log)(&format!("moderation panel: the HWID ban on {name} is lifted (ban {ban}) until the server stops: {file} could not be written ({error})"));
-                            format!("The HWID ban on {name} is lifted until the server stops: {file} could not be written ({error}).")
-                        }
-                        None => "A ticked HWID ban was not in force.".to_owned(),
-                    });
+                    }
                 }
+                (!lifted.is_empty()).then_some(panel::Action::Restore(lifted))
             }
+            panel::Action::Restore(bans) => {
+                for row in bans {
+                    let name = row.ban.name.clone();
+                    let written = match row.id {
+                        panel::BanId::Address(kind, address) => self.ban_list(kind).and_then(|list| list.insert(address, row.ban)),
+                        panel::BanId::Hardware(id) => {
+                            Some(self.hardware_bans.restore(&id, moderation::HardwareBan { ban: row.ban, address: row.address, digests: row.digests }))
+                        }
+                    };
+                    (self.log)(&format!("moderation panel: a lifted ban on {name} is back"));
+                    outcome.push(match written {
+                        Some(Err(error)) => format!("{name} is banned again until the server stops: the file could not be written ({error})."),
+                        _ => format!("{name} is banned again."),
+                    });
+                }
+                None
+            }
+        };
+        match self.isolate_shadowbanned(now) {
+            0 => {}
+            1 => outcome.push("1 player was taken out of a game with others.".into()),
+            taken => outcome.push(format!("{taken} players were taken out of games with others.")),
         }
-        outcome.join(" ")
+        self.item_shadowbans_changed(&item_shadowbans);
+        match self.close_banned(now) + self.close_hardware_banned(now) {
+            0 => {}
+            1 => outcome.push("1 connection closed.".into()),
+            closed => outcome.push(format!("{closed} connections closed.")),
+        }
+        panel::Outcome { text: outcome.join(" "), undo }
     }
 
     /// A ban's or lift's outcome for the page, which shows no address, logged with the address
@@ -3061,7 +3051,7 @@ pub fn run(config: &ServerConfig) -> std::io::Result<()> {
     let path = hardware_bans.path().map(|path| path.display().to_string()).unwrap_or_default();
     console.line(&read.unwrap_or_else(|| format!("{path}: no hardware bans")));
     core.set_hardware_bans(hardware_bans);
-    let panel = start_panel(config.bind, &folder, &console);
+    let panel = start_panel(config.bind, &folder, &console, &mut core);
     let mut buffer = [0_u8; 2048];
     let mut last_status = Instant::now();
     let mut traffic = Traffic::default();
@@ -3108,8 +3098,8 @@ pub fn run(config: &ServerConfig) -> std::io::Result<()> {
 
 /// Opens the moderation panel at the server's address when `server-config.json` names its port,
 /// with the public statistics; without a key in `moderation-key.txt` only the statistics: the
-/// requests it sends the server's loop.
-fn start_panel(bind: SocketAddr, folder: &Path, console: &Console) -> Option<std::sync::mpsc::Receiver<panel::Request>> {
+/// requests it sends the server's loop. With the key the server keeps the panel's logs.
+fn start_panel(bind: SocketAddr, folder: &Path, console: &Console, core: &mut ServerCore) -> Option<Receiver<panel::Request>> {
     let config = folder.join(moderation::CONFIG_FILE);
     let port = match moderation::panel_port(&config) {
         Ok(Some(port)) => port,
@@ -3130,11 +3120,28 @@ fn start_panel(bind: SocketAddr, folder: &Path, console: &Console) -> Option<std
         }
     };
     let panel_on = key.is_some();
+    let logs = folder.join(records::FOLDER);
+    let records = if panel_on {
+        Records::open(&logs, records::unix_now()).unwrap_or_else(|error| {
+            console.line(&format!("server logs: {} could not be read ({error}): they are only remembered until the server stops", logs.display()));
+            Records::default()
+        })
+    } else {
+        Records::default()
+    };
+    let last = records.last_session();
+    let records = Arc::new(Mutex::new(records));
     let (requests, receiver) = std::sync::mpsc::channel();
     let log = console.clone();
-    match panel::start(SocketAddr::new(bind.ip(), port), key, requests, Arc::new(move |line: &str| log.line(line))) {
+    match panel::start(SocketAddr::new(bind.ip(), port), key, requests, Arc::clone(&records), Arc::new(move |line: &str| log.line(line))) {
         Ok(address) => {
             if panel_on {
+                let log = console.clone();
+                match records::start(records, move |line| log.line(line)) {
+                    Ok(events) => core.set_records(events, last),
+                    Err(error) => console.line(&format!("server logs: off, as their thread could not start ({error})")),
+                }
+                console.line(&format!("server logs in {}", logs.display()));
                 console.line(&format!("moderation panel on http://{address}{}, which asks for the key in {}", panel::PATH, moderation::KEY_FILE));
             }
             console.line(&format!("server stats on http://{address}{}", panel::STATS_PATH));

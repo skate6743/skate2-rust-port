@@ -10,8 +10,9 @@ use crate::protocol::{
     leave, option, play_now, proposal, refuse, request, reset,
 };
 use crate::hardware::{self, HardwareId};
-use crate::moderation::{BanList, HardwareBans};
-use crate::panel::{Action, Request};
+use crate::moderation::{Ban, BanKind, BanList, HardwareBans};
+use crate::panel::{Action, BanId, BanRow, Request, Target};
+use crate::records::{Event, Fate, end};
 use crate::server::ServerCore;
 use crate::transport::{self, Endpoint, kind};
 use crate::words::WordList;
@@ -1072,7 +1073,7 @@ fn a_banned_player_s_connection_ends_as_one_that_timed_out() {
     let clients = lobby(&mut net, &["Host", "Troll"]);
     let troll = clients[1];
     let (reply, answer) = std::sync::mpsc::channel();
-    net.server.moderate(Request::Act(Action::IpBan(vec![(IpAddr::from([10, 0, 0, 2]), "Troll".into())]), reply), net.now);
+    net.server.moderate(Request::Act(banning(BanKind::Ip, IpAddr::from([10, 0, 0, 2]), "Troll"), reply), net.now);
     answer.recv().expect("an outcome");
     net.run(9_000);
     assert!(!net.events(troll).iter().any(|event| matches!(event, ClientEvent::Disconnected(_))), "nothing tells it sooner");
@@ -2540,6 +2541,96 @@ fn a_banned_address_is_never_answered() {
     assert_eq!(net.server.players(), 1);
 }
 
+/// The panel's ban of the player signed in from `address` under `name`.
+fn banning(kind: BanKind, address: IpAddr, name: &str) -> Action {
+    Action::Ban { kind, players: vec![Target { name: name.into(), address: Some(address), hardware: Vec::new() }], reason: String::new() }
+}
+
+fn names(bans: &[BanRow]) -> Vec<(BanId, &str)> {
+    bans.iter().map(|row| (row.id.clone(), row.ban.name.as_str())).collect()
+}
+
+/// Each ban and lift comes with what takes it back, a ban with its date and reason too.
+#[test]
+fn a_ban_and_a_lift_are_undone() {
+    let mut net = Net::new();
+    net.add_machine("Troll", SocketAddr::from(([10, 0, 0, 1], 4000)), machine("TROLL-PF2ABC12"));
+    net.run(100);
+    let ask = |net: &mut Net, action: Action| {
+        let (reply, answer) = std::sync::mpsc::channel();
+        net.server.moderate(Request::Act(action, reply), net.now);
+        answer.recv().expect("an outcome")
+    };
+    let bans = |net: &mut Net| {
+        let (reply, answer) = std::sync::mpsc::channel();
+        net.server.moderate(Request::View(reply), net.now);
+        answer.recv().expect("a view").bans
+    };
+    let troll = Target { name: "Troll".into(), address: Some(IpAddr::from([10, 0, 0, 1])), hardware: machine("TROLL-PF2ABC12") };
+    for kind in BanKind::ALL {
+        let ban = Action::Ban { kind, players: vec![troll.clone()], reason: "Why not".into() };
+        let undo = ask(&mut net, ban.clone()).undo.expect("a ban is undone");
+        assert_eq!(ask(&mut net, ban.clone()).undo, None, "a ban that was there is not");
+        let held = bans(&mut net);
+        let [BanRow { ban: Ban { name, at: Some(_), reason }, .. }] = held.as_slice() else { panic!("{held:?}") };
+        assert_eq!((name.as_str(), reason.as_str()), ("Troll", "Why not"));
+        let back = ask(&mut net, undo.clone()).undo.expect("a lift is undone");
+        assert_eq!((bans(&mut net), ask(&mut net, undo.clone()).undo), (Vec::new(), None));
+        assert_eq!(ask(&mut net, back).text, "Troll is banned again.");
+        assert_eq!(bans(&mut net), held, "as it was");
+        ask(&mut net, undo);
+    }
+}
+
+/// What the panel's logs are told of an evening: who signed in and out and why, the games and who
+/// was in them, and each chat line with who it reached.
+#[test]
+fn the_server_records_sign_ins_games_and_chat() {
+    let mut net = Net::new();
+    let (events, heard) = std::sync::mpsc::channel();
+    net.server.set_records(events, 40);
+    net.server.set_words(WordList::from_words(["listedword"]));
+    net.server.set_bans(BanList::from_bans([(IpAddr::from([10, 0, 0, 3]), "Muted")]), BanList::default(), BanList::default());
+    let clients = lobby(&mut net, &["Host", "Guest", "Muted"]);
+    let events: Vec<Event> = heard.try_iter().collect();
+    let users: Vec<u64> = events.iter().filter_map(|event| if let Event::SignIn { user, .. } = event { Some(*user) } else { None }).collect();
+    let [host, guest, muted] = users[..] else { panic!("three sign in: {events:?}") };
+    assert!(matches!(&events[0], Event::SignIn { name, address, skate3: false, refused: false, hardware, .. }
+        if name == "Host" && *address == IpAddr::from([10, 0, 0, 1]) && !hardware.is_empty()));
+    let Event::Place { game: 41, challenge_type: challenge::SKATE, challenge_key: first, private: false } = events[3] else { panic!("the game's number goes on: {events:?}") };
+    assert_eq!(events[4..], [host, guest, muted].map(|user| Event::Join { game: 41, user }));
+    for &client in &clients {
+        enter(&mut net, client);
+    }
+    net.send(clients[1], &ClientMessage::Chat("hi all".into()));
+    net.run(1_100);
+    net.send(clients[1], &ClientMessage::Chat("a listedword".into()));
+    net.send(clients[2], &ClientMessage::Chat("anyone".into()));
+    net.run(1_100);
+    let chat = |user: u64, text: &str, fate: Fate| Event::Chat { game: 41, user, text: text.into(), fate };
+    assert_eq!(heard.try_iter().collect::<Vec<_>>(), [chat(guest, "hi all", Fate::Sent), chat(guest, "a listedword", Fate::Held), chat(muted, "anyone", Fate::Alone)]);
+    let key = first ^ 1;
+    net.send(clients[0], &ClientMessage::GameRequest { request: request::CHANGE_PRIVATE_STATUS, value: 1 });
+    net.run(100);
+    net.send(clients[0], &ClientMessage::RequestChange { challenge_type: challenge::ONE_UP, challenge_key: key });
+    net.run(12_000);
+    let place = |challenge_type: u8, challenge_key: u64| Event::Place { game: 41, challenge_type, challenge_key, private: true };
+    let changes: Vec<Event> = heard.try_iter().collect();
+    assert_eq!(changes, [place(challenge::SKATE, first), place(challenge::ONE_UP, key)]);
+    net.send(clients[0], &ClientMessage::GameRequest { request: request::KICK_PLAYER, value: guest });
+    net.run(100);
+    let (reply, _answer) = std::sync::mpsc::channel();
+    net.server.moderate(Request::Act(banning(BanKind::Ip, IpAddr::from([10, 0, 0, 3]), "Muted"), reply), net.now);
+    let ends: Vec<Event> = heard.try_iter().collect();
+    assert!(ends.contains(&Event::Leave { game: 41, user: guest, reason: leave::KICKED_BY_HOST }), "{ends:?}");
+    assert!(ends.contains(&Event::SignOut { user: muted, reason: end::BANNED }), "{ends:?}");
+    assert!(!ends.contains(&Event::Close { game: 41 }));
+    net.server.moderate(Request::Act(banning(BanKind::Ip, IpAddr::from([10, 0, 0, 1]), "Host"), std::sync::mpsc::channel().0), net.now);
+    let ends: Vec<Event> = heard.try_iter().collect();
+    assert_eq!(ends.last(), Some(&Event::SignOut { user: host, reason: end::BANNED }));
+    assert!(ends.contains(&Event::Close { game: 41 }));
+}
+
 #[test]
 fn an_ip_ban_closes_the_address_s_connections_without_a_word_and_a_lift_lets_it_back() {
     let mut net = Net::new();
@@ -2549,11 +2640,11 @@ fn an_ip_ban_closes_the_address_s_connections_without_a_word_and_a_lift_lets_it_
     let ask = |net: &mut Net, action: Action| {
         let (reply, answer) = std::sync::mpsc::channel();
         net.server.moderate(Request::Act(action, reply), net.now);
-        answer.recv().expect("an outcome")
+        answer.recv().expect("an outcome").text
     };
-    let outcome = ask(&mut net, Action::IpBan(vec![(troll_address, "Troll".into())]));
+    let outcome = ask(&mut net, banning(BanKind::Ip, troll_address, "Troll"));
     assert_eq!(outcome, "Troll is IP-banned. 1 connection closed.", "the page shows no address");
-    assert_eq!(ask(&mut net, Action::IpBan(vec![(troll_address, "Troll".into())])), "Troll was IP-banned already.");
+    assert_eq!(ask(&mut net, banning(BanKind::Ip, troll_address, "Troll")), "Troll was IP-banned already.");
     let before = net.received_bytes.get(&net.clients[troll].0).copied();
     net.run(1_000);
     assert!(net.messages(host).iter().any(|message| matches!(message, ServerMessage::PlayerLeave { reason: leave::LOST_CONNECTION, .. })));
@@ -2563,9 +2654,9 @@ fn an_ip_ban_closes_the_address_s_connections_without_a_word_and_a_lift_lets_it_
     net.server.moderate(Request::View(reply), net.now);
     let view = answer.recv().expect("a view");
     assert_eq!(view.players.iter().map(|player| player.name.as_str()).collect::<Vec<_>>(), ["Host"]);
-    assert_eq!(view.ip_bans, [(troll_address, "Troll".to_owned())]);
+    assert_eq!(names(&view.bans), [(BanId::Address(BanKind::Ip, troll_address), "Troll")]);
     assert_eq!(
-        ask(&mut net, Action::Lift { chat: vec![troll_address], matchmaking: Vec::new(), items: Vec::new(), ip: vec![troll_address], hardware: Vec::new() }),
+        ask(&mut net, Action::Lift(vec![BanId::Address(BanKind::Chat, troll_address), BanId::Address(BanKind::Ip, troll_address)])),
         "A ticked chat shadowban was not in force. The IP ban on Troll is lifted."
     );
     let back = net.add_at("Back", Build::DEVELOPMENT, SocketAddr::from(([10, 0, 0, 2], 4001)));
@@ -2641,7 +2732,7 @@ fn a_matchmaking_shadowban_takes_its_player_out_of_a_shared_game_at_once() {
     let ask = |net: &mut Net, action: Action| {
         let (reply, answer) = std::sync::mpsc::channel();
         net.server.moderate(Request::Act(action, reply), net.now);
-        answer.recv().expect("an outcome")
+        answer.recv().expect("an outcome").text
     };
     let public_games = |net: &mut Net| -> Vec<Vec<String>> {
         let (reply, answer) = std::sync::mpsc::channel();
@@ -2649,7 +2740,7 @@ fn a_matchmaking_shadowban_takes_its_player_out_of_a_shared_game_at_once() {
         answer.recv().expect("the statistics").games.into_iter().map(|game| game.players).collect()
     };
     assert_eq!(
-        ask(&mut net, Action::MatchmakingShadowban(vec![(troll_address, "Troll".into())])),
+        ask(&mut net, banning(BanKind::Matchmaking, troll_address, "Troll")),
         "Troll is matchmaking-shadowbanned. 1 player was taken out of a game with others."
     );
     net.run(500);
@@ -2665,15 +2756,15 @@ fn a_matchmaking_shadowban_takes_its_player_out_of_a_shared_game_at_once() {
     let (reply, answer) = std::sync::mpsc::channel();
     net.server.moderate(Request::View(reply), net.now);
     let view = answer.recv().expect("a view");
-    assert_eq!(view.matchmaking_shadowbans, [(troll_address, "Troll".to_owned())]);
-    assert!(view.players.iter().any(|player| player.name == "Back" && player.matchmaking_shadowbanned && !player.chat_shadowbanned));
+    assert_eq!(names(&view.bans), [(BanId::Address(BanKind::Matchmaking, troll_address), "Troll")]);
+    assert!(view.players.iter().any(|player| player.name == "Back" && player.address == troll_address));
     assert_eq!(
-        ask(&mut net, Action::MatchmakingShadowban(vec![(troll_address, "Back".into())])),
+        ask(&mut net, banning(BanKind::Matchmaking, troll_address, "Back")),
         "Back was matchmaking-shadowbanned already.",
         "a player alone is left where it is"
     );
     assert_eq!(
-        ask(&mut net, Action::Lift { chat: Vec::new(), matchmaking: vec![troll_address], items: Vec::new(), ip: Vec::new(), hardware: Vec::new() }),
+        ask(&mut net, Action::Lift(vec![BanId::Address(BanKind::Matchmaking, troll_address)])),
         "The matchmaking shadowban on Troll is lifted."
     );
     assert_eq!(public_games(&mut net).len(), 2, "listed again");
@@ -2752,7 +2843,7 @@ fn a_hwid_ban_keeps_a_machine_from_signing_in_until_it_is_lifted() {
     let ask = |net: &mut Net, action: Action| {
         let (reply, answer) = std::sync::mpsc::channel();
         net.server.moderate(Request::Act(action, reply), net.now);
-        answer.recv().expect("an outcome")
+        answer.recv().expect("an outcome").text
     };
     let view = |net: &mut Net| {
         let (reply, answer) = std::sync::mpsc::channel();
@@ -2770,12 +2861,15 @@ fn a_hwid_ban_keeps_a_machine_from_signing_in_until_it_is_lifted() {
     assert!(joined_game(&net.messages(troll)).is_some_and(|(_, players)| players == 2));
     net.events(host);
     let players = view(&mut net).players;
-    assert_eq!(players.iter().map(|player| (player.name.as_str(), player.hardware_ids)).collect::<Vec<_>>(), [("Host", 2), ("Troll", 2)]);
+    assert_eq!(players.iter().map(|player| (player.name.as_str(), player.hardware.len())).collect::<Vec<_>>(), [("Host", 2), ("Troll", 2)]);
     assert_eq!(
-        ask(&mut net, Action::HwidBan(vec![(troll_address, "Nobody".into())])),
-        "No sign-in of Nobody from that address is known (the server keeps a day's, since it started): use IP Ban."
+        ask(&mut net, banning(BanKind::Hardware, troll_address, "Nobody")),
+        "No hardware ID of Nobody is known: use IP Ban."
     );
-    assert_eq!(ask(&mut net, Action::HwidBan(vec![(troll_address, "Troll".into())])), "Troll is HWID-banned. 1 connection closed.");
+    // Its address does not have to be known.
+    let target = Target { name: "Troll".into(), address: None, hardware: machine("TROLL-PF2ABC12") };
+    let ban = || Action::Ban { kind: BanKind::Hardware, players: vec![target.clone()], reason: String::new() };
+    assert_eq!(ask(&mut net, ban()), "Troll is HWID-banned. 1 connection closed.");
     let before = net.received_bytes.get(&net.clients[troll].0).copied();
     net.run(1_000);
     assert!(net.messages(host).iter().any(|message| matches!(message, ServerMessage::PlayerLeave { reason: leave::LOST_CONNECTION, .. })));
@@ -2792,11 +2886,11 @@ fn a_hwid_ban_keeps_a_machine_from_signing_in_until_it_is_lifted() {
     let other = net.add_machine("Other", SocketAddr::new(troll_address, 4001), machine("SOMEONE-W1N4A0"));
     net.run(500);
     assert!(signed_in(&net.events(other)).is_some(), "another machine behind the troll's address signs in");
-    let bans = view(&mut net).hardware_bans;
-    assert_eq!(bans.iter().map(|ban| (ban.name.as_str(), ban.address)).collect::<Vec<_>>(), [("Troll", Some(IpAddr::from([10, 0, 0, 9])))], "the address it last came from");
-    assert_eq!(ask(&mut net, Action::HwidBan(vec![(troll_address, "Troll".into())])), "Troll was HWID-banned already.", "its sign-in is remembered");
-    assert_eq!(view(&mut net).hardware_bans, bans, "and the ban keeps the address it last came from");
-    let lift = |ban: &str| Action::Lift { chat: Vec::new(), matchmaking: Vec::new(), items: Vec::new(), ip: Vec::new(), hardware: vec![ban.to_owned()] };
+    let bans = view(&mut net).bans;
+    assert_eq!(bans.iter().map(|ban| (ban.ban.name.as_str(), ban.address)).collect::<Vec<_>>(), [("Troll", Some(IpAddr::from([10, 0, 0, 9])))], "the address it last came from");
+    assert_eq!(ask(&mut net, ban()), "Troll was HWID-banned already.");
+    assert_eq!(view(&mut net).bans, bans, "and the ban keeps the address it last came from");
+    let lift = |ban: &BanId| Action::Lift(vec![ban.clone()]);
     assert_eq!(ask(&mut net, lift(&bans[0].id)), "The HWID ban on Troll is lifted.");
     assert_eq!(ask(&mut net, lift(&bans[0].id)), "A ticked HWID ban was not in force.");
     let lifted = net.add_machine("Lifted", SocketAddr::from(([10, 0, 0, 7], 4001)), machine("TROLL-PF2ABC12"));
