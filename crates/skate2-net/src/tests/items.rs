@@ -4,7 +4,7 @@
 
 use super::{banning, machine, play};
 use crate::ce_items::tests::{Item, Texture};
-use crate::ce_items::{self, CHUNK, FEATURE_ITEMS, Grant, Hash, ItemClientMessage, ItemRef, ItemServerMessage, MAX_PENDING_REQUESTS};
+use crate::ce_items::{self, CHUNK, FEATURE_BIG_ITEMS, FEATURE_ITEMS, Grant, Hash, ItemClientMessage, ItemRef, ItemServerMessage, MAX_PENDING_REQUESTS};
 use crate::codec::Writer;
 use crate::crypto::{Build, Handshake, KEY_BYTES, PROOF_BYTES, Session};
 use crate::moderation::{BanKind, BanList};
@@ -107,9 +107,13 @@ impl World {
     }
 
     fn connect(&mut self, ce: bool) -> usize {
+        if ce { self.connect_asking(FEATURE_ITEMS) } else { self.connect_with(None) }
+    }
+
+    fn connect_asking(&mut self, features: u32) -> usize {
         let mut writer = Writer::new();
-        ce_items::write_extension(&mut writer, FEATURE_ITEMS);
-        self.connect_with(ce.then(|| writer.as_slice().to_vec()).as_deref())
+        ce_items::write_extension(&mut writer, features);
+        self.connect_with(Some(writer.as_slice()))
     }
 
     /// Signs the peers in and puts them in one game, the first its host.
@@ -344,6 +348,38 @@ fn manifests_reach_the_members_that_have_the_extension_and_no_other() {
     assert_eq!(world.items(late_ce), vec![ItemServerMessage::Manifest { user_id, items }]);
     assert_eq!(world.peers[late_plain].item_tagged, 0);
     assert_eq!(world.peers[plain].item_tagged, 0);
+    assert!(world.peers.iter().all(|peer| peer.closed.is_none()));
+}
+
+/// A game from before big items leaves the server at a manifest with one, so it hears of the
+/// others only: when the manifest comes and when it joins later.
+#[test]
+fn a_big_item_is_announced_to_the_games_that_take_it() {
+    let mut world = World::new();
+    let (owner, old) = (world.connect_asking(FEATURE_ITEMS | FEATURE_BIG_ITEMS), world.connect(true));
+    let (new, late_old) = (world.connect_asking(FEATURE_ITEMS | FEATURE_BIG_ITEMS), world.connect(true));
+    assert_eq!(world.peers[owner].grant, Some(Grant::server(FEATURE_ITEMS | FEATURE_BIG_ITEMS)));
+    assert_eq!(world.peers[old].grant, Some(Grant::server(FEATURE_ITEMS)));
+    let join = |world: &mut World, peer: usize| {
+        world.send(peer, &ClientMessage::Hello { nickname: format!("Peer{peer}"), game_version: "test".into(), hardware: machine(&format!("PEER-PC-{peer}")) });
+        world.run(100);
+        world.peers[peer].signed = true;
+        world.send(peer, &play(PlayNowMode::Custom, peer == owner, None));
+        world.run(200);
+    };
+    for peer in [owner, old, new] {
+        join(&mut world, peer);
+    }
+    let small = reference(1, &item_bytes(1));
+    let big = ItemRef { size: 9 << 20, ..reference(2, &item_bytes(2)) };
+    world.item(owner, &ItemClientMessage::Manifest(vec![big, small]));
+    world.run(100);
+    join(&mut world, late_old);
+    let user_id = world.peers[owner].user_id.unwrap();
+    assert_eq!(world.items(new), vec![ItemServerMessage::Manifest { user_id, items: vec![big, small] }]);
+    for peer in [old, late_old] {
+        assert_eq!(world.items(peer), vec![ItemServerMessage::Manifest { user_id, items: vec![small] }]);
+    }
     assert!(world.peers.iter().all(|peer| peer.closed.is_none()));
 }
 
