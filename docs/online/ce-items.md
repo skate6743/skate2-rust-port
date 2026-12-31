@@ -29,7 +29,7 @@ All integers little-endian; `varint` is LEB128 (`codec.rs`).
 | --- | --- |
 | 4 | `"S3CE"` |
 | 1 | extension version, 1 |
-| 4 | features asked, u32: bit 0 = items ([`FEATURE_ITEMS`]), bit 1 = tournaments ([`FEATURE_TOURNAMENT`], [`tournaments.md`](tournaments.md)) |
+| 4 | features asked, u32: bit 0 = items ([`FEATURE_ITEMS`]), bit 1 = tournaments ([`FEATURE_TOURNAMENT`], [`tournaments.md`](tournaments.md)), bit 4 = items up to 30 MiB ([`FEATURE_BIG_ITEMS`]; with bit 0 only) |
 
 A server that predates this ignores bytes after the proof (it reads nonce, key, proof and stops), so a CE client connects to it as
 any client and simply gets no extension back. A connect without exactly these 9 trailing bytes, or with another magic or version,
@@ -41,10 +41,14 @@ is a connect without the extension.
 | --- | --- |
 | 4 | `"S3CE"` |
 | 1 | extension version, 1 |
-| 4 | features granted, u32 (bit 0 items, bit 1 tournaments): those asked for that the server has on |
-| 4 | most bytes of one item ([`MAX_ITEM`], 8 MiB) |
-| 4 | most bytes of the items one player announces ([`MAX_MANIFEST_BYTES`], 32 MiB) |
+| 4 | features granted, u32 (bit 0 items, bit 1 tournaments, bit 4 items up to 30 MiB): those asked for that the server has on |
+| 4 | most bytes of one item ([`MAX_ITEM`], 30 MiB; [`SMALL_ITEM`], 8 MiB, without bit 4) |
+| 4 | most bytes of the items one player announces ([`MAX_MANIFEST_BYTES`], 64 MiB; [`SMALL_MANIFEST_BYTES`], 32 MiB, without bit 4) |
 | 4 | the chunk size ([`CHUNK`], 16 KiB) |
+
+**Big items** (bit 4). CE games from before it refuse a manifest with an item over 8 MiB or 32 MiB in all and leave the server, so a
+connection without the bit is sent every manifest without the items past those sizes ([`small_items`]). A mesh past what those games
+take (65,535 points, 65,536 triangles) reaches them in a smaller item: they refuse that item and draw the game's own.
 
 The grant is not covered by the accept's proof: stripping it only turns the feature off. The accept datagram is cached per
 connection as today (a repeated connect gets the same bytes).
@@ -88,7 +92,7 @@ Server to client:
   - Being uploaded: the requester waits for it.
   - Otherwise the server picks an owner: the first other member of the game with the feature whose manifest lists the hash and which
     has not sent bad bytes, sends it `ItemUpload`, and records the upload (its size: the owner's manifest's). At most
-    [`MAX_UPLOADS`] (64) uploads at once and [`MAX_UPLOAD_BYTES`] (64 MiB) of their sizes summed, at most 4 per owner; past
+    [`MAX_UPLOADS`] (64) uploads at once and [`MAX_UPLOAD_BYTES`] (128 MiB) of their sizes summed, at most 4 per owner; past
     these, `ItemUnavailable`.
 - **Custom items shadowban** (`custom-items-shadowbans.json`, or the moderation panel: [implementation.md](implementation.md)).
   The manifest of a member at such an address is kept but goes to the others, joiners too, as an empty one, and a request for what it
@@ -160,8 +164,8 @@ single failure refuses the whole item.
 | each mesh: role | u8 | 0 mesh, 1 skin mesh; no role twice |
 | joint count | u8 | J |
 | joint names | J x str | 1..=48 bytes of `A-Z a-z 0-9 _` |
-| vertex count | u32 | 1..=65535 |
-| index count | u32 | 3..=196608, a multiple of 3 |
+| vertex count | u32 | 1..=300000 |
+| index count | u32 | 3..=600000, a multiple of 3 |
 | positions | vertex count x 3 f32 | finite, each within -8..=8 |
 | normals | vertex count x 3 f32 | finite, each within -2..=2 |
 | uvs | vertex count x 2 f32 | finite, each within -64..=64 |

@@ -6,7 +6,7 @@
 
 use super::{Bucket, MESSAGE_RATE, Member, Rate, RECIPE_SPACING, ServerCore};
 use crate::ce_items::{
-    CHUNK, Hash, ItemClientMessage, ItemRef, ItemServerMessage, MAX_PENDING_REQUESTS, MAX_UPLOAD_BYTES, MAX_UPLOADS, check_item,
+    CHUNK, Hash, ItemClientMessage, ItemRef, ItemServerMessage, MAX_PENDING_REQUESTS, MAX_UPLOAD_BYTES, MAX_UPLOADS, check_item, small_items,
 };
 use crate::protocol::{ServerMessage, leave};
 use crate::records::Event;
@@ -53,16 +53,19 @@ pub(super) struct ItemConnection {
     /// It uploaded bytes that were not its announced item: its manifests are ignored and no
     /// one is asked to upload to it again.
     sent_bad: bool,
+    /// It was granted [`FEATURE_BIG_ITEMS`](crate::ce_items::FEATURE_BIG_ITEMS).
+    big: bool,
 }
 
 impl ItemConnection {
-    pub(super) fn new(now: Instant) -> Self {
+    pub(super) fn new(big: bool, now: Instant) -> Self {
         Self {
             requests: Bucket::full(REQUEST_RATE, now),
             uploaded: Bucket::full(UPLOAD_RATE, now),
             sent: Bucket::full(SEND_RATE, now),
             queue: VecDeque::new(),
             sent_bad: false,
+            big,
         }
     }
 }
@@ -287,7 +290,13 @@ impl ServerCore {
 
     fn send_item(&mut self, id: u32, message: &ItemServerMessage) {
         if let Some(connection) = self.connections.get_mut(&id) {
-            connection.endpoint.send_reliable(&message.encode());
+            let small = match message {
+                ItemServerMessage::Manifest { user_id, items } if connection.items.as_ref().is_some_and(|connection| !connection.big) => {
+                    Some(ItemServerMessage::Manifest { user_id: *user_id, items: small_items(items) })
+                }
+                _ => None,
+            };
+            connection.endpoint.send_reliable(&small.as_ref().unwrap_or(message).encode());
         }
     }
 

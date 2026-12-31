@@ -773,7 +773,9 @@ impl ServerCore {
                 play_now: Bucket::full(PLAY_NOW_RATE, now),
                 lobby_list: Bucket::full(LOBBY_LIST_RATE, now),
                 tournament_commands: Bucket::full(TOURNAMENT_RATE, now),
-                items: grant.filter(|grant| grant.features & ce_items::FEATURE_ITEMS != 0).map(|_| items::ItemConnection::new(now)),
+                items: grant
+                    .filter(|grant| grant.features & ce_items::FEATURE_ITEMS != 0)
+                    .map(|grant| items::ItemConnection::new(grant.features & ce_items::FEATURE_BIG_ITEMS != 0, now)),
                 skate3: features.is_some(),
                 proposals: false,
                 tournaments: grant.is_some_and(|grant| grant.features & ce_items::FEATURE_TOURNAMENT != 0),

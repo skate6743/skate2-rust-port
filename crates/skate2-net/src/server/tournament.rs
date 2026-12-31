@@ -267,8 +267,8 @@ impl ServerCore {
     pub(super) fn grant(&self, features: Option<u32>) -> Option<ce_items::Grant> {
         let asked = features?;
         let mut granted = asked & ce_items::FEATURE_TOURNAMENT;
-        if self.items_enabled() {
-            granted |= asked & ce_items::FEATURE_ITEMS;
+        if self.items_enabled() && asked & ce_items::FEATURE_ITEMS != 0 {
+            granted |= asked & (ce_items::FEATURE_ITEMS | ce_items::FEATURE_BIG_ITEMS);
         }
         (granted != 0).then(|| ce_items::Grant::server(granted))
     }

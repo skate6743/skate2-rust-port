@@ -18,12 +18,20 @@ pub const FEATURE_ITEMS: u32 = 1;
 /// Feature bit 1: tournaments (`crate::tournament`), which hold more members than another game
 /// and have messages of their own.
 pub const FEATURE_TOURNAMENT: u32 = 2;
+/// Feature bit 4: items up to [`MAX_ITEM`]. A game that does not ask for it is from before them:
+/// it takes [`SMALL_ITEM`] and [`SMALL_MANIFEST_BYTES`] at most and leaves the server at a
+/// manifest past them, so it is told of the items within them only ([`small_items`]).
+pub const FEATURE_BIG_ITEMS: u32 = 16;
 /// The most bytes of one item.
-pub const MAX_ITEM: u32 = 8 * 1024 * 1024;
+pub const MAX_ITEM: u32 = 30 * 1024 * 1024;
+/// The most bytes of one item for a game without [`FEATURE_BIG_ITEMS`].
+pub const SMALL_ITEM: u32 = 8 * 1024 * 1024;
 /// The most items one player announces.
 pub const MAX_MANIFEST_ITEMS: usize = 24;
 /// The most bytes of the items one player announces, summed.
-pub const MAX_MANIFEST_BYTES: u32 = 32 * 1024 * 1024;
+pub const MAX_MANIFEST_BYTES: u32 = 64 * 1024 * 1024;
+/// The same for a game without [`FEATURE_BIG_ITEMS`].
+pub const SMALL_MANIFEST_BYTES: u32 = 32 * 1024 * 1024;
 /// The most bytes of an item one chunk carries.
 pub const CHUNK: usize = 16 * 1024;
 /// The requests one connection may have queued or waiting.
@@ -31,7 +39,7 @@ pub const MAX_PENDING_REQUESTS: usize = 32;
 /// The uploads the server takes at once.
 pub const MAX_UPLOADS: usize = 64;
 /// The bytes of the uploads in progress, summed over their declared sizes.
-pub const MAX_UPLOAD_BYTES: u32 = 64 * 1024 * 1024;
+pub const MAX_UPLOAD_BYTES: u32 = 128 * 1024 * 1024;
 /// A SHA-256 digest.
 pub const HASH_BYTES: usize = 32;
 
@@ -85,7 +93,9 @@ impl Grant {
     /// What this server grants for `features`.
     #[must_use]
     pub const fn server(features: u32) -> Self {
-        Self { features, max_item: MAX_ITEM, max_manifest: MAX_MANIFEST_BYTES, chunk: 16 * 1024 }
+        let (max_item, max_manifest) =
+            if features & FEATURE_BIG_ITEMS == 0 { (SMALL_ITEM, SMALL_MANIFEST_BYTES) } else { (MAX_ITEM, MAX_MANIFEST_BYTES) };
+        Self { features, max_item, max_manifest, chunk: 16 * 1024 }
     }
 
     /// The grant as it ends an accept datagram.
@@ -171,6 +181,20 @@ fn read_refs(reader: &mut Reader<'_>) -> DecodeResult<Vec<ItemRef>> {
         items.push(ItemRef { key, hash, size: u32::try_from(size).map_err(|_| DecodeError("item size out of range"))? });
     }
     Ok(items)
+}
+
+/// The items of a manifest that a game without [`FEATURE_BIG_ITEMS`] is told of.
+#[must_use]
+pub fn small_items(items: &[ItemRef]) -> Vec<ItemRef> {
+    let mut left = SMALL_MANIFEST_BYTES;
+    let fits = |item: &&ItemRef| {
+        let fits = item.size <= SMALL_ITEM.min(left);
+        if fits {
+            left -= item.size;
+        }
+        fits
+    };
+    items.iter().filter(fits).copied().collect()
 }
 
 /// An offset or size varint, at most [`MAX_ITEM`].
@@ -308,6 +332,9 @@ impl ItemServerMessage {
 
 /// Texture roles: image, normal, roughness, metallic, ambient occlusion, emissive.
 const TEXTURE_ROLES: u8 = 6;
+/// The most points and the most indices (200,000 triangles) of one mesh.
+const MAX_VERTICES: usize = 300_000;
+const MAX_INDICES: usize = 600_000;
 const FLAG_WEAR_STYLE: u16 = 1 << 3;
 /// The flags that are defined: bits 0..=5.
 const FLAGS_MASK: u16 = 0x3F;
@@ -421,7 +448,7 @@ fn check_mesh(reader: &mut Reader<'_>) -> DecodeResult<()> {
     }
     let vertices = usize::try_from(reader.u32()?).map_err(|_| DecodeError("item vertex count"))?;
     let indices = usize::try_from(reader.u32()?).map_err(|_| DecodeError("item index count"))?;
-    if !(1..=65_535).contains(&vertices) || !(3..=196_608).contains(&indices) || indices % 3 != 0 {
+    if !(1..=MAX_VERTICES).contains(&vertices) || !(3..=MAX_INDICES).contains(&indices) || indices % 3 != 0 {
         return Err(DecodeError("item mesh counts"));
     }
     check_floats(reader, vertices * 3, -8.0, 8.0)?;
@@ -623,13 +650,15 @@ pub(crate) mod tests {
 
     #[test]
     fn the_grant_round_trips() {
-        let grant = Grant::server(FEATURE_ITEMS);
+        let grant = Grant::server(FEATURE_ITEMS | FEATURE_BIG_ITEMS);
         let mut writer = Writer::new();
         grant.write(&mut writer);
         let bytes = writer.into_vec();
         assert_eq!(bytes.len(), 21);
         assert_eq!(Grant::read(&bytes), Some(grant));
-        assert_eq!(grant.max_item, MAX_ITEM);
+        assert_eq!((grant.max_item, grant.max_manifest), (MAX_ITEM, MAX_MANIFEST_BYTES));
+        let old = Grant::server(FEATURE_ITEMS);
+        assert_eq!((old.max_item, old.max_manifest), (8 << 20, 32 << 20), "what a game from before big items holds to");
         assert_eq!(grant.chunk, 16 * 1024);
         assert_eq!(Grant::read(&bytes[..20]), None);
         let mut wrong = bytes;
@@ -684,16 +713,39 @@ pub(crate) mod tests {
         let mut duplicate = refs(2);
         duplicate[1].key = duplicate[0].key;
         assert!(ItemClientMessage::decode(&manifest(&duplicate)).is_err(), "duplicate keys");
-        let mut heavy = refs(5);
+        let mut heavy = refs(3);
         for item in &mut heavy {
             item.size = MAX_ITEM;
         }
-        assert!(ItemClientMessage::decode(&manifest(&heavy)).is_err(), "5 x 8 MiB is over 32 MiB");
-        heavy.truncate(4);
-        assert!(ItemClientMessage::decode(&manifest(&heavy)).is_ok(), "4 x 8 MiB is the cap");
+        assert!(ItemClientMessage::decode(&manifest(&heavy)).is_err(), "3 x 30 MiB is over 64 MiB");
+        heavy.truncate(2);
+        assert!(ItemClientMessage::decode(&manifest(&heavy)).is_ok(), "2 x 30 MiB is under it");
         // A count the rest of the message cannot hold, with nothing allocated for it.
         assert!(ItemClientMessage::decode(&[0xC0, 24]).is_err());
         assert!(ItemServerMessage::decode(&[0xC0, 1, 0, 0, 0, 0, 0, 0, 0, 24]).is_err());
+    }
+
+    #[test]
+    fn a_game_from_before_big_items_is_told_of_the_small_ones() {
+        let mut items = refs(7);
+        for (item, size) in items.iter_mut().zip([SMALL_ITEM + 1, SMALL_ITEM, SMALL_ITEM, SMALL_ITEM, SMALL_ITEM - 1, 2, 1]) {
+            item.size = size;
+        }
+        let told = small_items(&items);
+        assert_eq!(told.iter().map(|item| item.size).collect::<Vec<_>>(), [SMALL_ITEM, SMALL_ITEM, SMALL_ITEM, SMALL_ITEM - 1, 1]);
+        assert_eq!(small_items(&told), told, "nothing else is left out");
+    }
+
+    #[test]
+    fn a_mesh_has_200_000_triangles_and_300_000_points_at_most() {
+        let sized = |vertices: u32, indices: u32| {
+            let mut item = Item::skinned();
+            item.meshes = vec![Mesh { vertices, indices, ..Mesh::new(0, 0) }];
+            check_item(&item.bytes())
+        };
+        assert_eq!(sized(300_000, 600_000), Ok(()));
+        assert!(sized(300_001, 600_000).is_err(), "points");
+        assert!(sized(300_000, 600_003).is_err(), "triangles");
     }
 
     #[test]
@@ -820,10 +872,8 @@ pub(crate) mod tests {
         assert!(refused_skinned(|item| item.meshes[1].role = 0), "a role twice");
         assert!(refused_skinned(|item| item.meshes[1].role = 2));
         assert!(refused_skinned(|item| item.meshes[0].vertices = 0));
-        assert!(refused_skinned(|item| item.meshes[0].vertices = 65_536));
         assert!(refused_skinned(|item| item.meshes[0].indices = 0));
         assert!(refused_skinned(|item| item.meshes[0].indices = 4), "not a multiple of three");
-        assert!(refused_skinned(|item| item.meshes[0].indices = 196_611), "too many indices");
         assert!(refused_skinned(|item| item.meshes[0].positions = f32::NAN));
         assert!(refused_skinned(|item| item.meshes[0].positions = f32::INFINITY));
         assert!(refused_skinned(|item| item.meshes[0].positions = 8.5));
